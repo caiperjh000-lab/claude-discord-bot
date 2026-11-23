@@ -1,0 +1,8 @@
+.env
+.venv/
+__pycache__/
+sessions.json
+schedules.json
+usage.json
+audit.log
+*.tmp
