@@ -80,8 +80,8 @@ test("기타", () => {
 test("첨부 종류 판별", () => {
   assert.equal(bot.classifyAttachment({ name: "shot.PNG", contentType: "image/png" }), "image");
   assert.equal(bot.classifyAttachment({ name: "a.jpeg", contentType: null }), "image");
-  assert.equal(bot.classifyAttachment({ name: "voice-message.ogg", contentType: "audio/ogg" }), "audio");
-  assert.equal(bot.classifyAttachment({ name: "memo.m4a", contentType: "audio/mp4" }), "audio");
+  assert.equal(bot.classifyAttachment({ name: "voice-message.ogg", contentType: "audio/ogg" }), null, "음성은 처리하지 않음");
+  assert.equal(bot.classifyAttachment({ name: "memo.m4a", contentType: "audio/mp4" }), null);
   assert.equal(bot.classifyAttachment({ name: "run.exe", contentType: "application/octet-stream" }), null);
   assert.equal(bot.classifyAttachment({ name: "notes.txt", contentType: "text/plain" }), null);
   assert.equal(bot.classifyAttachment({ name: "fake.png", contentType: "application/zip" }), null, "확장자와 종류가 다르면 거부");

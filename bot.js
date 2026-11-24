@@ -29,7 +29,6 @@
  *
  * 첨부
  *   이미지(png, jpg, gif, webp)     → 작업 폴더에 저장하고 Claude가 열어 봄
- *   음성 메시지·음성 파일           → Whisper로 받아쓴 뒤 그 내용을 지시로 처리 (WHISPER_MODE)
  *   !reset                          → 세션 초기화 (결정을 기다리는 중재 내용은 남김)
  *   !reset all                      → 그것까지 전부 버림
  *   !cancel / !status / !help
@@ -201,16 +200,6 @@ const ATTACH_DIR_NAME = ".discord-attachments"; // 작업 폴더 안에 저장 (
 // 디스코드가 첨부 파일을 내려주는 주소만 허용
 const ATTACH_HOSTS = new Set(["cdn.discordapp.com", "media.discordapp.net"]);
 
-// 음성 인식 (Whisper)
-const WHISPER_MODE = str("WHISPER_MODE", "off"); // off | api | command
-const WHISPER_API_URL = str("WHISPER_API_URL", "https://api.openai.com/v1/audio/transcriptions");
-const WHISPER_API_KEY = str("WHISPER_API_KEY");
-const WHISPER_MODEL = str("WHISPER_MODEL", "whisper-1");
-const WHISPER_LANGUAGE = str("WHISPER_LANGUAGE", "ko");
-// PC에 설치한 Whisper를 부르는 명령. {file}은 받은 음성 파일, {wav}는 16kHz WAV로 바꾼 파일(ffmpeg 필요)
-const WHISPER_COMMAND = str("WHISPER_COMMAND");
-const WHISPER_TIMEOUT_SEC = int("WHISPER_TIMEOUT_SEC", 180);
-
 // !system에 함께 보여줄 모니터링 화면 주소 (선택)
 const BESZEL_URL = str("BESZEL_URL");
 
@@ -235,15 +224,6 @@ if (!["acceptEdits", "auto"].includes(PERMISSION_MODE)) {
     `[경고] PERMISSION_MODE=${PERMISSION_MODE}: 오너 에이전트가 파일을 수정하지 못합니다. ` +
       "수정하게 하려면 acceptEdits로 두세요.",
   );
-}
-if (!["off", "api", "command"].includes(WHISPER_MODE)) {
-  fail(`WHISPER_MODE '${WHISPER_MODE}'는 쓸 수 없습니다. off | api | command 중 하나를 쓰세요.`);
-}
-if (WHISPER_MODE === "api" && !WHISPER_API_KEY) {
-  fail("WHISPER_MODE=api에는 WHISPER_API_KEY가 필요합니다.");
-}
-if (WHISPER_MODE === "command" && !/\{(file|wav)\}/.test(WHISPER_COMMAND)) {
-  fail("WHISPER_MODE=command에는 WHISPER_COMMAND가 필요하고, 그 안에 {file} 또는 {wav}가 들어 있어야 합니다.");
 }
 if (ALLOWED_USER_IDS.size === 0) {
   fail("ALLOWED_USER_IDS가 비어 있습니다. 본인 디스코드 사용자 ID를 넣으세요.");
@@ -600,7 +580,7 @@ export async function runClaude(cid, prompt, opts = {}) {
 
   // API 키가 있으면 구독 대신 API로 과금되므로 제거, 봇 토큰도 넘기지 않음
   const env = { ...process.env };
-  for (const k of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "DISCORD_BOT_TOKEN", "WHISPER_API_KEY"]) delete env[k];
+  for (const k of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "DISCORD_BOT_TOKEN"]) delete env[k];
 
   let child;
   let timedOut = false;
@@ -1360,18 +1340,16 @@ export function usageReport() {
   return lines.join("\n");
 }
 
-// ── 첨부 파일: 이미지와 음성 ──────────────────────────
+// ── 첨부 파일: 이미지 ─────────────────────────────────
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp"]);
-const AUDIO_EXTS = new Set(["ogg", "oga", "opus", "mp3", "m4a", "wav", "webm", "flac", "aac"]);
 
 const extOf = (name) => (String(name).toLowerCase().match(/\.([a-z0-9]+)$/) || [])[1] || "";
 
-/** 첨부 파일의 종류: "image" | "audio" | null */
+/** 첨부 파일의 종류: "image" | null (이미지만 처리한다) */
 export function classifyAttachment(att) {
   const ext = extOf(att.name);
   const type = String(att.contentType || "").toLowerCase();
   if (IMAGE_EXTS.has(ext) && (!type || type.startsWith("image/"))) return "image";
-  if (AUDIO_EXTS.has(ext) && (!type || type.startsWith("audio/") || type.startsWith("video/webm"))) return "audio";
   return null;
 }
 
@@ -1464,70 +1442,14 @@ async function saveImage(cid, buf, name, kind) {
   return [ATTACH_DIR_NAME, safeName(cid), file].join("/");
 }
 
-/** 음성을 글자로 바꾼다. 음성 파일은 작업 폴더 밖 임시 폴더에 두고 끝나면 지운다. */
-export async function transcribe(buf, name) {
-  if (WHISPER_MODE === "off") throw new Error("음성 인식이 꺼져 있어요. `.env`의 WHISPER_MODE를 api 또는 command로 설정하세요.");
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "claude-bot-audio-"));
-  try {
-    const file = path.join(tmp, "audio." + (extOf(name) || "ogg"));
-    fs.writeFileSync(file, buf);
-    let text;
-    if (WHISPER_MODE === "api") {
-      const form = new FormData();
-      form.append("file", new Blob([buf]), safeName(name));
-      form.append("model", WHISPER_MODEL);
-      if (WHISPER_LANGUAGE) form.append("language", WHISPER_LANGUAGE);
-      form.append("response_format", "json");
-      const res = await fetch(WHISPER_API_URL, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${WHISPER_API_KEY}` },
-        body: form,
-        signal: AbortSignal.timeout(WHISPER_TIMEOUT_SEC * 1000),
-      });
-      const body = await res.text();
-      if (!res.ok) throw new Error(`음성 인식 API 오류 (HTTP ${res.status}): ${body.slice(0, 200)}`);
-      try {
-        text = JSON.parse(body).text;
-      } catch {
-        text = body;
-      }
-    } else {
-      let wav = "";
-      if (WHISPER_COMMAND.includes("{wav}")) {
-        wav = path.join(tmp, "audio16k.wav");
-        const conv = await spawnCollect("ffmpeg", ["-nostdin", "-y", "-i", file, "-ar", "16000", "-ac", "1", wav], {
-          cwd: tmp, env: process.env, timeoutMs: 60_000,
-        });
-        if (conv.code !== 0) {
-          throw new Error(conv.code === -1 ? "ffmpeg를 찾을 수 없어요. 설치하거나 WHISPER_COMMAND에서 {wav} 대신 {file}을 쓰세요." : `음성 변환 실패: ${conv.stderr.slice(-200)}`);
-        }
-      }
-      // 셸을 거치지 않고 인자 단위로 실행한다 (파일 이름이 명령으로 해석되지 않도록)
-      const [cmd, ...args] = shellSplit(WHISPER_COMMAND).map((a) => a.replaceAll("{file}", file).replaceAll("{wav}", wav));
-      const res = await spawnCollect(expandHome(cmd), args, { cwd: tmp, env: process.env, timeoutMs: WHISPER_TIMEOUT_SEC * 1000 });
-      if (res.timedOut) throw new Error(`음성 인식이 ${WHISPER_TIMEOUT_SEC}초 안에 끝나지 않았어요.`);
-      if (res.code !== 0) {
-        throw new Error(res.code === -1 ? `음성 인식 명령 '${cmd}'을(를) 실행할 수 없어요.` : `음성 인식 실패 (code ${res.code}): ${res.stderr.slice(-200)}`);
-      }
-      text = res.stdout;
-    }
-    text = String(text || "").replace(/\s+/g, " ").trim();
-    if (!text) throw new Error("음성에서 말을 알아듣지 못했어요.");
-    return text;
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
-}
-
 /**
  * 메시지의 첨부를 처리해서 지시문에 반영한다.
- * 음성은 받아써서 지시문에 더하고, 이미지는 작업 폴더에 저장한 뒤 경로를 지시문에 붙인다.
+ * 이미지를 작업 폴더에 저장한 뒤 경로를 지시문에 붙인다.
  * 돌려주는 값: 처리된 지시문. 처리할 수 없으면 null (이미 사용자에게 알린 상태).
  */
 async function ingestAttachments(msg, text) {
   const cid = msg.channelId;
   const notes = [];
-  const spoken = [];
   const images = [];
   const list = msg.attachments.slice(0, ATTACH_MAX_FILES);
   if (msg.attachments.length > ATTACH_MAX_FILES) notes.push(`첨부는 한 번에 ${ATTACH_MAX_FILES}개까지만 처리해요. 나머지는 건너뛰었어요.`);
@@ -1536,38 +1458,25 @@ async function ingestAttachments(msg, text) {
     const label = `\`${safeName(att.name)}\``;
     const kind = classifyAttachment(att);
     if (!kind) {
-      notes.push(`${label}: 지원하지 않는 첨부예요 (이미지와 음성만 처리해요).`);
+      notes.push(`${label}: 지원하지 않는 첨부예요 (이미지만 처리해요).`);
       continue;
     }
     if (att.size > ATTACH_MAX_MB * 1024 * 1024) {
       notes.push(`${label}: ${ATTACH_MAX_MB}MB를 넘어서 건너뛰었어요.`);
       continue;
     }
-    if (kind === "audio" && WHISPER_MODE === "off") {
-      notes.push(`${label}: 음성 인식이 꺼져 있어요. \`.env\`의 \`WHISPER_MODE\`를 설정하세요.`);
-      continue;
-    }
     try {
       const buf = await att.download();
       if (buf.length > ATTACH_MAX_MB * 1024 * 1024) throw new Error(`${ATTACH_MAX_MB}MB를 넘어요`);
-      if (kind === "image") {
-        const real = sniffImage(buf);
-        if (!real) throw new Error("이미지 파일이 아니에요");
-        images.push(await saveImage(cid, buf, att.name, real));
-      } else {
-        spoken.push(await transcribe(buf, att.name));
-      }
+      const real = sniffImage(buf);
+      if (!real) throw new Error("이미지 파일이 아니에요");
+      images.push(await saveImage(cid, buf, att.name, real));
     } catch (e) {
       log.warn(`첨부 처리 실패: channel=${cid} name=${att.name} ${e.message}`);
       notes.push(`${label}: ${e.message}`);
     }
   }
 
-  if (spoken.length) {
-    // 잘못 받아쓴 채로 실행되는 것을 알아챌 수 있게, 받아쓴 내용을 먼저 보여준다
-    await msg.reply(`🎙️ 받아쓴 내용: ${spoken.join(" ").slice(0, 1500)}`);
-    text = [text, ...spoken].filter(Boolean).join("\n");
-  }
   if (notes.length) await msg.reply(`📎 ${notes.join("\n📎 ")}`);
   if (images.length) {
     text =
@@ -1575,7 +1484,7 @@ async function ingestAttachments(msg, text) {
       "\n\n[첨부 이미지 — Read 도구로 열어서 직접 확인해라]\n" +
       images.map((p) => `- ${p}`).join("\n");
   }
-  log.info(`첨부: channel=${cid} 이미지 ${images.length} 음성 ${spoken.length} 건너뜀 ${notes.length}`);
+  log.info(`첨부: channel=${cid} 이미지 ${images.length} 건너뜀 ${notes.length}`);
   return text || null;
 }
 
@@ -1652,7 +1561,7 @@ const HELP_TEXT = `**명령어**
 \`!context\` 컨텍스트 상태 · \`!compact [남길 내용] [--show]\` 요약 후 새 세션
 \`!usage\` 사용량 · \`!status\` 상태 · \`!system\` PC 상태 · \`!cancel\` 중단
 \`!reset\` 세션 초기화 · \`!reset all\` 중재 내용까지 초기화
-**첨부** 이미지는 Claude가 열어 보고, 음성 메시지는 받아써서 지시로 처리해요`;
+**첨부** 이미지를 보내면 Claude가 열어 봐요`;
 
 /** 디스코드 글자 수 제한에 맞게 나눈다. 이모지 같은 2칸짜리 문자는 쪼개지 않는다. */
 export function chunk(text, size = 1900) {
