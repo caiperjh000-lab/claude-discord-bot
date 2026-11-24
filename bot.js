@@ -1707,7 +1707,7 @@ export async function handleMessage(msg) {
   if (lock.locked) await msg.reply("⏳ 이전 작업이 끝나면 이어서 할게요.");
 
   let first = true;
-  const post = async (out) => {
+  let post = async (out) => {
     for (const part of chunk(out)) {
       if (first) {
         first = false;
@@ -1720,6 +1720,13 @@ export async function handleMessage(msg) {
 
   await lock.run(async () => {
     const stopTyping = msg.typing();
+    // 봇이 메시지를 보내면 디스코드가 '입력하고 있어요' 표시를 지운다.
+    // 검토처럼 중간 결과를 여러 번 올리는 작업에서는 올린 뒤에 표시를 다시 켠다.
+    const send = post;
+    post = async (out) => {
+      await send(out);
+      stopTyping.kick?.();
+    };
     try {
       if (text === "!compact" || text.startsWith("!compact ")) {
         let keep = text.slice("!compact".length).trim();
@@ -1739,20 +1746,27 @@ export async function handleMessage(msg) {
   });
 }
 
-/** 예약 작업 한 건 실행. send(text)는 채널에 메시지를 보내는 함수. */
-export async function runScheduled(s, send) {
+/**
+ * 예약 작업 한 건 실행.
+ * send(text)는 채널에 메시지를 보내는 함수, typing()은 '입력하고 있어요' 표시를 켜는 함수(선택).
+ */
+export async function runScheduled(s, send, typing) {
   const cid = String(s.channel_id);
   log.info(`예약 실행: #${s.id} channel=${cid}`);
-  const post = async (text) => {
-    for (const part of chunk(text)) await send(part);
-  };
   await lockFor(cid).run(async () => {
-    await post(`⏰ 예약 작업 \`#${s.id}\` 시작: ${s.prompt.slice(0, 100)}`);
+    const stopTyping = typing?.() ?? (() => {});
+    const post = async (text) => {
+      for (const part of chunk(text)) await send(part);
+      stopTyping.kick?.();
+    };
     try {
+      await post(`⏰ 예약 작업 \`#${s.id}\` 시작: ${s.prompt.slice(0, 100)}`);
       await execute(cid, s.prompt, post, { scheduled: true });
     } catch (e) {
       log.error(`예약 작업 #${s.id} 오류`, e);
       await post(`❌ 예약 작업 \`#${s.id}\` 중 오류: \`${e?.name}: ${e?.message}\``).catch(() => {});
+    } finally {
+      stopTyping();
     }
   });
 }
@@ -1772,6 +1786,27 @@ async function start() {
     allowedMentions: { parse: [], repliedUser: true },
   });
 
+  /**
+   * 채널에 '○○ 님이 입력하고 있어요' 표시를 켠다. 돌려주는 함수를 부르면 멈춘다.
+   * 표시는 10초쯤 유지되므로 끝날 때까지 주기적으로 다시 보낸다.
+   * kick()은 봇이 메시지를 올려 표시가 지워진 뒤에 곧바로 다시 켠다.
+   */
+  const startTyping = (channel) => {
+    let stopped = false;
+    const tick = () => {
+      if (!stopped) channel.sendTyping().catch(() => {});
+    };
+    tick();
+    const timer = setInterval(tick, 8000);
+    const stop = () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+    // 마지막 답장 뒤에는 켜지 않도록 조금 기다렸다가, 아직 작업 중일 때만 다시 켠다
+    stop.kick = () => setTimeout(tick, 1500);
+    return stop;
+  };
+
   client.once(Events.ClientReady, (c) => {
     log.info(
       `로그인: ${c.user.tag} (허용 사용자 ${ALLOWED_USER_IDS.size}명, 예약 ${schedules.length}개, ` +
@@ -1782,7 +1817,7 @@ async function start() {
       for (const s of dueSchedules()) {
         (async () => {
           const channel = await client.channels.fetch(String(s.channel_id));
-          await runScheduled(s, (t) => channel.send(t));
+          await runScheduled(s, (t) => channel.send(t), () => startTyping(channel));
         })().catch((e) => log.error(`예약 작업 #${s.id} 를 시작하지 못함 (채널 접근 실패?)`, e));
       }
     }, 20_000);
@@ -1812,13 +1847,7 @@ async function start() {
         })),
         reply: (t) => message.reply(t),
         send: (t) => message.channel.send(t),
-        // '입력 중' 표시는 10초쯤 유지되므로 끝날 때까지 주기적으로 다시 보냄
-        typing: () => {
-          const tick = () => message.channel.sendTyping().catch(() => {});
-          tick();
-          const timer = setInterval(tick, 8000);
-          return () => clearInterval(timer);
-        },
+        typing: () => startTyping(message.channel),
       });
     } catch (e) {
       log.error("메시지 처리 중 오류", e);
