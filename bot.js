@@ -1707,25 +1707,35 @@ export async function handleMessage(msg) {
   if (lock.locked) await msg.reply("⏳ 이전 작업이 끝나면 이어서 할게요.");
 
   let first = true;
+  let typingCtl = null;
   let post = async (out) => {
-    for (const part of chunk(out)) {
+    const parts = chunk(out);
+    for (let i = 0; i < parts.length; i++) {
       if (first) {
         first = false;
-        await msg.reply(part);
+        await msg.reply(parts[i]);
       } else {
-        await msg.send(part);
+        await msg.send(parts[i]);
       }
+      // 긴 답변을 여러 조각으로 보낼 때, 다음 조각이 남아 있으면 표시를 다시 켠다.
+      // 마지막 조각 뒤에는 켜지 않으므로 답변이 끝나면 표시가 사라진다.
+      if (i < parts.length - 1) await typingCtl?.now?.();
     }
   };
 
   await lock.run(async () => {
     const stopTyping = msg.typing();
+    typingCtl = stopTyping;
     // 봇이 메시지를 보내면 디스코드가 '입력하고 있어요' 표시를 지운다.
     // 검토처럼 중간 결과를 여러 번 올리는 작업에서는 올린 뒤에 표시를 다시 켠다.
     const send = post;
     post = async (out) => {
-      await send(out);
-      stopTyping.kick?.();
+      stopTyping.pause?.(); // 보내는 동안에는 표시를 갱신하지 않음
+      try {
+        await send(out);
+      } finally {
+        stopTyping.kick?.();
+      }
     };
     try {
       if (text === "!compact" || text.startsWith("!compact ")) {
@@ -1756,8 +1766,16 @@ export async function runScheduled(s, send, typing) {
   await lockFor(cid).run(async () => {
     const stopTyping = typing?.() ?? (() => {});
     const post = async (text) => {
-      for (const part of chunk(text)) await send(part);
-      stopTyping.kick?.();
+      stopTyping.pause?.(); // 보내는 동안에는 표시를 갱신하지 않음
+      try {
+        const parts = chunk(text);
+        for (let i = 0; i < parts.length; i++) {
+          await send(parts[i]);
+          if (i < parts.length - 1) await stopTyping.now?.(); // 다음 조각이 남아 있으면 표시 유지
+        }
+      } finally {
+        stopTyping.kick?.();
+      }
     };
     try {
       await post(`⏰ 예약 작업 \`#${s.id}\` 시작: ${s.prompt.slice(0, 100)}`);
@@ -1793,17 +1811,36 @@ async function start() {
    */
   const startTyping = (channel) => {
     let stopped = false;
+    let paused = false;
+    let kickTimer = null;
     const tick = () => {
-      if (!stopped) channel.sendTyping().catch(() => {});
+      if (!stopped && !paused) channel.sendTyping().catch(() => {});
     };
     tick();
     const timer = setInterval(tick, 8000);
     const stop = () => {
       stopped = true;
       clearInterval(timer);
+      clearTimeout(kickTimer);
     };
-    // 마지막 답장 뒤에는 켜지 않도록 조금 기다렸다가, 아직 작업 중일 때만 다시 켠다
-    stop.kick = () => setTimeout(tick, 1500);
+    // 답변을 보내는 동안에는 표시를 갱신하지 않는다.
+    // 보내는 도중에 갱신이 겹치면 답변이 뜬 뒤에도 표시가 10초쯤 남기 때문이다.
+    stop.pause = () => {
+      paused = true;
+      clearTimeout(kickTimer);
+    };
+    // 지금 바로 표시를 켜고, 디스코드에 전달될 때까지 기다린다.
+    // 긴 답변의 조각 사이에 쓴다. 기다렸다가 다음 조각을 보내므로 순서가 뒤바뀌지 않는다.
+    stop.now = () => (stopped ? Promise.resolve() : channel.sendTyping().catch(() => {}));
+    // 답변을 올린 뒤 조금 기다렸다가, 아직 작업 중일 때만 다시 켠다.
+    // (마지막 답변이었다면 그 사이에 stop()이 불려서 다시 켜지지 않는다)
+    stop.kick = () => {
+      clearTimeout(kickTimer);
+      kickTimer = setTimeout(() => {
+        paused = false;
+        tick();
+      }, 1500);
+    };
     return stop;
   };
 
