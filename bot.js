@@ -8,6 +8,7 @@
  * - 스케줄러: 정해진 시간에 작업을 실행하고 결과를 채널에 보냄
  * - 역할별 권한: 오너(쓰기 가능) · 리뷰어(읽기 전용) · 중재자(읽기 전용)
  * - 검토: 오너가 작업하면 리뷰어가 확인하고, 지적이 있으면 오너가 고침.
+ *         오너가 반박하면 리뷰어가 그 반박에 답함.
  *         합의가 안 되면 중재자가 판정하고 종료 (무한 루프 방지)
  * - 토큰 절약: 필요한 도구만 불러오기, 용도별 모델 분리, 세션 자동 압축(요약 인계),
  *             변경 없으면 검토 생략, 예약 작업은 새 세션, 하루 실행 한도, 사용량 기록
@@ -728,6 +729,40 @@ const fixPrompt = ({ review }) => `리뷰어가 아래 문제를 지적했다. �
 ${review}
 `;
 
+// 오너가 파일을 고치지 않고 반박만 했을 때, 리뷰어가 그 반박에 답하는 단계
+const rebuttalPrompt = ({ task, prevReview, rebuttal, changes }) => `너는 코드 검토자(리뷰어)다. 읽기 전용 권한만 있으니 파일을 수정하려 하지 마라.
+오너가 네 지적을 받아들이지 않고 반박했다. 파일은 바뀌지 않았다.
+
+[원래 요청]
+${task}
+
+[네가 앞서 낸 검토 의견]
+${prevReview}
+
+[오너의 반박]
+${rebuttal}
+
+[변경 내역]
+${changes}
+
+오너의 반박을 항목별로 따져서 답해라. 양쪽 주장만 보지 말고 실제 파일을 근거로 판단해라.
+- 반박이 타당하면 그 지적을 철회한다고 밝혀라. 체면 때문에 틀린 지적을 고집하지 마라.
+- 타당하지 않으면 지적을 유지하되, 앞서 한 말을 되풀이하지 말고 오너의 논거에 직접 답해라.
+- 새로운 지적은 추가하지 마라.
+
+답변 형식:
+- 반박 항목마다 '철회' 또는 '유지'와 그 이유를 한두 줄로
+- 마지막 줄은 반드시 아래 둘 중 하나:
+VERDICT: APPROVED            (모든 지적을 철회함)
+VERDICT: CHANGES_REQUESTED   (하나라도 유지함)
+`;
+
+const fixAfterReplyPrompt = ({ review }) => `리뷰어가 네 반박에 아래와 같이 답했다. 납득되는 항목은 고치고, 여전히 동의하지 않는 항목은 이유를 짧게 설명해라.
+
+[리뷰어의 답변]
+${review}
+`;
+
 const arbiterPrompt = ({ reason, task, report, review, changes }) => `너는 중재자다. 오너(작업 담당)와 리뷰어(검토 담당)가 합의하지 못해서 네가 최종 판정을 내린다.
 읽기 전용 권한만 있으니 파일을 수정하려 하지 마라.
 
@@ -885,10 +920,11 @@ export async function arbitrate(cid, task, report, review, reason, post, { resum
 
 /**
  * 오너 작업 → 리뷰어 검토 → (지적 시) 오너 수정 → 재검토.
+ * 오너가 파일을 고치지 않고 반박만 하면, 리뷰어가 그 반박에 답한다.
  * 합의가 안 되면 중재자가 판정하고 종료한다.
  *
- * 종료 보장: 검토는 최대 REVIEW_ROUNDS+1회, 오너 수정은 최대 REVIEW_ROUNDS회,
- * 중재는 최대 1회, 중재 후 최종 수정은 최대 1회.
+ * 종료 보장: 검토(반박에 대한 답변 포함)는 최대 REVIEW_ROUNDS+1회,
+ * 오너 수정은 최대 REVIEW_ROUNDS회, 중재는 최대 1회, 중재 후 최종 수정은 최대 1회.
  */
 async function runWithReview(cid, task, post, { resume, model }) {
   const before = await gitSnapshot();
@@ -901,31 +937,58 @@ async function runWithReview(cid, task, post, { resume, model }) {
     return;
   }
 
+  // 직전 오너 차례가 '파일 변경 없는 반박'이었으면, 그때 리뷰어가 냈던 검토 의견이 들어 있다.
+  let rebutted = null;
+
   for (let rnd = 1; rnd <= REVIEW_ROUNDS + 1; rnd++) {
-    const review = await runReadonly(
-      cid,
-      reviewPrompt({ task: clip(task, 1500), report: clip(owner.text), changes: await gitChangesText() }),
-      { tools: REVIEW_TOOLS, model: REVIEW_MODEL, maxTurns: REVIEW_MAX_TURNS, role: "review" },
-    );
+    const isReply = rebutted !== null;
+    const prompt = isReply
+      ? rebuttalPrompt({
+          task: clip(task, 1500),
+          prevReview: clip(rebutted),
+          rebuttal: clip(owner.text),
+          changes: await gitChangesText(),
+        })
+      : reviewPrompt({ task: clip(task, 1500), report: clip(owner.text), changes: await gitChangesText() });
+    const review = await runReadonly(cid, prompt, {
+      tools: REVIEW_TOOLS,
+      model: REVIEW_MODEL,
+      maxTurns: REVIEW_MAX_TURNS,
+      role: "review",
+    });
     const v = verdict(review.text);
-    await post(`🔍 **리뷰어 검토 ${rnd}차** (${v})\n${review.text}${usageLine(review.rec)}${review.warn}`);
+    const title = isReply ? `리뷰어 답변 ${rnd}차 (오너의 반박에 대해)` : `리뷰어 검토 ${rnd}차`;
+    await post(`🔍 **${title}** (${v})\n${review.text}${usageLine(review.rec)}${review.warn}`);
     if (!review.ok || v === "APPROVED") return;
 
     // 반복 한도 도달 → 중재
     if (rnd > REVIEW_ROUNDS) {
-      await arbitrate(cid, task, owner.text, review.text, `검토·수정을 ${REVIEW_ROUNDS}회 반복했지만 합의하지 못함`, post, { resume, model });
+      const reason = isReply
+        ? "오너의 반박을 리뷰어가 받아들이지 않음"
+        : `검토·수정을 ${REVIEW_ROUNDS}회 반복했지만 합의하지 못함`;
+      await arbitrate(cid, task, owner.text, review.text, reason, post, { resume, model });
       return;
     }
 
     const snap = await gitSnapshot();
-    owner = await ownerRun(cid, fixPrompt({ review: clip(review.text) }), { resume, model, task });
-    await post(`🛠️ **오너 수정 ${rnd}차**\n${owner.text}${usageLine(owner.rec)}`);
+    const fix = isReply ? fixAfterReplyPrompt : fixPrompt;
+    owner = await ownerRun(cid, fix({ review: clip(review.text) }), { resume, model, task });
+    // 오너가 파일을 고치지 않았으면 '수정'이 아니라 '반박'
+    const onlyRebuttal = owner.ok && snap !== null && (await gitSnapshot()) === snap;
+    const ownerTitle = onlyRebuttal ? `오너 반박 ${rnd}차 (파일 변경 없음)` : `오너 수정 ${rnd}차`;
+    await post(`${onlyRebuttal ? "💬" : "🛠️"} **${ownerTitle}**\n${owner.text}${usageLine(owner.rec)}`);
     if (!owner.ok) return;
 
-    // 오너가 아무것도 고치지 않음(지적 거부) → 재검토해도 같은 결과이므로 바로 중재
-    if (snap !== null && (await gitSnapshot()) === snap) {
-      await arbitrate(cid, task, owner.text, review.text, "오너가 리뷰어의 지적을 받아들이지 않음 (파일 변경 없음)", post, { resume, model });
-      return;
+    if (onlyRebuttal) {
+      if (isReply) {
+        // 리뷰어가 이미 반박에 답했는데도 오너가 다시 거부 → 더 주고받아도 같으므로 중재
+        await arbitrate(cid, task, owner.text, review.text, "리뷰어가 반박에 답했지만 오너가 다시 받아들이지 않음 (파일 변경 없음)", post, { resume, model });
+        return;
+      }
+      // 다음 차례에 리뷰어가 이 반박에 답하게 한다
+      rebutted = review.text;
+    } else {
+      rebutted = null;
     }
   }
 }
