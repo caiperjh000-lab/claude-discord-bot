@@ -101,6 +101,8 @@ const ARBITER_MODE = str("ARBITER_MODE", "on"); // on | off
 const ARBITER_MODEL = str("ARBITER_MODEL"); // 비우면 Claude Code 기본값
 const ARBITER_TOOLS = str("ARBITER_TOOLS", "Read,Glob,Grep");
 const ARBITER_MAX_TURNS = str("ARBITER_MAX_TURNS", "15");
+// FIX 판정 뒤 오너의 최종 수정이 판정대로 됐는지 한 번 확인 (읽기 전용)
+const VERIFY_FINAL_FIX = bool("VERIFY_FINAL_FIX", true);
 
 // 역할별 권한: 오너만 쓰기 가능. 리뷰어·중재자에게는 아래 도구를 명시적으로 금지.
 const WRITE_TOOLS = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
@@ -458,6 +460,11 @@ export async function runClaude(cid, prompt, opts = {}) {
     input = `[이전 대화 요약]\n${sess.carry}\n\n[이번 요청]\n${prompt}`;
   }
 
+  // 오너에게 전할 메모(중재 판정, 최종 수정 확인 결과)가 있으면 이번 요청 앞에 붙인다.
+  // 따로 호출하지 않고 다음 작업에 얹어 보내므로 추가 호출이 들지 않는다.
+  const note = resume && role === "work" ? sess.note : undefined;
+  if (note) input = `${note}\n\n${input}`;
+
   // 프롬프트는 인자가 아니라 표준 입력으로 넘긴다.
   // ("--"로 시작하는 메시지가 옵션으로 해석되는 것과 길이 제한을 피함)
   const args = [
@@ -523,6 +530,7 @@ export async function runClaude(cid, prompt, opts = {}) {
     if (blob.includes("no conversation found") || blob.includes("session not found")) {
       log.warn(`세션 ${sess.id} 을(를) 찾을 수 없어 새 세션으로 재시도`);
       delete sessions[cid];
+      if (sess.note) sessions[cid] = { note: sess.note }; // 전할 메모는 잃지 않게
       saveJson(SESSIONS_FILE, sessions);
       return runClaude(cid, prompt, { ...opts, retried: true });
     }
@@ -549,6 +557,7 @@ export async function runClaude(cid, prompt, opts = {}) {
     if (rec.window) s.window = rec.window;
     delete s.carry;
     delete s.carry_keep;
+    if (note && !data.is_error && s.note === note) delete s.note; // 전달 완료
     saveJson(SESSIONS_FILE, sessions);
   }
 
@@ -624,6 +633,7 @@ export async function compact(cid, keep = "", { show = false } = {}) {
   const { text: summary, ok } = await runClaude(cid, prompt, { resume: true, maxTurns: "1", role: "summary" });
   if (!ok) return `요약에 실패해서 세션을 유지했어요.\n${summary}`;
   sessions[cid] = { carry: summary.slice(0, 4000), runs: 0, carry_keep: keep };
+  if (s.note) sessions[cid].note = s.note; // 아직 전하지 못한 메모는 새 세션으로 넘김
   saveJson(SESSIONS_FILE, sessions);
   log.info(`세션 압축: channel=${cid} keep=${JSON.stringify(keep.slice(0, 100))}`);
   let msg = `🗜️ 세션을 요약해서 새로 시작해요. (약 ${fmtK(before)} → 요약 ${fmtK(estTokens(summary))})`;
@@ -800,12 +810,44 @@ const finalFixPrompt = ({ ruling }) => `중재자가 최종 판정을 내렸다.
 ${ruling}
 `;
 
+const verifyPrompt = ({ ruling, report, changes }) => `너는 중재자다. 네가 내린 FIX 판정을 오너가 제대로 반영했는지 확인한다.
+읽기 전용 권한만 있으니 파일을 수정하려 하지 마라.
+
+[네가 내린 판정]
+${ruling}
+
+[오너의 최종 수정 보고]
+${report}
+
+[변경 내역]
+${changes}
+
+판정의 '반드시 고쳐야 할 항목' 하나하나가 실제 파일에 반영됐는지 확인해라.
+오너의 보고만 믿지 말고 파일을 직접 열어 봐라. 새로운 지적은 추가하지 마라.
+
+답변 형식:
+- 항목마다 '반영됨' 또는 '반영 안 됨'과 근거 한 줄
+- 마지막 줄은 반드시 아래 둘 중 하나:
+CHECK: DONE        (모든 항목이 반영됨)
+CHECK: NOT_DONE    (하나라도 반영되지 않음)
+`;
+
+/** 오너의 다음 요청 앞에 붙여 보낼 메모를 남긴다. */
+function setNote(cid, title, body) {
+  const s = (sessions[cid] ??= {});
+  s.note =
+    `[참고: ${title}. 이 내용에 따로 답하지 말고, 이번 요청을 처리할 때 맥락으로만 써라.]\n` +
+    `${clip(body, 2500)}\n[참고 끝]`;
+  saveJson(SESSIONS_FILE, sessions);
+}
+
 function lastMatch(text, re) {
   const all = [...text.matchAll(re)];
   return all.length ? all[all.length - 1][1] : "UNKNOWN";
 }
 export const verdict = (text) => lastMatch(text, /VERDICT:\s*(APPROVED|CHANGES_REQUESTED)/g);
 export const rulingOf = (text) => lastMatch(text, /RULING:\s*(ACCEPT|FIX|ESCALATE)/g);
+export const checkOf = (text) => lastMatch(text, /CHECK:\s*(NOT_DONE|DONE)/g);
 
 const clip = (text, n = REPORT_MAX_CHARS) => (text.length <= n ? text : text.slice(0, n) + "\n…(생략)");
 
@@ -883,7 +925,50 @@ function ownerRun(cid, prompt, { resume, model, task = "" }) {
   return runClaude(cid, prompt, { resume, model, role: "work" });
 }
 
-/** 중재자가 판정하고 루프를 끝낸다. 어떤 판정이든 여기서 반드시 종료된다. */
+/**
+ * FIX 판정 뒤 오너의 최종 수정이 판정대로 됐는지 한 번 확인한다.
+ * 확인만 하고 다시 고치게 하지는 않는다 (여기서 또 반복하면 끝나지 않을 수 있으므로).
+ * 반영되지 않았으면 사용자에게 알리고, 오너의 다음 작업에 그 사실을 전한다.
+ */
+async function verifyFinalFix(cid, ruling, fix, snap, post, { resume }) {
+  const hint = "-# 자동으로 더 고치지는 않아요. `남은 항목 고쳐줘`라고 보내면 오너가 이어서 고쳐요.";
+  if (!fix.ok) {
+    await post("⚠️ **최종 수정 확인** 오너의 최종 수정이 실패해서 판정이 반영되지 않았어요. 직접 확인해 주세요.");
+    return;
+  }
+  if (!VERIFY_FINAL_FIX) {
+    await post("-# 중재 판정에 따른 마지막 수정이라 추가 검토 없이 종료해요.");
+    return;
+  }
+  // 파일이 하나도 안 바뀌었으면 물어볼 것도 없이 반영되지 않은 것
+  if (snap !== null && (await gitSnapshot()) === snap) {
+    await post(`⚠️ **최종 수정 확인** (NOT_DONE)\n오너가 파일을 하나도 바꾸지 않았어요. 중재 판정이 반영되지 않았어요.\n${hint}`);
+    if (resume) setNote(cid, "직전 중재 판정(FIX)을 네가 반영하지 않은 것으로 확인됐다", `네가 받았던 판정:\n${ruling}`);
+    return;
+  }
+
+  const res = await runReadonly(
+    cid,
+    verifyPrompt({ ruling: clip(ruling), report: clip(fix.text), changes: await gitChangesText() }),
+    { tools: ARBITER_TOOLS, model: ARBITER_MODEL, maxTurns: ARBITER_MAX_TURNS, role: "verify" },
+  );
+  const c = res.ok ? checkOf(res.text) : "UNKNOWN";
+  log.info(`최종 수정 확인: channel=${cid} check=${c}`);
+  if (c === "DONE") {
+    await post(`✅ **최종 수정 확인** (DONE)\n${res.text}${usageLine(res.rec)}${res.warn}`);
+    return;
+  }
+  await post(`⚠️ **최종 수정 확인** (${c})\n${res.text}${usageLine(res.rec)}${res.warn}\n${hint}`);
+  if (resume && c === "NOT_DONE") {
+    setNote(cid, "직전 중재 판정(FIX)에 대한 네 최종 수정을 확인한 결과, 반영되지 않은 항목이 있다", res.text);
+  }
+}
+
+/**
+ * 중재자가 판정하고 루프를 끝낸다. 어떤 판정이든 여기서 반드시 종료된다.
+ * - FIX: 오너가 최종 수정 → 반영 여부를 한 번 확인
+ * - ACCEPT / ESCALATE: 오너를 부르지 않고, 판정 내용을 오너의 다음 작업에 전한다
+ */
 export async function arbitrate(cid, task, report, review, reason, post, { resume, model }) {
   if (ARBITER_MODE === "off") {
     await post(`↩️ ${reason}. 남은 지적은 직접 확인해 주세요.`);
@@ -904,17 +989,27 @@ export async function arbitrate(cid, task, report, review, reason, post, { resum
   const r = ok ? rulingOf(text) : "UNKNOWN";
   await post(`⚖️ **중재** (${r}) · 사유: ${reason}\n${text}${usageLine(rec)}${warn}`);
   log.info(`중재: channel=${cid} reason=${reason} ruling=${r}`);
+  const told = resume ? " 판정 내용은 다음 작업 때 오너에게 전달돼요." : "";
 
   if (r === "ACCEPT") {
-    await post("-# 중재 결과 오너의 작업을 그대로 확정했어요.");
+    if (resume) setNote(cid, "직전 검토에서 리뷰어와 의견이 갈려 중재자가 판정했고, 네 작업이 그대로 확정됐다(ACCEPT)", text);
+    await post(`-# 중재 결과 오너의 작업을 그대로 확정했어요.${told}`);
   } else if (r === "FIX") {
+    const snap = await gitSnapshot();
     const fix = await ownerRun(cid, finalFixPrompt({ ruling: clip(text) }), { resume, model, task });
-    await post(
-      `🛠️ **최종 수정**\n${fix.text}${usageLine(fix.rec)}\n` +
-        "-# 중재 판정에 따른 마지막 수정이라 추가 검토 없이 종료해요.",
-    );
+    await post(`🛠️ **최종 수정**\n${fix.text}${usageLine(fix.rec)}`);
+    await verifyFinalFix(cid, text, fix, snap, post, { resume });
   } else {
-    await post("🙋 중재자가 결론을 내리지 못했어요. 직접 확인하고 결정해 주세요.");
+    if (resume && ok) {
+      setNote(
+        cid,
+        r === "ESCALATE"
+          ? "직전 검토에서 중재자가 결론을 내리지 않고 사람의 결정에 맡겼다(ESCALATE). 아래 쟁점에 대한 사용자의 결정이 이번 요청에 들어 있을 수 있다"
+          : "직전 검토에서 중재자가 판정 형식을 지키지 않아 결론이 나지 않았다. 아래는 중재자가 쓴 내용이다",
+        text,
+      );
+    }
+    await post(`🙋 중재자가 결론을 내리지 못했어요. 직접 확인하고 결정해 주세요.${resume && ok ? told : ""}`);
   }
 }
 
@@ -924,7 +1019,8 @@ export async function arbitrate(cid, task, report, review, reason, post, { resum
  * 합의가 안 되면 중재자가 판정하고 종료한다.
  *
  * 종료 보장: 검토(반박에 대한 답변 포함)는 최대 REVIEW_ROUNDS+1회,
- * 오너 수정은 최대 REVIEW_ROUNDS회, 중재는 최대 1회, 중재 후 최종 수정은 최대 1회.
+ * 오너 수정은 최대 REVIEW_ROUNDS회, 중재는 최대 1회, 중재 후 최종 수정은 최대 1회,
+ * 최종 수정 확인은 최대 1회.
  */
 async function runWithReview(cid, task, post, { resume, model }) {
   const before = await gitSnapshot();
@@ -1169,7 +1265,7 @@ function statusText(cid) {
   const n = schedules.filter((x) => String(x.channel_id) === cid).length;
   return (
     `세션: \`${s.id || "없음"}\` (${s.runs || 0}회, 마지막 입력 ${fmtK(s.last_ctx || 0)})` +
-    `${s.carry ? " · 요약 대기 중" : ""}\n` +
+    `${s.carry ? " · 요약 대기 중" : ""}${s.note ? " · 오너에게 전할 중재 결과 있음" : ""}\n` +
     `실행 중: ${running.has(cid) ? "예" : "아니오"}\n` +
     `작업 폴더: \`${WORKING_DIR}\`\n허용 도구: \`${ALLOWED_TOOLS}\`\n` +
     `모델: 오너 \`${MODEL || "기본"}\` · 리뷰어 \`${REVIEW_MODEL || "기본"}\`\n` +
