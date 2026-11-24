@@ -32,14 +32,16 @@ Claude Code **2.1.331**에서 실제로 실행해 확인했습니다. 2.1.259 �
 <details>
 <summary><b>Windows</b></summary>
 
-PowerShell에서 실행합니다. 관리자 권한은 필요 없습니다.
+PowerShell에서 실행합니다. 관리자 권한은 필요 없습니다. Claude Code는 **공식 설치 프로그램**으로 설치합니다.
+
+> 시작하기 전에 **Windows 보안 → 바이러스 및 위협 방지 → 검사 옵션 → 전체 검사**를 먼저 돌리세요. PC에 정보 탈취형 악성코드가 있으면 `.env`에 넣는 봇 토큰이 유출될 수 있습니다.
 
 ```powershell
 # 1. Node.js, Git 설치 (이미 있으면 건너뛰기). 설치 후 PowerShell을 새로 여세요.
 winget install OpenJS.NodeJS.LTS
 winget install Git.Git
 
-# 2. Claude Code 설치 후 로그인
+# 2. Claude Code 공식 설치 후 로그인 (설치 후 PowerShell을 새로 여세요)
 irm https://claude.ai/install.ps1 | iex
 claude auth login
 claude auth status          # loggedIn: true 확인
@@ -54,10 +56,15 @@ npm install
 # 5. 설정 파일과 작업 폴더
 copy .env.example .env
 git init $HOME\claude-workspace
-notepad .env                # ③ 설정 참고
+notepad .env                # DISCORD_BOT_TOKEN, ALLOWED_USER_IDS 두 값을 채우고 저장 (③ 설정 참고)
+
+# 6. 실행
+npm start
 ```
 
-- Claude Code는 위의 **공식 설치 프로그램**으로 설치하세요. `npm install -g`로 설치한 Claude Code는 `claude.cmd` 배치 파일이라 봇이 직접 실행하지 못합니다. 그 경우 `.env`의 `CLAUDE_BIN`에 `claude.exe`의 전체 경로를 넣으세요. (`where.exe claude`로 확인)
+`로그인: 봇이름`이 보이면 성공입니다. 디스코드에서 봇에게 DM으로 `!help`를 보내 보세요.
+
+- `npm install -g`로 설치한 Claude Code는 `claude.cmd` 배치 파일이라 봇이 직접 실행하지 못합니다. 그 경우 `.env`의 `CLAUDE_BIN`에 `claude.exe`의 전체 경로를 넣으세요. (`where.exe claude`로 확인)
 - `npm`이 실행 정책 때문에 막히면 한 번만 실행: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`
 - WSL을 쓴다면 아래 **Linux** 방법을 WSL 터미널 안에서 그대로 따르세요.
 
