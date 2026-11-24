@@ -25,7 +25,9 @@
  *   !context                        → 컨텍스트가 얼마나 찼는지, 매번 읽히는 지침 파일 크기
  *   !compact [남길 내용] [--show]   → 세션을 요약해서 새 세션으로 넘김
  *   !usage                          → 오늘·이번 주 사용량
- *   !reset / !cancel / !status / !help
+ *   !reset                          → 세션 초기화 (결정을 기다리는 중재 내용은 남김)
+ *   !reset all                      → 그것까지 전부 버림
+ *   !cancel / !status / !help
  */
 
 import { spawn } from "node:child_process";
@@ -103,6 +105,8 @@ const ARBITER_TOOLS = str("ARBITER_TOOLS", "Read,Glob,Grep");
 const ARBITER_MAX_TURNS = str("ARBITER_MAX_TURNS", "15");
 // FIX 판정 뒤 오너의 최종 수정이 판정대로 됐는지 한 번 확인 (읽기 전용)
 const VERIFY_FINAL_FIX = bool("VERIFY_FINAL_FIX", true);
+// 오너에게 전할 메모(중재 결과)를 이 시간이 지나면 버림 (0 = 버리지 않음)
+const NOTE_TTL_HOURS = int("NOTE_TTL_HOURS", 24);
 
 // 역할별 권한: 오너만 쓰기 가능. 리뷰어·중재자에게는 아래 도구를 명시적으로 금지.
 const WRITE_TOOLS = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
@@ -427,6 +431,31 @@ export function baseTools(tools) {
 /** 이 채널 세션의 컨텍스트 창 크기 (모델이 보고한 값, 없으면 설정값) */
 const windowOf = (cid) => sessions[cid]?.window || CONTEXT_WINDOW;
 
+// ── 오너에게 전할 메모 ────────────────────────────────
+// 중재 판정이나 최종 수정 확인 결과를 오너의 다음 요청 앞에 붙여 전한다.
+//   kind "info"    : 알아두면 되는 내용 (ACCEPT). !reset 하면 버린다.
+//   kind "pending" : 사용자의 결정이나 후속 조치를 기다리는 내용 (ESCALATE, NOT_DONE).
+//                    !reset 해도 남겨서, 짧은 답만 보내도 오너가 알아듣게 한다.
+const noteFields = (s) => ({ note: s.note, note_kind: s.note_kind, note_at: s.note_at });
+
+function clearNote(s) {
+  delete s.note;
+  delete s.note_kind;
+  delete s.note_at;
+}
+
+/** 아직 유효한 메모를 돌려준다. 너무 오래된 메모는 버린다. */
+function liveNote(cid) {
+  const s = sessions[cid];
+  if (!s?.note) return undefined;
+  if (NOTE_TTL_HOURS && s.note_at && Date.now() - s.note_at > NOTE_TTL_HOURS * 3600_000) {
+    clearNote(s);
+    saveJson(SESSIONS_FILE, sessions);
+    return undefined;
+  }
+  return s.note;
+}
+
 export const fmtK = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 
 // ── Claude 실행 ────────────────────────────────────────
@@ -462,7 +491,7 @@ export async function runClaude(cid, prompt, opts = {}) {
 
   // 오너에게 전할 메모(중재 판정, 최종 수정 확인 결과)가 있으면 이번 요청 앞에 붙인다.
   // 따로 호출하지 않고 다음 작업에 얹어 보내므로 추가 호출이 들지 않는다.
-  const note = resume && role === "work" ? sess.note : undefined;
+  const note = resume && role === "work" ? liveNote(cid) : undefined;
   if (note) input = `${note}\n\n${input}`;
 
   // 프롬프트는 인자가 아니라 표준 입력으로 넘긴다.
@@ -530,7 +559,7 @@ export async function runClaude(cid, prompt, opts = {}) {
     if (blob.includes("no conversation found") || blob.includes("session not found")) {
       log.warn(`세션 ${sess.id} 을(를) 찾을 수 없어 새 세션으로 재시도`);
       delete sessions[cid];
-      if (sess.note) sessions[cid] = { note: sess.note }; // 전할 메모는 잃지 않게
+      if (sess.note) sessions[cid] = noteFields(sess); // 전할 메모는 잃지 않게
       saveJson(SESSIONS_FILE, sessions);
       return runClaude(cid, prompt, { ...opts, retried: true });
     }
@@ -557,7 +586,7 @@ export async function runClaude(cid, prompt, opts = {}) {
     if (rec.window) s.window = rec.window;
     delete s.carry;
     delete s.carry_keep;
-    if (note && !data.is_error && s.note === note) delete s.note; // 전달 완료
+    if (note && !data.is_error && s.note === note) clearNote(s); // 전달 완료
     saveJson(SESSIONS_FILE, sessions);
   }
 
@@ -633,7 +662,7 @@ export async function compact(cid, keep = "", { show = false } = {}) {
   const { text: summary, ok } = await runClaude(cid, prompt, { resume: true, maxTurns: "1", role: "summary" });
   if (!ok) return `요약에 실패해서 세션을 유지했어요.\n${summary}`;
   sessions[cid] = { carry: summary.slice(0, 4000), runs: 0, carry_keep: keep };
-  if (s.note) sessions[cid].note = s.note; // 아직 전하지 못한 메모는 새 세션으로 넘김
+  if (s.note) Object.assign(sessions[cid], noteFields(s)); // 아직 전하지 못한 메모는 새 세션으로 넘김
   saveJson(SESSIONS_FILE, sessions);
   log.info(`세션 압축: channel=${cid} keep=${JSON.stringify(keep.slice(0, 100))}`);
   let msg = `🗜️ 세션을 요약해서 새로 시작해요. (약 ${fmtK(before)} → 요약 ${fmtK(estTokens(summary))})`;
@@ -832,12 +861,20 @@ CHECK: DONE        (모든 항목이 반영됨)
 CHECK: NOT_DONE    (하나라도 반영되지 않음)
 `;
 
-/** 오너의 다음 요청 앞에 붙여 보낼 메모를 남긴다. */
-function setNote(cid, title, body) {
+/**
+ * 오너의 다음 요청 앞에 붙여 보낼 메모를 남긴다.
+ * pending 메모에는 원래 요청도 같이 적는다. !reset 뒤에는 오너에게 이전 대화가 없으므로,
+ * 메모만 보고도 무슨 작업에 대한 얘기인지 알 수 있어야 한다.
+ */
+function setNote(cid, title, body, { kind = "info", task = "" } = {}) {
   const s = (sessions[cid] ??= {});
   s.note =
-    `[참고: ${title}. 이 내용에 따로 답하지 말고, 이번 요청을 처리할 때 맥락으로만 써라.]\n` +
+    `[참고: ${title}. 이 내용에 따로 답하지 말고, 이번 요청을 처리할 때 맥락으로만 써라. ` +
+    `이번 요청이 이 내용과 관계없으면 무시해라.]\n` +
+    (task ? `(그때의 원래 요청) ${clip(task, 800)}\n\n` : "") +
     `${clip(body, 2500)}\n[참고 끝]`;
+  s.note_kind = kind;
+  s.note_at = Date.now();
   saveJson(SESSIONS_FILE, sessions);
 }
 
@@ -930,7 +967,7 @@ function ownerRun(cid, prompt, { resume, model, task = "" }) {
  * 확인만 하고 다시 고치게 하지는 않는다 (여기서 또 반복하면 끝나지 않을 수 있으므로).
  * 반영되지 않았으면 사용자에게 알리고, 오너의 다음 작업에 그 사실을 전한다.
  */
-async function verifyFinalFix(cid, ruling, fix, snap, post, { resume }) {
+async function verifyFinalFix(cid, ruling, fix, snap, post, { resume, task }) {
   const hint = "-# 자동으로 더 고치지는 않아요. `남은 항목 고쳐줘`라고 보내면 오너가 이어서 고쳐요.";
   if (!fix.ok) {
     await post("⚠️ **최종 수정 확인** 오너의 최종 수정이 실패해서 판정이 반영되지 않았어요. 직접 확인해 주세요.");
@@ -943,7 +980,9 @@ async function verifyFinalFix(cid, ruling, fix, snap, post, { resume }) {
   // 파일이 하나도 안 바뀌었으면 물어볼 것도 없이 반영되지 않은 것
   if (snap !== null && (await gitSnapshot()) === snap) {
     await post(`⚠️ **최종 수정 확인** (NOT_DONE)\n오너가 파일을 하나도 바꾸지 않았어요. 중재 판정이 반영되지 않았어요.\n${hint}`);
-    if (resume) setNote(cid, "직전 중재 판정(FIX)을 네가 반영하지 않은 것으로 확인됐다", `네가 받았던 판정:\n${ruling}`);
+    if (resume) {
+      setNote(cid, "직전 중재 판정(FIX)을 네가 반영하지 않은 것으로 확인됐다", `네가 받았던 판정:\n${ruling}`, { kind: "pending", task });
+    }
     return;
   }
 
@@ -960,7 +999,7 @@ async function verifyFinalFix(cid, ruling, fix, snap, post, { resume }) {
   }
   await post(`⚠️ **최종 수정 확인** (${c})\n${res.text}${usageLine(res.rec)}${res.warn}\n${hint}`);
   if (resume && c === "NOT_DONE") {
-    setNote(cid, "직전 중재 판정(FIX)에 대한 네 최종 수정을 확인한 결과, 반영되지 않은 항목이 있다", res.text);
+    setNote(cid, "직전 중재 판정(FIX)에 대한 네 최종 수정을 확인한 결과, 반영되지 않은 항목이 있다", res.text, { kind: "pending", task });
   }
 }
 
@@ -998,7 +1037,7 @@ export async function arbitrate(cid, task, report, review, reason, post, { resum
     const snap = await gitSnapshot();
     const fix = await ownerRun(cid, finalFixPrompt({ ruling: clip(text) }), { resume, model, task });
     await post(`🛠️ **최종 수정**\n${fix.text}${usageLine(fix.rec)}`);
-    await verifyFinalFix(cid, text, fix, snap, post, { resume });
+    await verifyFinalFix(cid, text, fix, snap, post, { resume, task });
   } else {
     if (resume && ok) {
       setNote(
@@ -1007,6 +1046,7 @@ export async function arbitrate(cid, task, report, review, reason, post, { resum
           ? "직전 검토에서 중재자가 결론을 내리지 않고 사람의 결정에 맡겼다(ESCALATE). 아래 쟁점에 대한 사용자의 결정이 이번 요청에 들어 있을 수 있다"
           : "직전 검토에서 중재자가 판정 형식을 지키지 않아 결론이 나지 않았다. 아래는 중재자가 쓴 내용이다",
         text,
+        { kind: "pending", task },
       );
     }
     await post(`🙋 중재자가 결론을 내리지 못했어요. 직접 확인하고 결정해 주세요.${resume && ok ? told : ""}`);
@@ -1244,7 +1284,7 @@ const HELP_TEXT = `**명령어**
 \`!review 작업\` 오너 작업 → 리뷰어 검토 → (필요 시) 중재자 판정
 \`!schedule [매일|평일|주말|월,수,금] HH:MM 작업\` 예약 · \`!schedule list\` · \`!schedule del 번호\`
 \`!context\` 컨텍스트 상태 · \`!compact [남길 내용] [--show]\` 요약 후 새 세션
-\`!usage\` 사용량 · \`!status\` 상태 · \`!cancel\` 중단 · \`!reset\` 세션 초기화`;
+\`!usage\` 사용량 · \`!status\` 상태 · \`!cancel\` 중단 · \`!reset\` 세션 초기화 · \`!reset all\` 중재 내용까지 초기화`;
 
 /** 디스코드 글자 수 제한에 맞게 나눈다. 이모지 같은 2칸짜리 문자는 쪼개지 않는다. */
 export function chunk(text, size = 1900) {
@@ -1284,10 +1324,18 @@ export async function handleMessage(msg) {
   log.info(`요청: user=${msg.authorId} channel=${cid} text=${JSON.stringify(text.slice(0, 200))}`);
 
   if (text === "!help" || text === "!도움말") return msg.reply(HELP_TEXT);
-  if (text === "!reset") {
+  if (text === "!reset" || text === "!reset all") {
+    // 사용자의 결정을 기다리는 중재 내용은 !reset 해도 남긴다 (!reset all은 전부 버림)
+    const s = sessions[cid];
+    const keep = text === "!reset" && liveNote(cid) && s.note_kind === "pending" ? noteFields(s) : null;
     delete sessions[cid];
+    if (keep) sessions[cid] = keep;
     saveJson(SESSIONS_FILE, sessions);
-    return msg.reply("🔄 세션을 초기화했어요.");
+    return msg.reply(
+      keep
+        ? "🔄 세션을 초기화했어요. 아직 결정하지 않은 중재 내용은 남겨 두었고, 다음 요청 때 오너에게 전달돼요. 그것까지 버리려면 `!reset all`을 보내세요."
+        : "🔄 세션을 초기화했어요.",
+    );
   }
   if (text === "!cancel") {
     const child = running.get(cid);
