@@ -1,8 +1,10 @@
 # Claude Code 디스코드 에이전트
 
-디스코드에서 메시지를 보내면, PC에 로그인된 Claude Code(구독 계정)가 작업하고 결과를 답장합니다.
+디스코드에서 메시지를 보내면, PC에 로그인된 Claude Code(구독 계정)가 작업하고 결과를 답장합니다. Node.js로 만들었습니다.
 
-Claude Code **2.1.330**에서 실제로 실행해 확인했습니다. 2.1.259 이상이 필요합니다 (`claude --version`, 업데이트는 `claude update`).
+Claude Code **2.1.331**에서 실제로 실행해 확인했습니다. 2.1.259 이상이 필요합니다 (`claude --version`, 업데이트는 `claude update`).
+
+> 이전 Python 버전은 [`python` 브랜치](https://github.com/caiperjh000-lab/claude-discord-bot/tree/python)에 남아 있습니다.
 
 ## 설치
 
@@ -10,11 +12,11 @@ Claude Code **2.1.330**에서 실제로 실행해 확인했습니다. 2.1.259 �
 
 필요한 것 (모든 OS 공통)
 
-- Python 3.10 이상
+- Node.js 20.12 이상 (22 LTS 권장)
 - Git
 - Claude Code 2.1.259 이상, 그리고 Claude Code를 쓸 수 있는 구독 계정 (Pro, Max 등)
 
-> 봇은 Linux에서 실제로 실행해 확인했습니다. Windows와 macOS는 같은 코드로 동작하도록 만들었지만 직접 돌려보지는 못했습니다.
+> 확인 범위: Claude Code를 부르는 부분(작업, 검토, 중재, 요약, 예약, 권한 제한)은 Linux에서 실제 Claude Code로 돌려서 확인했습니다. 디스코드에 접속하는 부분은 실제 서버에 연결해 보지 못했고, Windows와 macOS에서도 직접 돌려보지 못했습니다.
 
 ### ① 디스코드 봇 만들기 (공통)
 
@@ -33,8 +35,8 @@ Claude Code **2.1.330**에서 실제로 실행해 확인했습니다. 2.1.259 �
 PowerShell에서 실행합니다. 관리자 권한은 필요 없습니다.
 
 ```powershell
-# 1. Python, Git 설치 (이미 있으면 건너뛰기). 설치 후 PowerShell을 새로 여세요.
-winget install Python.Python.3.12
+# 1. Node.js, Git 설치 (이미 있으면 건너뛰기). 설치 후 PowerShell을 새로 여세요.
+winget install OpenJS.NodeJS.LTS
 winget install Git.Git
 
 # 2. Claude Code 설치 후 로그인
@@ -46,10 +48,8 @@ claude auth status          # loggedIn: true 확인
 git clone https://github.com/caiperjh000-lab/claude-discord-bot.git
 cd claude-discord-bot
 
-# 4. 가상환경과 패키지
-python -m venv .venv
-.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+# 4. 패키지 설치
+npm install
 
 # 5. 설정 파일과 작업 폴더
 copy .env.example .env
@@ -57,8 +57,8 @@ git init $HOME\claude-workspace
 notepad .env                # ③ 설정 참고
 ```
 
-- `Activate.ps1` 실행이 막히면 한 번만 실행: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`
-- `claude`를 찾지 못한다고 나오면 PowerShell을 새로 열거나, `.env`의 `CLAUDE_BIN`에 `claude.exe`의 전체 경로를 넣으세요. (`where.exe claude`로 확인)
+- Claude Code는 위의 **공식 설치 프로그램**으로 설치하세요. `npm install -g`로 설치한 Claude Code는 `claude.cmd` 배치 파일이라 봇이 직접 실행하지 못합니다. 그 경우 `.env`의 `CLAUDE_BIN`에 `claude.exe`의 전체 경로를 넣으세요. (`where.exe claude`로 확인)
+- `npm`이 실행 정책 때문에 막히면 한 번만 실행: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`
 - WSL을 쓴다면 아래 **Linux** 방법을 WSL 터미널 안에서 그대로 따르세요.
 
 </details>
@@ -69,8 +69,8 @@ notepad .env                # ③ 설정 참고
 터미널에서 실행합니다. [Homebrew](https://brew.sh)가 있다고 가정합니다.
 
 ```bash
-# 1. Python, Git 설치 (이미 있으면 건너뛰기)
-brew install python git
+# 1. Node.js, Git 설치 (이미 있으면 건너뛰기)
+brew install node git
 
 # 2. Claude Code 설치 후 로그인
 curl -fsSL https://claude.ai/install.sh | bash
@@ -81,10 +81,8 @@ claude auth status          # loggedIn: true 확인
 git clone https://github.com/caiperjh000-lab/claude-discord-bot.git
 cd claude-discord-bot
 
-# 4. 가상환경과 패키지
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+# 4. 패키지 설치
+npm install
 
 # 5. 설정 파일과 작업 폴더
 cp .env.example .env
@@ -101,9 +99,13 @@ open -e .env                # ③ 설정 참고
 <summary><b>Linux (Ubuntu / Debian)</b></summary>
 
 ```bash
-# 1. Python, Git 설치
+# 1. Node.js 22, Git 설치
+#    (apt 기본 저장소의 nodejs는 버전이 낮을 수 있어 NodeSource 저장소를 씁니다)
 sudo apt update
-sudo apt install -y python3 python3-venv python3-pip git curl
+sudo apt install -y git curl
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt install -y nodejs
+node --version              # v20.12 이상인지 확인
 
 # 2. Claude Code 설치 후 로그인
 curl -fsSL https://claude.ai/install.sh | bash
@@ -114,10 +116,8 @@ claude auth status          # loggedIn: true 확인
 git clone https://github.com/caiperjh000-lab/claude-discord-bot.git
 cd claude-discord-bot
 
-# 4. 가상환경과 패키지
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+# 4. 패키지 설치
+npm install
 
 # 5. 설정 파일과 작업 폴더
 cp .env.example .env
@@ -131,7 +131,7 @@ nano .env                   # ③ 설정 참고
 
 </details>
 
-Claude Code 설치 명령이 바뀌었을 수 있으니, 안 되면 [공식 설치 문서](https://code.claude.com/docs/en/setup)를 확인하세요.
+설치 명령이 바뀌었을 수 있으니, 안 되면 [Claude Code 설치 문서](https://code.claude.com/docs/en/setup)와 [Node.js 내려받기](https://nodejs.org/ko/download)를 확인하세요.
 
 ### ③ 설정 (공통)
 
@@ -144,31 +144,34 @@ ALLOWED_USER_IDS=①에서 복사한 내 사용자 ID
 
 - `WORKING_DIR`: Claude가 작업할 폴더. 기본값은 홈 폴더의 `claude-workspace`입니다. 다른 프로젝트 폴더를 쓰려면 그 경로로 바꾸세요. **git 저장소여야** 검토 기능이 제대로 동작합니다.
 - 봇 폴더와 작업 폴더는 서로 다른 폴더로 두세요.
+- `.env`는 봇 폴더에서 실행할 때 자동으로 읽힙니다.
 
 ### ④ 실행
 
-봇 폴더에서 가상환경을 켠 상태로 실행합니다.
+봇 폴더에서 실행합니다.
 
 ```bash
-python bot.py
+npm start
 ```
 
-`로그인: 봇이름` 로그가 보이면 성공입니다. 디스코드에서 봇에게 DM으로 `!help`를 보내 보세요.
+`로그인: 봇이름` 로그가 보이면 성공입니다. 디스코드에서 봇에게 DM으로 `!help`를 보내 보세요. 끌 때는 `Ctrl+C`를 누릅니다.
 
-다음에 다시 켤 때는 봇 폴더에서 가상환경만 켜고 실행하면 됩니다.
+Claude Code와 디스코드 없이 돌아가는 단위 시험도 있습니다.
 
-| OS | 가상환경 켜기 |
-|---|---|
-| Windows | `.venv\Scripts\Activate.ps1` |
-| macOS / Linux | `source .venv/bin/activate` |
+```bash
+npm test
+```
 
 문제가 생기면
 
 | 증상 | 확인할 것 |
 |---|---|
+| `DISCORD_BOT_TOKEN이 비어 있습니다` | 봇 폴더에 `.env`가 있는지, 봇 폴더에서 실행했는지 |
 | `ALLOWED_USER_IDS가 비어 있습니다` | `.env`에 사용자 ID를 넣었는지 |
 | `'claude' 실행 파일을 찾을 수 없습니다` | 터미널을 새로 열었는지, `claude --version`이 되는지 |
-| 봇이 메시지에 반응하지 않음 | **Message Content Intent**를 켰는지, DM이나 멘션으로 보냈는지 |
+| `Cannot find package 'discord.js'` | 봇 폴더에서 `npm install`을 했는지 |
+| `Used disallowed intents` 오류로 종료 | 개발자 포털에서 **Message Content Intent**를 켰는지 |
+| 봇이 메시지에 반응하지 않음 | DM이나 멘션으로 보냈는지, 내 ID가 `ALLOWED_USER_IDS`에 있는지 |
 | 답장이 인증 오류 | `claude auth status`로 로그인 상태 확인 |
 
 ## 사용법

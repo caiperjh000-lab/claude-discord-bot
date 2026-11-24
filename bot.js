@@ -1,0 +1,1274 @@
+/**
+ * 디스코드 → Claude Code(구독 로그인) 에이전트 봇 (Node.js)
+ *
+ * - 허용된 디스코드 사용자 ID만 명령 가능
+ * - 채널마다 Claude 세션을 이어감 (--resume)
+ * - 채널당 한 번에 하나의 작업만 실행
+ * - 기본은 파일 읽기/수정만 허용, Bash는 .env에서 켜야 함
+ * - 스케줄러: 정해진 시간에 작업을 실행하고 결과를 채널에 보냄
+ * - 역할별 권한: 오너(쓰기 가능) · 리뷰어(읽기 전용) · 중재자(읽기 전용)
+ * - 검토: 오너가 작업하면 리뷰어가 확인하고, 지적이 있으면 오너가 고침.
+ *         합의가 안 되면 중재자가 판정하고 종료 (무한 루프 방지)
+ * - 토큰 절약: 필요한 도구만 불러오기, 용도별 모델 분리, 세션 자동 압축(요약 인계),
+ *             변경 없으면 검토 생략, 예약 작업은 새 세션, 하루 실행 한도, 사용량 기록
+ *
+ * Claude Code 2.1.259 이상 필요.
+ *
+ * 명령어
+ *   아무 메시지                     → Claude에게 작업 전달
+ *   !review <작업>                  → 작업 후 검토 에이전트까지 실행
+ *   !schedule 09:00 <작업>          → 매일 09:00 실행
+ *   !schedule 평일 09:00 <작업>     → 월~금 (주말 / 매일 / 월,수,금 도 가능)
+ *   !schedule 09:00 !review <작업>  → 예약 작업에도 검토 적용
+ *   !schedule list / !schedule del <번호>
+ *   !context                        → 컨텍스트가 얼마나 찼는지, 매번 읽히는 지침 파일 크기
+ *   !compact [남길 내용] [--show]   → 세션을 요약해서 새 세션으로 넘김
+ *   !usage                          → 오늘·이번 주 사용량
+ *   !reset / !cancel / !status / !help
+ */
+
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+// .env 읽기 (이미 설정된 환경변수는 덮어쓰지 않음)
+try {
+  process.loadEnvFile();
+} catch {
+  /* .env가 없으면 환경변수만 사용 */
+}
+
+// ── 설정 ──────────────────────────────────────────────
+const E = process.env;
+const IS_WIN = process.platform === "win32";
+
+function fail(msg) {
+  console.error(msg);
+  process.exit(1);
+}
+
+const str = (name, def = "") => (E[name] ?? def).trim();
+function int(name, def) {
+  const raw = str(name, String(def));
+  const n = Number.parseInt(raw, 10);
+  if (Number.isNaN(n)) fail(`${name}의 값 '${raw}'은(는) 숫자가 아닙니다.`);
+  return n;
+}
+const bool = (name, def) => ["1", "true", "yes", "on"].includes(str(name, String(def)).toLowerCase());
+// 디스코드 ID는 자릿수가 커서 숫자로 바꾸면 값이 깨진다. 항상 문자열로 다룬다.
+const ids = (name) => new Set(str(name).split(",").map((x) => x.trim()).filter(Boolean));
+
+/** 따옴표를 인식하는 간단한 인자 분리 */
+export function shellSplit(s) {
+  const out = [];
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let m;
+  while ((m = re.exec(s))) out.push(m[1] ?? m[2] ?? m[3]);
+  return out;
+}
+
+function expandHome(p) {
+  if (p === "~") return os.homedir();
+  if (p.startsWith("~/") || p.startsWith("~\\")) return path.join(os.homedir(), p.slice(2));
+  return p;
+}
+
+const TOKEN = str("DISCORD_BOT_TOKEN");
+const ALLOWED_USER_IDS = ids("ALLOWED_USER_IDS");
+const ALLOWED_CHANNEL_IDS = ids("ALLOWED_CHANNEL_IDS");
+export const WORKING_DIR = path.resolve(expandHome(str("WORKING_DIR", "~/claude-workspace")));
+const CLAUDE_BIN = str("CLAUDE_BIN", "claude");
+const CLAUDE_EXTRA_ARGS = shellSplit(str("CLAUDE_EXTRA_ARGS"));
+const PERMISSION_MODE = str("PERMISSION_MODE", "acceptEdits");
+const ALLOWED_TOOLS = str("ALLOWED_TOOLS", "Read,Edit,Write,Glob,Grep");
+const MAX_TURNS = str("MAX_TURNS", "30");
+const TIMEOUT_SEC = int("TIMEOUT_SEC", 900);
+const TIMEZONE = str("TIMEZONE", "Asia/Seoul");
+
+// 리뷰어 에이전트
+const REVIEW_MODE = str("REVIEW_MODE", "command"); // off | command | always
+const REVIEW_ROUNDS = int("REVIEW_ROUNDS", 1);
+export const REVIEW_TOOLS = str("REVIEW_TOOLS", "Read,Glob,Grep");
+export const REVIEW_MODEL = str("REVIEW_MODEL", "sonnet");
+const REVIEW_MAX_TURNS = str("REVIEW_MAX_TURNS", "15");
+const REVIEW_SKIP_IF_NO_CHANGES = bool("REVIEW_SKIP_IF_NO_CHANGES", true);
+
+// 중재자 에이전트: 오너와 리뷰어가 합의하지 못하면 판정을 내림 (읽기 전용)
+const ARBITER_MODE = str("ARBITER_MODE", "on"); // on | off
+const ARBITER_MODEL = str("ARBITER_MODEL"); // 비우면 Claude Code 기본값
+const ARBITER_TOOLS = str("ARBITER_TOOLS", "Read,Glob,Grep");
+const ARBITER_MAX_TURNS = str("ARBITER_MAX_TURNS", "15");
+
+// 역할별 권한: 오너만 쓰기 가능. 리뷰어·중재자에게는 아래 도구를 명시적으로 금지.
+const WRITE_TOOLS = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+const READONLY_DENY = WRITE_TOOLS.join(",");
+
+// 파일 도구는 --allowedTools에 넣지 않는다.
+// 넣으면 '어느 경로든 허용'이 되어 작업 폴더 밖(~/.ssh, 봇의 .env 등)까지 읽고 쓸 수 있다.
+// 빼 두면 권한 모드가 작업 폴더 안에서만 읽기·수정을 허용하고, 밖은 거부한다.
+const FILE_TOOLS = new Set(["Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "Glob", "Grep"]);
+
+// 모든 역할에 적용되는 금지 규칙 (비밀 파일 보호)
+const DENY_RULES = str("DENY_RULES", "Read(./.env),Read(./**/.env),Edit(./.env),Edit(./**/.env)");
+
+/** 쉼표로 나누되 괄호 안의 쉼표는 건드리지 않는다. */
+export function splitTools(tools) {
+  return tools.split(/,(?![^()]*\))/).map((t) => t.trim()).filter(Boolean);
+}
+
+/** 읽기 전용 역할의 도구 목록에 쓰기 수단이 섞여 있으면 시작을 거부. */
+function checkReadonly(name, tools) {
+  for (const t of splitTools(tools)) {
+    if (WRITE_TOOLS.includes(t.split("(")[0]) || t === "Bash") {
+      fail(
+        `${name}에 쓰기 가능한 도구 '${t}'가 들어 있습니다. ` +
+          "리뷰어·중재자는 읽기 전용이어야 합니다. " +
+          "(Bash는 'Bash(git diff *)'처럼 범위를 지정해야 합니다)",
+      );
+    }
+  }
+}
+checkReadonly("REVIEW_TOOLS", REVIEW_TOOLS);
+checkReadonly("ARBITER_TOOLS", ARBITER_TOOLS);
+
+// 토큰 절약
+export const MODEL = str("MODEL"); // 비우면 Claude Code 기본값
+const SCHEDULE_MODEL = str("SCHEDULE_MODEL"); // 비우면 MODEL
+// 오너가 쓸 수 있는 내장 도구를 ALLOWED_TOOLS에 적힌 것으로만 제한하고 MCP 서버도 불러오지 않음.
+const MINIMAL_TOOLS = bool("MINIMAL_TOOLS", true);
+// 리뷰어·중재자에게 프롬프트로 넘겨주는 git 변경 내역 최대 길이
+const REVIEW_DIFF_MAX_CHARS = int("REVIEW_DIFF_MAX_CHARS", 12000);
+const SCHEDULE_NEW_SESSION = bool("SCHEDULE_NEW_SESSION", true);
+const COMPACT_AFTER_RUNS = int("COMPACT_AFTER_RUNS", 15); // 0 = 끔
+const COMPACT_AFTER_TOKENS = int("COMPACT_AFTER_TOKENS", 150000); // 0 = 끔
+const REPORT_MAX_CHARS = int("REPORT_MAX_CHARS", 3000);
+const DAILY_RUN_LIMIT = int("DAILY_RUN_LIMIT", 0); // 0 = 무제한
+const SHOW_USAGE = bool("SHOW_USAGE", true);
+const CONTEXT_WINDOW = int("CONTEXT_WINDOW", 200000);
+const CONTEXT_WARN_PCT = int("CONTEXT_WARN_PCT", 70); // 0 = 경고 끔
+
+const STATE_DIR = path.resolve(expandHome(str("STATE_DIR", ".")));
+const SESSIONS_FILE = path.join(STATE_DIR, "sessions.json");
+const SCHEDULES_FILE = path.join(STATE_DIR, "schedules.json");
+const USAGE_FILE = path.join(STATE_DIR, "usage.json");
+const LOG_FILE = path.join(STATE_DIR, "audit.log");
+
+if (!TOKEN) fail("DISCORD_BOT_TOKEN이 비어 있습니다. .env에 봇 토큰을 넣으세요.");
+
+const MODES = new Set(["acceptEdits", "auto", "manual", "dontAsk", "plan", "default"]);
+if (!MODES.has(PERMISSION_MODE)) {
+  fail(
+    `PERMISSION_MODE '${PERMISSION_MODE}'는 쓸 수 없습니다. ` +
+      "acceptEdits | manual | dontAsk | plan | auto 중 하나를 쓰세요. " +
+      "(bypassPermissions는 작업 폴더 제한이 풀리므로 막아 두었습니다)",
+  );
+}
+if (!["acceptEdits", "auto"].includes(PERMISSION_MODE)) {
+  console.warn(
+    `[경고] PERMISSION_MODE=${PERMISSION_MODE}: 오너 에이전트가 파일을 수정하지 못합니다. ` +
+      "수정하게 하려면 acceptEdits로 두세요.",
+  );
+}
+if (ALLOWED_USER_IDS.size === 0) {
+  fail("ALLOWED_USER_IDS가 비어 있습니다. 본인 디스코드 사용자 ID를 넣으세요.");
+}
+try {
+  new Intl.DateTimeFormat("en-US", { timeZone: TIMEZONE });
+} catch {
+  fail(`TIMEZONE '${TIMEZONE}'을(를) 알 수 없습니다. 예: Asia/Seoul`);
+}
+
+/** PATH에서 실행 파일 찾기 */
+function which(cmd) {
+  const hasSep = cmd.includes("/") || cmd.includes("\\");
+  const exts = IS_WIN ? ["", ...(E.PATHEXT || ".EXE;.CMD;.BAT").split(";")] : [""];
+  const dirs = hasSep ? [""] : (E.PATH || "").split(path.delimiter);
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const full = hasSep ? expandHome(cmd) + ext : path.join(dir, cmd + ext);
+      try {
+        if (!fs.statSync(full).isFile()) continue;
+        if (!IS_WIN) fs.accessSync(full, fs.constants.X_OK);
+        return full;
+      } catch {
+        /* 다음 후보 */
+      }
+    }
+  }
+  return null;
+}
+
+const CLAUDE_PATH = which(CLAUDE_BIN);
+if (!CLAUDE_PATH) {
+  fail(`'${CLAUDE_BIN}' 실행 파일을 찾을 수 없습니다. Claude Code를 설치하거나 CLAUDE_BIN에 전체 경로를 넣으세요.`);
+}
+if (IS_WIN && /\.(cmd|bat)$/i.test(CLAUDE_PATH)) {
+  fail(
+    `'${CLAUDE_PATH}'는 배치 파일이라 직접 실행할 수 없습니다. ` +
+      "Claude Code를 공식 설치 프로그램으로 설치하거나, CLAUDE_BIN에 claude.exe의 전체 경로를 넣으세요.",
+  );
+}
+
+fs.mkdirSync(WORKING_DIR, { recursive: true });
+fs.mkdirSync(STATE_DIR, { recursive: true });
+
+// ── 로그 ──────────────────────────────────────────────
+function writeLog(level, msg) {
+  const line = `${new Date().toISOString()} [${level}] ${msg}`;
+  (level === "INFO" ? console.log : console.error)(line);
+  try {
+    fs.appendFileSync(LOG_FILE, line + "\n", "utf8");
+  } catch {
+    /* 로그 기록 실패는 무시 */
+  }
+}
+const log = {
+  info: (m) => writeLog("INFO", m),
+  warn: (m) => writeLog("WARNING", m),
+  error: (m, e) => writeLog("ERROR", e ? `${m}\n${e.stack || e}` : m),
+};
+
+// ── 상태 저장 ─────────────────────────────────────────
+function loadJson(file, def) {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return def;
+  }
+}
+
+function saveJson(file, data) {
+  const tmp = file.replace(/\.json$/, "") + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
+  fs.renameSync(tmp, file);
+}
+
+// sessions[channel] = { id: 세션ID, runs: 실행 횟수, carry: 이전 세션 요약 }
+export const sessions = loadJson(SESSIONS_FILE, {});
+for (const [k, v] of Object.entries(sessions)) {
+  if (typeof v === "string") sessions[k] = { id: v, runs: 0 };
+}
+export const schedules = loadJson(SCHEDULES_FILE, []);
+export const usage = loadJson(USAGE_FILE, {}); // 날짜 → 합계
+export const running = new Map(); // 채널 ID → 실행 중인 프로세스
+export const cancelled = new Set();
+
+/** 채널당 한 번에 하나만 실행하기 위한 잠금 */
+class Mutex {
+  #tail = Promise.resolve();
+  #count = 0;
+  get locked() {
+    return this.#count > 0;
+  }
+  async run(fn) {
+    this.#count++;
+    const prev = this.#tail;
+    let release;
+    this.#tail = new Promise((r) => (release = r));
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      this.#count--;
+      release();
+    }
+  }
+}
+const locks = new Map();
+function lockFor(cid) {
+  if (!locks.has(cid)) locks.set(cid, new Mutex());
+  return locks.get(cid);
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ── 프로세스 ──────────────────────────────────────────
+function signalProc(child, force) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  try {
+    if (!IS_WIN) {
+      // detached로 띄웠으므로 음수 PID = 프로세스 그룹 전체 (Bash 도구가 띄운 자식 포함)
+      process.kill(-child.pid, force ? "SIGKILL" : "SIGTERM");
+    } else if (force) {
+      spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+    } else {
+      child.kill();
+    }
+  } catch {
+    /* 이미 끝난 프로세스 */
+  }
+}
+
+/** Claude를 먼저 정상 종료(SIGTERM)시키고, 안 끝나면 강제 종료. */
+export async function stopProc(child, graceMs = 5000) {
+  signalProc(child, false);
+  const done = await Promise.race([child.exited.then(() => true), sleep(graceMs).then(() => false)]);
+  if (!done) {
+    signalProc(child, true);
+    await Promise.race([child.exited, sleep(5000)]);
+  }
+}
+
+/** 프로세스를 띄우고 표준 입력으로 input을 넘긴 뒤 출력을 모은다. */
+function spawnCollect(cmd, args, { cwd, env, input, onSpawn }) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, {
+      cwd,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: !IS_WIN, // 새 프로세스 그룹 (그룹 단위로 종료하기 위해)
+      windowsHide: true,
+    });
+    const out = [];
+    const err = [];
+    child.stdout.on("data", (d) => out.push(d));
+    child.stderr.on("data", (d) => err.push(d));
+    child.stdin.on("error", () => {}); // 프로세스가 먼저 끝난 경우(EPIPE) 무시
+    let settled = false;
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      resolve({ code, stdout: Buffer.concat(out).toString("utf8"), stderr: Buffer.concat(err).toString("utf8") });
+    };
+    child.exited = new Promise((r) => child.once("close", r));
+    child.once("error", (e) => {
+      err.push(Buffer.from(String(e.message)));
+      finish(-1);
+    });
+    child.once("close", (code, sig) => finish(code ?? (sig ? 128 : 0)));
+    onSpawn?.(child);
+    child.stdin.end(input ?? "");
+  });
+}
+
+// ── 시간 ──────────────────────────────────────────────
+const WEEKDAY_INDEX = { Mon: 0, Tue: 1, Wed: 2, Thu: 3, Fri: 4, Sat: 5, Sun: 6 };
+const partsFmt = new Intl.DateTimeFormat("en-US", {
+  timeZone: TIMEZONE,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  weekday: "short",
+  hourCycle: "h23",
+});
+
+/** 설정한 시간대 기준의 날짜·시각·요일(월=0) */
+export function nowParts(date = new Date()) {
+  const p = Object.fromEntries(partsFmt.formatToParts(date).map((x) => [x.type, x.value]));
+  return { date: `${p.year}-${p.month}-${p.day}`, hm: `${p.hour}:${p.minute}`, weekday: WEEKDAY_INDEX[p.weekday] };
+}
+
+export const today = () => nowParts().date;
+
+/** 'YYYY-MM-DD'에서 n일 전 날짜 */
+export function daysBefore(dateStr, n) {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d - n)).toISOString().slice(0, 10);
+}
+
+// ── 사용량 기록 ───────────────────────────────────────
+function recordUsage(data, role) {
+  const u = data.usage || {};
+  const rec = {
+    input: u.input_tokens || 0,
+    output: u.output_tokens || 0,
+    cache_read: u.cache_read_input_tokens || 0,
+    cache_write: u.cache_creation_input_tokens || 0,
+    turns: data.num_turns || 0,
+  };
+  // 현재 컨텍스트 크기 = 마지막 호출 한 번의 입력량 (usage 합계는 여러 턴의 합이라 부풀려짐)
+  const its = u.iterations || [];
+  if (its.length) {
+    const last = its[its.length - 1];
+    rec.ctx = (last.input_tokens || 0) + (last.cache_read_input_tokens || 0) + (last.cache_creation_input_tokens || 0);
+  } else {
+    rec.ctx = Math.floor((rec.input + rec.cache_read + rec.cache_write) / Math.max(1, rec.turns));
+  }
+  // 모델이 보고한 컨텍스트 창 크기
+  const windows = Object.values(data.modelUsage || {}).map((m) => m.contextWindow || 0);
+  rec.window = windows.length ? Math.max(...windows) : 0;
+  // 권한이 없어 거부된 도구
+  rec.denied = [...new Set((data.permission_denials || []).map((d) => d.tool_name || "?"))].sort();
+
+  const day = (usage[today()] ??= { runs: 0, by_role: {} });
+  day.runs += 1;
+  const r = (day.by_role[role] ??= { runs: 0, input: 0, output: 0, cache_read: 0, cache_write: 0 });
+  r.runs += 1;
+  for (const k of ["input", "output", "cache_read", "cache_write"]) r[k] += rec[k];
+  // 30일 지난 기록은 정리
+  const cutoff = daysBefore(today(), 30);
+  for (const d of Object.keys(usage)) if (d < cutoff) delete usage[d];
+  saveJson(USAGE_FILE, usage);
+  return rec;
+}
+
+const runsToday = () => usage[today()]?.runs || 0;
+
+/** 이번 실행에서 읽은 입력 토큰 합계 (여러 턴 합산) */
+const contextTokens = (rec) => rec.input + rec.cache_read + rec.cache_write;
+
+/** 'Read,Bash(git diff *)' → 'Read,Bash' (--tools에 넘길 도구 이름 목록) */
+export function baseTools(tools) {
+  const names = [];
+  for (const t of splitTools(tools)) {
+    const name = t.split("(")[0].trim();
+    if (name && !names.includes(name)) names.push(name);
+  }
+  return names.join(",");
+}
+
+/** 이 채널 세션의 컨텍스트 창 크기 (모델이 보고한 값, 없으면 설정값) */
+const windowOf = (cid) => sessions[cid]?.window || CONTEXT_WINDOW;
+
+export const fmtK = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+
+// ── Claude 실행 ────────────────────────────────────────
+/**
+ * Claude Code를 실행하고 { text, ok, rec }를 돌려준다.
+ * resume=true  → 채널 세션을 이어가고 세션 정보를 저장
+ * resume=false → 새 세션으로 실행하고 저장하지 않음 (검토·예약용)
+ */
+export async function runClaude(cid, prompt, opts = {}) {
+  const {
+    resume = true,
+    tools = ALLOWED_TOOLS,
+    disallowed = "",
+    permissionMode = PERMISSION_MODE,
+    maxTurns = MAX_TURNS,
+    model = MODEL,
+    role = "work",
+    minimal = MINIMAL_TOOLS,
+    retried = false,
+  } = opts;
+
+  if (DAILY_RUN_LIMIT && runsToday() >= DAILY_RUN_LIMIT) {
+    return { text: `🚫 오늘 실행 한도(${DAILY_RUN_LIMIT}회)에 도달했어요.`, ok: false, rec: null };
+  }
+
+  const sess = resume ? sessions[cid] || {} : {};
+  let input = prompt;
+
+  // 이전 세션 요약이 있으면 새 세션 첫 메시지에 붙여서 이어감
+  if (resume && !sess.id && sess.carry) {
+    input = `[이전 대화 요약]\n${sess.carry}\n\n[이번 요청]\n${prompt}`;
+  }
+
+  // 프롬프트는 인자가 아니라 표준 입력으로 넘긴다.
+  // ("--"로 시작하는 메시지가 옵션으로 해석되는 것과 길이 제한을 피함)
+  const args = [
+    "-p",
+    "--output-format", "json",
+    "--permission-mode", permissionMode,
+    // 승인이 필요한 요청은 물어볼 사람이 없으니 바로 거부하고, 재시도하지 않게 함
+    "--permission-prompts", "none",
+    "--max-turns", String(maxTurns),
+  ];
+  // 자동 승인 규칙: 범위 없는 파일 도구는 제외 (작업 폴더 제한을 유지하기 위해)
+  const allow = splitTools(tools).filter((t) => !FILE_TOOLS.has(t));
+  if (allow.length) args.push("--allowedTools", allow.join(","));
+  if (minimal) {
+    // 적힌 도구만 불러오고, MCP 서버와 브라우저(Chrome) 도구는 불러오지 않음
+    args.push("--tools", baseTools(tools), "--strict-mcp-config", "--no-chrome");
+  }
+  const deny = [disallowed, DENY_RULES].filter(Boolean).join(",");
+  if (deny) args.push("--disallowedTools", deny);
+  if (model) args.push("--model", model);
+  if (sess.id) args.push("--resume", sess.id);
+  args.push(...CLAUDE_EXTRA_ARGS);
+
+  // API 키가 있으면 구독 대신 API로 과금되므로 제거, 봇 토큰도 넘기지 않음
+  const env = { ...process.env };
+  for (const k of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "DISCORD_BOT_TOKEN"]) delete env[k];
+
+  let child;
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    if (child) stopProc(child);
+  }, TIMEOUT_SEC * 1000);
+
+  let res;
+  try {
+    res = await spawnCollect(CLAUDE_PATH, args, {
+      cwd: WORKING_DIR,
+      env,
+      input,
+      onSpawn: (c) => {
+        child = c;
+        running.set(cid, c);
+      },
+    });
+  } finally {
+    clearTimeout(timer);
+    running.delete(cid);
+  }
+  const { code, stdout, stderr } = res;
+
+  if (cancelled.has(cid)) {
+    cancelled.delete(cid);
+    return { text: "🛑 중단됨", ok: false, rec: null };
+  }
+  if (timedOut) {
+    return { text: `⏱️ ${TIMEOUT_SEC}초 시간 초과로 중단했어요.`, ok: false, rec: null };
+  }
+
+  // 저장된 세션이 사라졌으면(만료·삭제) 세션을 버리고 새로 한 번 더 시도
+  if (sess.id && !retried) {
+    const blob = (stderr + stdout).toLowerCase();
+    if (blob.includes("no conversation found") || blob.includes("session not found")) {
+      log.warn(`세션 ${sess.id} 을(를) 찾을 수 없어 새 세션으로 재시도`);
+      delete sessions[cid];
+      saveJson(SESSIONS_FILE, sessions);
+      return runClaude(cid, prompt, { ...opts, retried: true });
+    }
+  }
+
+  if (code !== 0 && !stdout.trim()) {
+    return { text: `❌ 실행 실패 (code ${code})\n\`\`\`${stderr.slice(-1500)}\`\`\``, ok: false, rec: null };
+  }
+
+  let data;
+  try {
+    data = JSON.parse(stdout);
+  } catch {
+    return { text: stdout || "(출력 없음)", ok: true, rec: null };
+  }
+
+  const rec = recordUsage(data, role);
+
+  if (resume && data.session_id) {
+    const s = (sessions[cid] ??= {});
+    s.id = data.session_id;
+    s.runs = (s.runs || 0) + 1;
+    s.last_ctx = rec.ctx;
+    if (rec.window) s.window = rec.window;
+    delete s.carry;
+    delete s.carry_keep;
+    saveJson(SESSIONS_FILE, sessions);
+  }
+
+  let text = data.result || "";
+  if (data.subtype === "error_max_turns") {
+    text = (text ? text + "\n" : "") + `최대 턴 수(${maxTurns})에 도달해서 멈췄어요. 이어서 하려면 '계속해줘'라고 보내세요.`;
+  }
+  text ||= "(결과 없음)";
+  if (data.is_error) return { text: "⚠️ " + text, ok: false, rec };
+  return { text, ok: true, rec };
+}
+
+/** 컨텍스트가 이 크기를 넘으면 자동 압축 (창 크기와 COMPACT_AFTER_TOKENS 중 작은 쪽) */
+function compactLimit(cid) {
+  const w = windowOf(cid);
+  return COMPACT_AFTER_TOKENS ? Math.min(w, COMPACT_AFTER_TOKENS) : w;
+}
+
+/** 컨텍스트가 경고 기준을 넘으면 한 줄 안내 */
+function contextHint(cid) {
+  const limit = compactLimit(cid);
+  if (!CONTEXT_WARN_PCT || !limit) return "";
+  const ctx = sessions[cid]?.last_ctx || 0;
+  const pct = (ctx / limit) * 100;
+  if (pct < CONTEXT_WARN_PCT) return "";
+  return (
+    `\n-# 🌊 컨텍스트 ${fmtK(ctx)} (자동 압축 기준의 ${pct.toFixed(0)}%). ` +
+    "`!compact 남길 내용`으로 정리하면 다음 요청이 가볍고 정확해져요."
+  );
+}
+
+function usageLine(rec) {
+  if (!rec) return "";
+  let out = "";
+  if (rec.denied?.length) out += `\n-# 🚫 권한이 없어 거부된 도구: ${rec.denied.join(", ")}`;
+  if (SHOW_USAGE) {
+    out += `\n-# 입력 ${fmtK(contextTokens(rec))} (캐시 ${fmtK(rec.cache_read)}) · 출력 ${fmtK(rec.output)} · ${rec.turns}턴`;
+  }
+  return out;
+}
+
+// ── 세션 자동 압축 ────────────────────────────────────
+const SUMMARY_PROMPT = `지금까지의 대화를 다음 세션이 이어받을 수 있게 요약해라.
+- 목표와 현재 진행 상태
+- 내린 결정과 그 이유
+- 수정한 파일 목록
+- 남은 할 일
+15줄 이내, 군더더기 없이. 도구는 쓰지 말고 바로 답해라.`;
+
+function needsCompact(cid) {
+  const s = sessions[cid] || {};
+  if (!s.id) return false;
+  if (COMPACT_AFTER_RUNS && (s.runs || 0) >= COMPACT_AFTER_RUNS) return true;
+  if ((s.last_ctx || 0) >= compactLimit(cid) * 0.95) return true;
+  return false;
+}
+
+/** 대략적인 토큰 수 (한글 섞인 텍스트 기준 2.5자 ≈ 1토큰) */
+const estTokens = (text) => Math.floor(text.length / 2.5);
+
+/**
+ * 현재 세션을 요약하고 다음 요청부터 새 세션 + 요약으로 시작.
+ * keep: 꼭 남길 내용 지시 (예: '결정 사항과 수정한 파일만 남겨')
+ */
+export async function compact(cid, keep = "", { show = false } = {}) {
+  const s = sessions[cid] || {};
+  if (!s.id) return "압축할 세션이 없어요.";
+  const before = s.last_ctx || 0;
+  let prompt = SUMMARY_PROMPT;
+  if (keep) prompt += `\n\n[사용자 지시 — 이 기준을 최우선으로]\n${keep}`;
+  // 요약은 오너와 똑같은 모델·도구 설정으로 실행한다.
+  // 모델이나 도구 구성을 바꾸면 프롬프트 캐시가 깨져서, 가장 긴 대화를 통째로 다시 읽게 된다.
+  const { text: summary, ok } = await runClaude(cid, prompt, { resume: true, maxTurns: "1", role: "summary" });
+  if (!ok) return `요약에 실패해서 세션을 유지했어요.\n${summary}`;
+  sessions[cid] = { carry: summary.slice(0, 4000), runs: 0, carry_keep: keep };
+  saveJson(SESSIONS_FILE, sessions);
+  log.info(`세션 압축: channel=${cid} keep=${JSON.stringify(keep.slice(0, 100))}`);
+  let msg = `🗜️ 세션을 요약해서 새로 시작해요. (약 ${fmtK(before)} → 요약 ${fmtK(estTokens(summary))})`;
+  if (show) msg += `\n\`\`\`\n${summary.slice(0, 1500)}\n\`\`\``;
+  return msg;
+}
+
+// ── 컨텍스트 확인 ─────────────────────────────────────
+function bar(pct, width = 20) {
+  const filled = Math.min(width, Math.round((pct / 100) * width));
+  return "█".repeat(filled) + "░".repeat(width - filled);
+}
+
+export function contextReport(cid) {
+  const s = sessions[cid] || {};
+  const lines = ["**📊 컨텍스트 상태**"];
+
+  if (s.id) {
+    const ctx = s.last_ctx || 0;
+    const win = windowOf(cid);
+    const limit = compactLimit(cid);
+    const pct = limit ? (ctx / limit) * 100 : 0;
+    lines.push(`\`${bar(pct)}\` ${fmtK(ctx)} / 자동 압축 기준 ${fmtK(limit)} (${pct.toFixed(0)}%)`);
+    lines.push(
+      `모델 컨텍스트 창 ${fmtK(win)} · 세션 실행 ${s.runs || 0}회` +
+        (COMPACT_AFTER_RUNS ? ` (자동 압축 ${COMPACT_AFTER_RUNS}회)` : ""),
+    );
+  } else if (s.carry) {
+    lines.push(`새 세션 대기 중 · 이전 요약 약 ${fmtK(estTokens(s.carry))} 토큰을 이어받음`);
+  } else {
+    lines.push("세션 없음 (다음 요청이 새로 시작)");
+  }
+
+  // 매 요청마다 자동으로 읽히는 파일
+  const mdFiles = [
+    path.join(WORKING_DIR, "CLAUDE.md"),
+    path.join(WORKING_DIR, "CLAUDE.local.md"),
+    path.join(WORKING_DIR, ".claude", "CLAUDE.md"),
+    path.join(os.homedir(), ".claude", "CLAUDE.md"),
+  ].filter((p) => {
+    try {
+      return fs.statSync(p).isFile();
+    } catch {
+      return false;
+    }
+  });
+  if (mdFiles.length) {
+    lines.push("\n**매 요청마다 읽히는 지침 파일**");
+    for (const p of mdFiles) {
+      const t = estTokens(fs.readFileSync(p, "utf8"));
+      lines.push(`- \`${p}\` 약 ${fmtK(t)}${t > 3000 ? " ⚠️ 길어요" : ""}`);
+    }
+  }
+
+  // 조언
+  if (s.id) {
+    const limit = compactLimit(cid);
+    const pct = limit ? ((s.last_ctx || 0) / limit) * 100 : 0;
+    if (pct >= 70) {
+      lines.push("\n💡 꽤 찼어요. 주제를 바꾸기 전이라면 `!compact 결정 사항과 수정한 파일만 남겨`를 추천해요.");
+    } else if (pct >= 40) {
+      lines.push("\n💡 아직 여유 있어요. 작업 단위가 끝나면 `!compact`로 정리하세요.");
+    }
+  }
+
+  lines.push(
+    "\n-# 크기는 Claude Code가 보고한 마지막 호출의 입력 토큰 수예요. " +
+      "항목별 내역은 터미널의 `/context`에서만 볼 수 있어요.",
+  );
+  return lines.join("\n");
+}
+
+// ── 오너 · 리뷰어 · 중재자 ────────────────────────────
+//   오너    : 작업·수정 담당. 유일하게 쓰기 권한이 있음 (ALLOWED_TOOLS)
+//   리뷰어  : 읽기 전용. 오너의 작업을 검토 (REVIEW_TOOLS)
+//   중재자  : 읽기 전용. 오너와 리뷰어가 합의하지 못하면 판정 (ARBITER_TOOLS)
+const reviewPrompt = ({ task, report, changes }) => `너는 코드 검토자(리뷰어)다. 읽기 전용 권한만 있으니 파일을 수정하려 하지 마라.
+
+[원래 요청]
+${task}
+
+[오너 에이전트의 보고]
+${report}
+
+[변경 내역]
+${changes}
+
+위 변경 내역을 기준으로 검토하고, 더 확인이 필요한 파일만 열어 봐라.
+\`??\`로 표시된 새 파일은 내용이 위에 없으니 직접 열어 봐라. 전체 저장소를 훑지 마라.
+요청이 제대로 수행됐는지, 버그·누락·보안 문제가 없는지 실제 파일을 근거로 검토해라.
+취향 문제나 요청 범위 밖의 개선은 지적하지 마라.
+
+답변 형식:
+- 문제가 있으면 구체적인 문제 목록 (파일명과 이유), 없으면 한 줄
+- 마지막 줄은 반드시 아래 둘 중 하나:
+VERDICT: APPROVED
+VERDICT: CHANGES_REQUESTED
+`;
+
+const fixPrompt = ({ review }) => `리뷰어가 아래 문제를 지적했다. 타당한 지적은 고치고, 동의하지 않는 지적은 이유를 짧게 설명해라.
+
+[검토 의견]
+${review}
+`;
+
+const arbiterPrompt = ({ reason, task, report, review, changes }) => `너는 중재자다. 오너(작업 담당)와 리뷰어(검토 담당)가 합의하지 못해서 네가 최종 판정을 내린다.
+읽기 전용 권한만 있으니 파일을 수정하려 하지 마라.
+
+[중재 사유]
+${reason}
+
+[원래 요청]
+${task}
+
+[오너의 마지막 보고]
+${report}
+
+[리뷰어의 마지막 검토 의견]
+${review}
+
+[변경 내역]
+${changes}
+
+양쪽 주장만 믿지 말고 위 변경 내역과 실제 파일을 직접 확인해라.
+판단 기준은 '원래 요청이 올바르고 안전하게 수행됐는가'다. 취향·범위 밖 지적은 기각해라.
+
+답변 형식:
+- 쟁점별로 누구 말이 맞는지 한두 줄씩
+- FIX라면 오너가 반드시 고쳐야 할 항목만 번호 목록으로 (그 외 지적은 기각)
+- 마지막 줄은 반드시 아래 셋 중 하나:
+RULING: ACCEPT      (오너의 현재 작업을 그대로 확정)
+RULING: FIX         (위 목록만 오너가 마지막으로 수정)
+RULING: ESCALATE    (사람의 결정이 필요 — 이유를 적어라)
+`;
+
+const finalFixPrompt = ({ ruling }) => `중재자가 최종 판정을 내렸다. 아래 '반드시 고쳐야 할 항목'만 수정해라.
+이것이 마지막 수정이며 이후 추가 검토는 없다. 목록에 없는 것은 건드리지 마라.
+
+[중재 판정]
+${ruling}
+`;
+
+function lastMatch(text, re) {
+  const all = [...text.matchAll(re)];
+  return all.length ? all[all.length - 1][1] : "UNKNOWN";
+}
+export const verdict = (text) => lastMatch(text, /VERDICT:\s*(APPROVED|CHANGES_REQUESTED)/g);
+export const rulingOf = (text) => lastMatch(text, /RULING:\s*(ACCEPT|FIX|ESCALATE)/g);
+
+const clip = (text, n = REPORT_MAX_CHARS) => (text.length <= n ? text : text.slice(0, n) + "\n…(생략)");
+
+/** git 실행. git이 없으면 code -1 */
+async function git(...args) {
+  const { code, stdout } = await spawnCollect("git", args, { cwd: WORKING_DIR, env: process.env });
+  return { code, out: stdout };
+}
+
+/**
+ * 작업 폴더의 변경 상태 지문. git 저장소가 아니면 null.
+ * 추적 파일은 diff로, 새로 만든(미추적) 파일은 크기·수정시각으로 비교한다.
+ */
+export async function gitSnapshot() {
+  const status = await git("status", "--porcelain");
+  if (status.code !== 0) return null;
+  const diff = await git("diff", "HEAD");
+  const others = await git("ls-files", "--others", "--exclude-standard", "-z");
+  const untracked = [];
+  for (const name of others.out.split("\0")) {
+    if (!name) continue;
+    try {
+      const st = fs.statSync(path.join(WORKING_DIR, name), { bigint: true });
+      untracked.push(`${name}:${st.size}:${st.mtimeNs}`);
+    } catch {
+      untracked.push(`${name}:gone`);
+    }
+  }
+  return [status.out, diff.out, ...untracked].join("\n");
+}
+
+/** 리뷰어·중재자에게 넘길 변경 내역 (git status + diff). 길면 자른다. */
+async function gitChangesText() {
+  const status = await git("status", "--porcelain");
+  if (status.code !== 0) {
+    return "(git 저장소가 아니라 변경 내역을 줄 수 없다. 관련 파일을 직접 열어 확인해라.)";
+  }
+  const diff = await git("diff", "HEAD");
+  let text =
+    "$ git status --porcelain\n" + (status.out || "(변경 없음)\n") +
+    "\n$ git diff HEAD\n" + (diff.out || "(추적 중인 파일의 변경 없음)\n");
+  if (text.length > REVIEW_DIFF_MAX_CHARS) {
+    text = text.slice(0, REVIEW_DIFF_MAX_CHARS) + "\n…(생략됨. 나머지는 파일을 직접 열어 확인해라.)";
+  }
+  return text;
+}
+
+/**
+ * 리뷰어·중재자 실행. 쓰기 도구를 명시적으로 금지하고,
+ * 실행 전후 git 상태를 비교해 파일이 바뀌었으면 경고를 돌려준다.
+ */
+export async function runReadonly(cid, prompt, { tools, model, maxTurns, role }) {
+  const before = await gitSnapshot();
+  const res = await runClaude(cid, prompt, {
+    resume: false,
+    tools,
+    disallowed: READONLY_DENY,
+    permissionMode: "dontAsk",
+    maxTurns,
+    model,
+    role,
+    minimal: true, // 읽기 전용 역할은 항상 적힌 도구만 불러옴 (쓰기 도구 자체가 없음)
+  });
+  let warn = "";
+  if (before !== null && (await gitSnapshot()) !== before) {
+    log.warn(`읽기 전용 역할(${role}) 실행 중 파일 변경 감지: channel=${cid}`);
+    warn = "\n⚠️ 읽기 전용 에이전트 실행 중에 파일이 바뀌었어요. 직접 확인해 주세요.";
+  }
+  return { ...res, warn };
+}
+
+/** 오너 실행. 예약 작업처럼 세션을 잇지 않는 경우엔 원래 요청을 같이 넘긴다. */
+function ownerRun(cid, prompt, { resume, model, task = "" }) {
+  if (!resume && task) prompt = `[원래 요청]\n${clip(task, 1500)}\n\n` + prompt;
+  return runClaude(cid, prompt, { resume, model, role: "work" });
+}
+
+/** 중재자가 판정하고 루프를 끝낸다. 어떤 판정이든 여기서 반드시 종료된다. */
+export async function arbitrate(cid, task, report, review, reason, post, { resume, model }) {
+  if (ARBITER_MODE === "off") {
+    await post(`↩️ ${reason}. 남은 지적은 직접 확인해 주세요.`);
+    return;
+  }
+
+  const { text, ok, rec, warn } = await runReadonly(
+    cid,
+    arbiterPrompt({
+      reason,
+      task: clip(task, 1500),
+      report: clip(report),
+      review: clip(review),
+      changes: await gitChangesText(),
+    }),
+    { tools: ARBITER_TOOLS, model: ARBITER_MODEL, maxTurns: ARBITER_MAX_TURNS, role: "arbiter" },
+  );
+  const r = ok ? rulingOf(text) : "UNKNOWN";
+  await post(`⚖️ **중재** (${r}) · 사유: ${reason}\n${text}${usageLine(rec)}${warn}`);
+  log.info(`중재: channel=${cid} reason=${reason} ruling=${r}`);
+
+  if (r === "ACCEPT") {
+    await post("-# 중재 결과 오너의 작업을 그대로 확정했어요.");
+  } else if (r === "FIX") {
+    const fix = await ownerRun(cid, finalFixPrompt({ ruling: clip(text) }), { resume, model, task });
+    await post(
+      `🛠️ **최종 수정**\n${fix.text}${usageLine(fix.rec)}\n` +
+        "-# 중재 판정에 따른 마지막 수정이라 추가 검토 없이 종료해요.",
+    );
+  } else {
+    await post("🙋 중재자가 결론을 내리지 못했어요. 직접 확인하고 결정해 주세요.");
+  }
+}
+
+/**
+ * 오너 작업 → 리뷰어 검토 → (지적 시) 오너 수정 → 재검토.
+ * 합의가 안 되면 중재자가 판정하고 종료한다.
+ *
+ * 종료 보장: 검토는 최대 REVIEW_ROUNDS+1회, 오너 수정은 최대 REVIEW_ROUNDS회,
+ * 중재는 최대 1회, 중재 후 최종 수정은 최대 1회.
+ */
+async function runWithReview(cid, task, post, { resume, model }) {
+  const before = await gitSnapshot();
+  let owner = await ownerRun(cid, task, { resume, model });
+  await post(`🛠️ **오너 작업 결과**\n${owner.text}${usageLine(owner.rec)}`);
+  if (!owner.ok) return;
+
+  if (REVIEW_SKIP_IF_NO_CHANGES && before !== null && (await gitSnapshot()) === before) {
+    await post("-# 파일 변경이 없어서 검토를 생략했어요.");
+    return;
+  }
+
+  for (let rnd = 1; rnd <= REVIEW_ROUNDS + 1; rnd++) {
+    const review = await runReadonly(
+      cid,
+      reviewPrompt({ task: clip(task, 1500), report: clip(owner.text), changes: await gitChangesText() }),
+      { tools: REVIEW_TOOLS, model: REVIEW_MODEL, maxTurns: REVIEW_MAX_TURNS, role: "review" },
+    );
+    const v = verdict(review.text);
+    await post(`🔍 **리뷰어 검토 ${rnd}차** (${v})\n${review.text}${usageLine(review.rec)}${review.warn}`);
+    if (!review.ok || v === "APPROVED") return;
+
+    // 반복 한도 도달 → 중재
+    if (rnd > REVIEW_ROUNDS) {
+      await arbitrate(cid, task, owner.text, review.text, `검토·수정을 ${REVIEW_ROUNDS}회 반복했지만 합의하지 못함`, post, { resume, model });
+      return;
+    }
+
+    const snap = await gitSnapshot();
+    owner = await ownerRun(cid, fixPrompt({ review: clip(review.text) }), { resume, model, task });
+    await post(`🛠️ **오너 수정 ${rnd}차**\n${owner.text}${usageLine(owner.rec)}`);
+    if (!owner.ok) return;
+
+    // 오너가 아무것도 고치지 않음(지적 거부) → 재검토해도 같은 결과이므로 바로 중재
+    if (snap !== null && (await gitSnapshot()) === snap) {
+      await arbitrate(cid, task, owner.text, review.text, "오너가 리뷰어의 지적을 받아들이지 않음 (파일 변경 없음)", post, { resume, model });
+      return;
+    }
+  }
+}
+
+/** 메시지/예약 공통 실행 진입점 */
+export async function execute(cid, text, post, { scheduled = false } = {}) {
+  let useReview = false;
+  if (text.startsWith("!review")) {
+    text = text.slice("!review".length).trim();
+    useReview = REVIEW_MODE !== "off";
+  } else if (REVIEW_MODE === "always") {
+    useReview = true;
+  }
+  if (!text) {
+    await post("작업 내용을 적어 주세요.");
+    return;
+  }
+
+  const resume = !(scheduled && SCHEDULE_NEW_SESSION);
+  const model = scheduled ? SCHEDULE_MODEL || MODEL : MODEL;
+
+  if (resume && needsCompact(cid)) await post(await compact(cid));
+
+  cancelled.delete(cid);
+  if (useReview) {
+    await runWithReview(cid, text, post, { resume, model });
+  } else {
+    const { text: result, rec } = await runClaude(cid, text, { resume, model, role: scheduled ? "schedule" : "work" });
+    await post(result + usageLine(rec) + (resume ? contextHint(cid) : ""));
+  }
+}
+
+// ── 스케줄러 ──────────────────────────────────────────
+const DAY_NAMES = { 월: 0, 화: 1, 수: 2, 목: 3, 금: 4, 토: 5, 일: 6 };
+const DAY_PRESETS = { 매일: [0, 1, 2, 3, 4, 5, 6], 평일: [0, 1, 2, 3, 4], 주말: [5, 6] };
+const WEEKDAY_LABEL = "월화수목금토일";
+
+function parseDays(token) {
+  if (Object.hasOwn(DAY_PRESETS, token)) return DAY_PRESETS[token];
+  const parts = token.split(",").map((p) => p.trim());
+  if (parts.length && parts.every((p) => Object.hasOwn(DAY_NAMES, p))) {
+    return [...new Set(parts.map((p) => DAY_NAMES[p]))].sort((a, b) => a - b);
+  }
+  return null;
+}
+
+/** 첫 공백에서 한 번만 나눈다: 'a  b c' → ['a', 'b c'] */
+function splitOnce(s) {
+  const m = s.trim().match(/^(\S+)(?:\s+([\s\S]*))?$/);
+  if (!m) return [];
+  return m[2] === undefined ? [m[1]] : [m[1], m[2]];
+}
+
+/** '[요일] HH:MM 작업' → { days, time, prompt } */
+export function parseSchedule(arg) {
+  let days = DAY_PRESETS["매일"];
+  const head = splitOnce(arg);
+  if (head.length) {
+    const d = parseDays(head[0]);
+    if (d !== null) {
+      days = d;
+      arg = head[1] ?? "";
+    }
+  }
+  const tokens = splitOnce(arg);
+  if (tokens.length < 2 || !/^([01]?\d|2[0-3]):[0-5]\d$/.test(tokens[0])) return null;
+  const [hh, mm] = tokens[0].split(":");
+  const prompt = tokens[1].trim();
+  if (!prompt) return null;
+  return { days, time: `${hh.padStart(2, "0")}:${mm}`, prompt };
+}
+
+const sameDays = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+function describe(s) {
+  let dl;
+  if (sameDays(s.days, DAY_PRESETS["매일"])) dl = "매일";
+  else if (sameDays(s.days, DAY_PRESETS["평일"])) dl = "평일";
+  else if (sameDays(s.days, DAY_PRESETS["주말"])) dl = "주말";
+  else dl = s.days.map((d) => WEEKDAY_LABEL[d]).join(",");
+  return `\`#${s.id}\` ${dl} ${s.time} — ${s.prompt.slice(0, 80)}`;
+}
+
+/** 지금 실행할 예약을 골라 last_run을 기록하고 돌려준다. */
+export function dueSchedules(date = new Date()) {
+  const now = nowParts(date);
+  const due = schedules.filter((s) => s.time === now.hm && s.days.includes(now.weekday) && s.last_run !== now.date);
+  if (due.length) {
+    for (const s of due) s.last_run = now.date;
+    saveJson(SCHEDULES_FILE, schedules);
+  }
+  return due;
+}
+
+/** !schedule 명령 처리. 답장할 문자열을 돌려준다. */
+export function handleScheduleCmd(cid, authorId, arg) {
+  if (arg === "" || arg === "list") {
+    const mine = schedules.filter((s) => String(s.channel_id) === cid);
+    return mine.map(describe).join("\n") || "예약된 작업이 없어요.";
+  }
+  if (arg.startsWith("del")) {
+    const target = arg.slice(3).trim().replace(/^#+/, "");
+    const before = schedules.length;
+    const kept = schedules.filter((s) => !(String(s.id) === target && String(s.channel_id) === cid));
+    schedules.length = 0;
+    schedules.push(...kept);
+    saveJson(SCHEDULES_FILE, schedules);
+    return schedules.length < before ? "🗑️ 삭제했어요." : "해당 번호가 없어요.";
+  }
+
+  const parsed = parseSchedule(arg);
+  if (!parsed) {
+    return (
+      "형식: `!schedule [매일|평일|주말|월,수,금] HH:MM 작업`\n" +
+      "예: `!schedule 평일 09:00 테스트 돌리고 실패한 것만 알려줘`"
+    );
+  }
+  const id = schedules.reduce((m, s) => Math.max(m, s.id), 0) + 1;
+  const s = { id, channel_id: cid, days: parsed.days, time: parsed.time, prompt: parsed.prompt, created_by: authorId };
+  schedules.push(s);
+  saveJson(SCHEDULES_FILE, schedules);
+  log.info(`예약 추가: ${JSON.stringify(s)}`);
+  return `✅ 예약했어요: ${describe(s)} (${TIMEZONE})`;
+}
+
+export function usageReport() {
+  const total = (days) => {
+    const t = { runs: 0, input: 0, output: 0, cache_read: 0, cache_write: 0, roles: {} };
+    for (const d of days) {
+      const day = usage[d] || {};
+      t.runs += day.runs || 0;
+      for (const [role, r] of Object.entries(day.by_role || {})) {
+        for (const k of ["input", "output", "cache_read", "cache_write"]) t[k] += r[k] || 0;
+        t.roles[role] = (t.roles[role] || 0) + (r.runs || 0);
+      }
+    }
+    return t;
+  };
+
+  const now = today();
+  const week = Array.from({ length: 7 }, (_, i) => daysBefore(now, i));
+  const lines = [];
+  for (const [label, days] of [["오늘", [now]], ["최근 7일", week]]) {
+    const t = total(days);
+    const ctx = t.input + t.cache_read + t.cache_write;
+    const hit = ctx ? (t.cache_read / ctx) * 100 : 0;
+    const roles = Object.entries(t.roles).map(([k, v]) => `${k} ${v}`).join(", ") || "-";
+    lines.push(`**${label}**: ${t.runs}회 (${roles})\n입력 ${fmtK(ctx)} · 출력 ${fmtK(t.output)} · 캐시 적중 ${hit.toFixed(0)}%`);
+  }
+  if (DAILY_RUN_LIMIT) lines.push(`하루 한도: ${runsToday()}/${DAILY_RUN_LIMIT}`);
+  return lines.join("\n");
+}
+
+// ── 디스코드 봇 ───────────────────────────────────────
+const HELP_TEXT = `**명령어**
+\`(메시지)\` Claude에게 작업 전달
+\`!review 작업\` 오너 작업 → 리뷰어 검토 → (필요 시) 중재자 판정
+\`!schedule [매일|평일|주말|월,수,금] HH:MM 작업\` 예약 · \`!schedule list\` · \`!schedule del 번호\`
+\`!context\` 컨텍스트 상태 · \`!compact [남길 내용] [--show]\` 요약 후 새 세션
+\`!usage\` 사용량 · \`!status\` 상태 · \`!cancel\` 중단 · \`!reset\` 세션 초기화`;
+
+/** 디스코드 글자 수 제한에 맞게 나눈다. 이모지 같은 2칸짜리 문자는 쪼개지 않는다. */
+export function chunk(text, size = 1900) {
+  const parts = [];
+  let i = 0;
+  while (i < text.length) {
+    let end = Math.min(i + size, text.length);
+    const c = text.charCodeAt(end - 1);
+    if (end < text.length && c >= 0xd800 && c <= 0xdbff) end -= 1;
+    parts.push(text.slice(i, end));
+    i = end;
+  }
+  return parts.length ? parts : [""];
+}
+
+function statusText(cid) {
+  const s = sessions[cid] || {};
+  const n = schedules.filter((x) => String(x.channel_id) === cid).length;
+  return (
+    `세션: \`${s.id || "없음"}\` (${s.runs || 0}회, 마지막 입력 ${fmtK(s.last_ctx || 0)})` +
+    `${s.carry ? " · 요약 대기 중" : ""}\n` +
+    `실행 중: ${running.has(cid) ? "예" : "아니오"}\n` +
+    `작업 폴더: \`${WORKING_DIR}\`\n허용 도구: \`${ALLOWED_TOOLS}\`\n` +
+    `모델: 오너 \`${MODEL || "기본"}\` · 리뷰어 \`${REVIEW_MODEL || "기본"}\`\n` +
+    `검토 모드: \`${REVIEW_MODE}\` (최대 ${REVIEW_ROUNDS}회 수정) · ` +
+    `중재자 \`${ARBITER_MODE}\` (\`${ARBITER_MODEL || "기본"}\`)\n` +
+    `권한: 오너 쓰기 가능 · 리뷰어·중재자 읽기 전용\n예약: ${n}개`
+  );
+}
+
+/**
+ * 메시지 한 건 처리. 디스코드 라이브러리와 분리해 두어 따로 시험할 수 있다.
+ * msg = { text, channelId, authorId, reply(text), send(text), typing() }
+ */
+export async function handleMessage(msg) {
+  const { text, channelId: cid } = msg;
+  log.info(`요청: user=${msg.authorId} channel=${cid} text=${JSON.stringify(text.slice(0, 200))}`);
+
+  if (text === "!help" || text === "!도움말") return msg.reply(HELP_TEXT);
+  if (text === "!reset") {
+    delete sessions[cid];
+    saveJson(SESSIONS_FILE, sessions);
+    return msg.reply("🔄 세션을 초기화했어요.");
+  }
+  if (text === "!cancel") {
+    const child = running.get(cid);
+    if (!child) return msg.reply("실행 중인 작업이 없어요.");
+    cancelled.add(cid);
+    await stopProc(child);
+    return msg.reply("🛑 작업을 중단했어요.");
+  }
+  if (text === "!usage") return msg.reply(usageReport());
+  if (text === "!context") return msg.reply(contextReport(cid));
+  if (text === "!status") return msg.reply(statusText(cid));
+  if (text === "!schedule" || text.startsWith("!schedule ")) {
+    return msg.reply(handleScheduleCmd(cid, msg.authorId, text.slice("!schedule".length).trim()));
+  }
+  if (!text) return;
+
+  const lock = lockFor(cid);
+  if (lock.locked) await msg.reply("⏳ 이전 작업이 끝나면 이어서 할게요.");
+
+  let first = true;
+  const post = async (out) => {
+    for (const part of chunk(out)) {
+      if (first) {
+        first = false;
+        await msg.reply(part);
+      } else {
+        await msg.send(part);
+      }
+    }
+  };
+
+  await lock.run(async () => {
+    const stopTyping = msg.typing();
+    try {
+      if (text === "!compact" || text.startsWith("!compact ")) {
+        let keep = text.slice("!compact".length).trim();
+        const show = keep.endsWith("--show");
+        if (show) keep = keep.slice(0, -"--show".length).trim();
+        await post(await compact(cid, keep, { show }));
+        return;
+      }
+      await execute(cid, text, post);
+      log.info(`완료: channel=${cid}`);
+    } catch (e) {
+      log.error(`작업 중 오류: channel=${cid}`, e);
+      await post(`❌ 봇 내부 오류: \`${e?.name}: ${e?.message}\``).catch(() => {});
+    } finally {
+      stopTyping();
+    }
+  });
+}
+
+/** 예약 작업 한 건 실행. send(text)는 채널에 메시지를 보내는 함수. */
+export async function runScheduled(s, send) {
+  const cid = String(s.channel_id);
+  log.info(`예약 실행: #${s.id} channel=${cid}`);
+  const post = async (text) => {
+    for (const part of chunk(text)) await send(part);
+  };
+  await lockFor(cid).run(async () => {
+    await post(`⏰ 예약 작업 \`#${s.id}\` 시작: ${s.prompt.slice(0, 100)}`);
+    try {
+      await execute(cid, s.prompt, post, { scheduled: true });
+    } catch (e) {
+      log.error(`예약 작업 #${s.id} 오류`, e);
+      await post(`❌ 예약 작업 \`#${s.id}\` 중 오류: \`${e?.name}: ${e?.message}\``).catch(() => {});
+    }
+  });
+}
+
+async function start() {
+  const { Client, GatewayIntentBits, Partials, Events, ChannelType } = await import("discord.js");
+
+  const client = new Client({
+    intents: [
+      GatewayIntentBits.Guilds,
+      GatewayIntentBits.GuildMessages,
+      GatewayIntentBits.MessageContent,
+      GatewayIntentBits.DirectMessages,
+    ],
+    partials: [Partials.Channel], // DM을 받으려면 필요
+    // Claude의 답장에 @everyone 같은 글자가 있어도 실제 멘션이 되지 않게 함
+    allowedMentions: { parse: [], repliedUser: true },
+  });
+
+  client.once(Events.ClientReady, (c) => {
+    log.info(
+      `로그인: ${c.user.tag} (허용 사용자 ${ALLOWED_USER_IDS.size}명, 예약 ${schedules.length}개, ` +
+        `검토 ${REVIEW_MODE}, 모델 ${MODEL || "기본"}/${REVIEW_MODEL || "기본"})`,
+    );
+    log.info(`스케줄러 시작 (${TIMEZONE})`);
+    setInterval(() => {
+      for (const s of dueSchedules()) {
+        (async () => {
+          const channel = await client.channels.fetch(String(s.channel_id));
+          await runScheduled(s, (t) => channel.send(t));
+        })().catch((e) => log.error(`예약 작업 #${s.id} 를 시작하지 못함 (채널 접근 실패?)`, e));
+      }
+    }, 20_000);
+  });
+
+  client.on(Events.MessageCreate, async (message) => {
+    try {
+      if (message.author.bot) return;
+
+      const isDm = message.channel.type === ChannelType.DM;
+      const mentioned = message.mentions.users.has(client.user.id);
+      if (!(isDm || mentioned || ALLOWED_CHANNEL_IDS.has(message.channelId))) return;
+      if (!ALLOWED_USER_IDS.has(message.author.id)) {
+        log.warn(`거부: user=${message.author.id} channel=${message.channelId}`);
+        return; // 응답하지 않음
+      }
+
+      await handleMessage({
+        text: message.content.replace(new RegExp(`<@!?${client.user.id}>`, "g"), "").trim(),
+        channelId: message.channelId,
+        authorId: message.author.id,
+        reply: (t) => message.reply(t),
+        send: (t) => message.channel.send(t),
+        // '입력 중' 표시는 10초쯤 유지되므로 끝날 때까지 주기적으로 다시 보냄
+        typing: () => {
+          const tick = () => message.channel.sendTyping().catch(() => {});
+          tick();
+          const timer = setInterval(tick, 8000);
+          return () => clearInterval(timer);
+        },
+      });
+    } catch (e) {
+      log.error("메시지 처리 중 오류", e);
+    }
+  });
+
+  client.on(Events.Error, (e) => log.error("디스코드 연결 오류", e));
+  await client.login(TOKEN);
+}
+
+// 직접 실행했을 때만 디스코드에 접속 (시험에서 import할 때는 접속하지 않음)
+if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
+  start().catch((e) => {
+    log.error("시작 실패", e);
+    process.exit(1);
+  });
+}
