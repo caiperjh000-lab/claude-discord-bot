@@ -185,9 +185,55 @@ npm test
 
 - 봇에게 DM, 멘션, 또는 `ALLOWED_CHANNEL_IDS` 채널에 메시지
 - `!reset` 세션 초기화 (결정을 기다리는 중재 내용은 남김) · `!reset all` 그것까지 전부 초기화
-- `!cancel` 작업 중단 · `!status` 상태 · `!usage` 사용량 · `!help` 명령어 목록
+- `!cancel` 작업 중단 · `!status` 상태 · `!usage` 사용량 · `!system` PC 상태 · `!help` 명령어 목록
 - `!context` 컨텍스트가 얼마나 찼는지 · `!compact [남길 내용]` 요약 후 새로 시작
 - 같은 채널에서는 대화가 이어집니다.
+- **이미지**를 첨부하면 Claude가 열어 보고, **음성 메시지**를 보내면 받아써서 지시로 처리합니다. (아래 "이미지와 음성" 참고)
+
+### 이미지와 음성
+
+**이미지** (png, jpg, gif, webp)
+
+```
+(스크린샷 첨부) 이 오류 화면 보고 원인 찾아줘
+(시안 첨부) !review 이 디자인대로 버튼 색 바꿔줘
+```
+
+- 이미지는 작업 폴더의 `.discord-attachments/`에 저장되고, Claude가 직접 열어 봅니다. 글 없이 이미지만 보내면 무엇인지 설명합니다.
+- `!review`에서는 리뷰어와 중재자도 같은 이미지를 볼 수 있습니다.
+- 확장자만 이미지인 파일은 내용을 확인해서 거부합니다. 크기와 개수는 `ATTACH_MAX_MB`, `ATTACH_MAX_FILES`로 제한합니다.
+- 저장된 이미지는 `ATTACH_KEEP_HOURS`(기본 24시간) 뒤에 지워지고, git 변경 내역에는 잡히지 않습니다.
+
+**음성** (디스코드 음성 메시지, ogg·mp3·m4a·wav 등)
+
+휴대폰 디스코드에서 마이크 버튼을 길게 눌러 음성 메시지를 보내면, 봇이 Whisper로 받아쓴 뒤 그 내용을 지시로 실행합니다. 받아쓴 내용은 `🎙️ 받아쓴 내용: …`으로 먼저 보여주므로, 잘못 알아들었으면 `!cancel`로 멈출 수 있습니다.
+
+음성 메시지에는 멘션을 붙일 수 없으니, **봇과의 DM**이나 `ALLOWED_CHANNEL_IDS`에 넣은 채널에서 보내세요.
+
+기본값은 꺼져 있습니다. `.env`에서 방식을 고릅니다.
+
+| 방식 | 설정 | 특징 |
+|---|---|---|
+| API | `WHISPER_MODE=api`, `WHISPER_API_KEY=키` | 설치가 필요 없음. 유료이고 음성 파일이 그 서비스로 전송됨 |
+| PC에 설치한 Whisper | `WHISPER_MODE=command`, `WHISPER_COMMAND=명령` | 무료이고 음성이 밖으로 나가지 않음. 설치가 필요하고 그래픽카드가 있으면 빠름 |
+
+- API 방식은 OpenAI와 요청 형식이 같은 서비스라면 `WHISPER_API_URL`과 `WHISPER_MODEL`을 바꿔서 쓸 수 있습니다.
+- 명령 방식은 **받아쓴 글자를 표준 출력으로 내는 명령**이면 무엇이든 됩니다. 명령 안의 `{file}`은 받은 음성 파일로, `{wav}`는 16kHz 모노 WAV로 바꾼 파일로 바뀝니다(`{wav}`에는 ffmpeg 필요). [whisper.cpp](https://github.com/ggml-org/whisper.cpp)를 쓴다면 이런 형태입니다.
+
+  ```ini
+  WHISPER_MODE=command
+  WHISPER_COMMAND=/home/me/whisper.cpp/build/bin/whisper-cli -m /home/me/whisper.cpp/models/ggml-large-v3-turbo.bin -l ko -nt -np -f {wav}
+  ```
+
+- 음성 파일은 작업 폴더 밖 임시 폴더에 두었다가 받아쓰기가 끝나면 지웁니다. API 키는 Claude에게 전달되지 않습니다.
+
+> 확인 범위: 음성 기능은 가짜 Whisper 명령과 가짜 API 서버로 봇의 처리 과정만 확인했습니다. 실제 Whisper(API와 whisper.cpp 모두)로 사람 목소리를 받아쓰는 것은 확인하지 못했고, 위 whisper.cpp 명령의 옵션도 실제로 실행해 보지 않았습니다.
+
+### PC 상태와 원격 접속
+
+`!system`은 봇이 돌아가는 PC의 CPU, 메모리, 디스크, 가동 시간을 보여줍니다. NVIDIA 그래픽카드가 있으면 사용률과 온도도 나옵니다.
+
+밖에서 PC에 접속하고(Tailscale, SSH, RustDesk) 자원 사용 기록을 보는(Beszel) 방법, 부팅할 때 봇을 자동으로 켜는 방법은 [docs/remote-access.md](docs/remote-access.md)에 정리했습니다.
 
 ### 오너 · 리뷰어 · 중재자
 
@@ -313,6 +359,7 @@ Claude Code는 오래 쓰면 대화, 연 파일, 지침이 계속 쌓여서 둔�
 - `ALLOWED_USER_IDS`가 비어 있으면 봇이 시작되지 않습니다.
 - **작업 폴더 제한**: 에이전트는 `WORKING_DIR` 안에서만 파일을 읽고 수정합니다. 폴더 밖 읽기·쓰기는 거부됩니다 (실제로 확인함). 홈 폴더 전체를 `WORKING_DIR`로 지정하지 마세요.
 - **비밀 파일**: `.env`는 모든 에이전트가 읽지 못하게 막혀 있습니다 (`DENY_RULES`). 봇 폴더와 작업 폴더는 따로 두세요.
+- **첨부 파일**: 허용된 사용자가 보낸 것만 처리하고, 디스코드의 첨부 주소에서만 내려받습니다. 이미지는 내용을 확인한 뒤 저장하고, 파일 이름은 안전한 글자로 바꿉니다.
 - **역할별 권한**: 쓰기 권한은 오너에게만 있습니다. 리뷰어와 중재자는 읽기 전용입니다.
 - **셸 실행**: 기본값은 꺼져 있습니다. 필요하면 `ALLOWED_TOOLS`에 `Bash(npm test *)`처럼 범위를 지정해 추가하세요. 범위 없는 `Bash`는 작업 폴더 제한을 무력화합니다.
 - `bypassPermissions` 모드는 막아 두었습니다.

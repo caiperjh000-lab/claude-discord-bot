@@ -76,3 +76,40 @@ test("기타", () => {
   assert.equal(bot.fmtK(12345), "12.3k");
   assert.deepEqual(bot.shellSplit(`--a "b c" 'd e' f`), ["--a", "b c", "d e", "f"]);
 });
+
+test("첨부 종류 판별", () => {
+  assert.equal(bot.classifyAttachment({ name: "shot.PNG", contentType: "image/png" }), "image");
+  assert.equal(bot.classifyAttachment({ name: "a.jpeg", contentType: null }), "image");
+  assert.equal(bot.classifyAttachment({ name: "voice-message.ogg", contentType: "audio/ogg" }), "audio");
+  assert.equal(bot.classifyAttachment({ name: "memo.m4a", contentType: "audio/mp4" }), "audio");
+  assert.equal(bot.classifyAttachment({ name: "run.exe", contentType: "application/octet-stream" }), null);
+  assert.equal(bot.classifyAttachment({ name: "notes.txt", contentType: "text/plain" }), null);
+  assert.equal(bot.classifyAttachment({ name: "fake.png", contentType: "application/zip" }), null, "확장자와 종류가 다르면 거부");
+});
+
+test("파일 이름 정리", () => {
+  assert.equal(bot.safeName("../../etc/passwd"), "passwd");
+  assert.equal(bot.safeName("C:\\Users\\me\\사진 1.png"), "___1.png");
+  assert.equal(bot.safeName(".env"), "_env");
+  assert.equal(bot.safeName("a b;rm -rf.png"), "a_b_rm_-rf.png");
+  assert.equal(bot.safeName(""), "file");
+});
+
+test("이미지 내용 확인", () => {
+  assert.equal(bot.sniffImage(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0])), "png");
+  assert.equal(bot.sniffImage(Buffer.from([0xff, 0xd8, 0xff, 0xe0])), "jpg");
+  assert.equal(bot.sniffImage(Buffer.from("GIF89a....")), "gif");
+  assert.equal(bot.sniffImage(Buffer.from("RIFF\0\0\0\0WEBPVP8 ")), "webp");
+  assert.equal(bot.sniffImage(Buffer.from("#!/bin/sh\nrm -rf /")), null);
+  assert.equal(bot.sniffImage(Buffer.alloc(0)), null);
+});
+
+test("첨부 주소 확인", () => {
+  assert.equal(bot.isDiscordAttachmentUrl("https://cdn.discordapp.com/attachments/1/2/a.png?ex=1"), true);
+  assert.equal(bot.isDiscordAttachmentUrl("https://media.discordapp.net/attachments/1/2/a.png"), true);
+  assert.equal(bot.isDiscordAttachmentUrl("http://cdn.discordapp.com/attachments/1/2/a.png"), false, "https가 아니면 거부");
+  assert.equal(bot.isDiscordAttachmentUrl("https://cdn.discordapp.com.evil.example/a.png"), false);
+  assert.equal(bot.isDiscordAttachmentUrl("https://evil.example/cdn.discordapp.com/a.png"), false);
+  assert.equal(bot.isDiscordAttachmentUrl("file:///etc/passwd"), false);
+  assert.equal(bot.isDiscordAttachmentUrl("not a url"), false);
+});

@@ -25,6 +25,11 @@
  *   !context                        → 컨텍스트가 얼마나 찼는지, 매번 읽히는 지침 파일 크기
  *   !compact [남길 내용] [--show]   → 세션을 요약해서 새 세션으로 넘김
  *   !usage                          → 오늘·이번 주 사용량
+ *   !system                         → PC의 CPU·메모리·디스크 상태
+ *
+ * 첨부
+ *   이미지(png, jpg, gif, webp)     → 작업 폴더에 저장하고 Claude가 열어 봄
+ *   음성 메시지·음성 파일           → Whisper로 받아쓴 뒤 그 내용을 지시로 처리 (WHISPER_MODE)
  *   !reset                          → 세션 초기화 (결정을 기다리는 중재 내용은 남김)
  *   !reset all                      → 그것까지 전부 버림
  *   !cancel / !status / !help
@@ -156,6 +161,27 @@ const SHOW_USAGE = bool("SHOW_USAGE", true);
 const CONTEXT_WINDOW = int("CONTEXT_WINDOW", 200000);
 const CONTEXT_WARN_PCT = int("CONTEXT_WARN_PCT", 70); // 0 = 경고 끔
 
+// 첨부 파일
+const ATTACH_MAX_MB = int("ATTACH_MAX_MB", 20);
+const ATTACH_MAX_FILES = int("ATTACH_MAX_FILES", 5);
+const ATTACH_KEEP_HOURS = int("ATTACH_KEEP_HOURS", 24); // 이 시간이 지난 첨부 이미지는 지움 (0 = 지우지 않음)
+const ATTACH_DIR_NAME = ".discord-attachments"; // 작업 폴더 안에 저장 (Claude가 읽을 수 있는 곳이어야 함)
+// 디스코드가 첨부 파일을 내려주는 주소만 허용
+const ATTACH_HOSTS = new Set(["cdn.discordapp.com", "media.discordapp.net"]);
+
+// 음성 인식 (Whisper)
+const WHISPER_MODE = str("WHISPER_MODE", "off"); // off | api | command
+const WHISPER_API_URL = str("WHISPER_API_URL", "https://api.openai.com/v1/audio/transcriptions");
+const WHISPER_API_KEY = str("WHISPER_API_KEY");
+const WHISPER_MODEL = str("WHISPER_MODEL", "whisper-1");
+const WHISPER_LANGUAGE = str("WHISPER_LANGUAGE", "ko");
+// PC에 설치한 Whisper를 부르는 명령. {file}은 받은 음성 파일, {wav}는 16kHz WAV로 바꾼 파일(ffmpeg 필요)
+const WHISPER_COMMAND = str("WHISPER_COMMAND");
+const WHISPER_TIMEOUT_SEC = int("WHISPER_TIMEOUT_SEC", 180);
+
+// !system에 함께 보여줄 모니터링 화면 주소 (선택)
+const BESZEL_URL = str("BESZEL_URL");
+
 const STATE_DIR = path.resolve(expandHome(str("STATE_DIR", ".")));
 const SESSIONS_FILE = path.join(STATE_DIR, "sessions.json");
 const SCHEDULES_FILE = path.join(STATE_DIR, "schedules.json");
@@ -177,6 +203,15 @@ if (!["acceptEdits", "auto"].includes(PERMISSION_MODE)) {
     `[경고] PERMISSION_MODE=${PERMISSION_MODE}: 오너 에이전트가 파일을 수정하지 못합니다. ` +
       "수정하게 하려면 acceptEdits로 두세요.",
   );
+}
+if (!["off", "api", "command"].includes(WHISPER_MODE)) {
+  fail(`WHISPER_MODE '${WHISPER_MODE}'는 쓸 수 없습니다. off | api | command 중 하나를 쓰세요.`);
+}
+if (WHISPER_MODE === "api" && !WHISPER_API_KEY) {
+  fail("WHISPER_MODE=api에는 WHISPER_API_KEY가 필요합니다.");
+}
+if (WHISPER_MODE === "command" && !/\{(file|wav)\}/.test(WHISPER_COMMAND)) {
+  fail("WHISPER_MODE=command에는 WHISPER_COMMAND가 필요하고, 그 안에 {file} 또는 {wav}가 들어 있어야 합니다.");
 }
 if (ALLOWED_USER_IDS.size === 0) {
   fail("ALLOWED_USER_IDS가 비어 있습니다. 본인 디스코드 사용자 ID를 넣으세요.");
@@ -319,8 +354,9 @@ export async function stopProc(child, graceMs = 5000) {
 }
 
 /** 프로세스를 띄우고 표준 입력으로 input을 넘긴 뒤 출력을 모은다. */
-function spawnCollect(cmd, args, { cwd, env, input, onSpawn }) {
+function spawnCollect(cmd, args, { cwd, env, input, onSpawn, timeoutMs = 0 }) {
   return new Promise((resolve) => {
+    let timer = null;
     const child = spawn(cmd, args, {
       cwd,
       env,
@@ -334,12 +370,21 @@ function spawnCollect(cmd, args, { cwd, env, input, onSpawn }) {
     child.stderr.on("data", (d) => err.push(d));
     child.stdin.on("error", () => {}); // 프로세스가 먼저 끝난 경우(EPIPE) 무시
     let settled = false;
+    let timedOut = false;
     const finish = (code) => {
       if (settled) return;
       settled = true;
-      resolve({ code, stdout: Buffer.concat(out).toString("utf8"), stderr: Buffer.concat(err).toString("utf8") });
+      if (timer) clearTimeout(timer);
+      resolve({
+        timedOut, code, stdout: Buffer.concat(out).toString("utf8"), stderr: Buffer.concat(err).toString("utf8") });
     };
     child.exited = new Promise((r) => child.once("close", r));
+    if (timeoutMs) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        stopProc(child);
+      }, timeoutMs);
+    }
     child.once("error", (e) => {
       err.push(Buffer.from(String(e.message)));
       finish(-1);
@@ -519,7 +564,7 @@ export async function runClaude(cid, prompt, opts = {}) {
 
   // API 키가 있으면 구독 대신 API로 과금되므로 제거, 봇 토큰도 넘기지 않음
   const env = { ...process.env };
-  for (const k of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "DISCORD_BOT_TOKEN"]) delete env[k];
+  for (const k of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "DISCORD_BOT_TOKEN", "WHISPER_API_KEY"]) delete env[k];
 
   let child;
   let timedOut = false;
@@ -1278,13 +1323,299 @@ export function usageReport() {
   return lines.join("\n");
 }
 
+// ── 첨부 파일: 이미지와 음성 ──────────────────────────
+const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp"]);
+const AUDIO_EXTS = new Set(["ogg", "oga", "opus", "mp3", "m4a", "wav", "webm", "flac", "aac"]);
+
+const extOf = (name) => (String(name).toLowerCase().match(/\.([a-z0-9]+)$/) || [])[1] || "";
+
+/** 첨부 파일의 종류: "image" | "audio" | null */
+export function classifyAttachment(att) {
+  const ext = extOf(att.name);
+  const type = String(att.contentType || "").toLowerCase();
+  if (IMAGE_EXTS.has(ext) && (!type || type.startsWith("image/"))) return "image";
+  if (AUDIO_EXTS.has(ext) && (!type || type.startsWith("audio/") || type.startsWith("video/webm"))) return "audio";
+  return null;
+}
+
+/** 파일 이름에서 경로와 특수문자를 뺀다. */
+export function safeName(name) {
+  const base = String(name).split(/[\\/]/).pop() || "file";
+  const clean = base.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "_").slice(-80);
+  return clean || "file";
+}
+
+/** 파일 내용의 첫 바이트로 실제 이미지인지 확인한다 (확장자만 바꾼 파일을 걸러냄). */
+export function sniffImage(buf) {
+  if (buf.length >= 8 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "png";
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "jpg";
+  if (buf.length >= 6 && ["GIF87a", "GIF89a"].includes(buf.subarray(0, 6).toString("latin1"))) return "gif";
+  if (buf.length >= 12 && buf.subarray(0, 4).toString("latin1") === "RIFF" && buf.subarray(8, 12).toString("latin1") === "WEBP") return "webp";
+  return null;
+}
+
+/** 디스코드 첨부 주소가 맞는지 확인한다. 다른 주소에서는 내려받지 않는다. */
+export function isDiscordAttachmentUrl(url) {
+  try {
+    const u = new URL(url);
+    return u.protocol === "https:" && ATTACH_HOSTS.has(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** 디스코드에서 첨부 파일을 내려받는다. */
+async function downloadAttachment(url) {
+  if (!isDiscordAttachmentUrl(url)) throw new Error("디스코드 첨부 주소가 아닙니다");
+  const max = ATTACH_MAX_MB * 1024 * 1024;
+  const res = await fetch(url, { signal: AbortSignal.timeout(60_000) });
+  if (!res.ok) throw new Error(`내려받기 실패 (HTTP ${res.status})`);
+  if (Number(res.headers.get("content-length") || 0) > max) throw new Error("파일이 너무 큽니다");
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length > max) throw new Error("파일이 너무 큽니다");
+  return buf;
+}
+
+/** 첨부 폴더가 git 변경 내역에 잡히지 않게 한다 (검토·변경 감지에 섞이지 않도록). */
+let excludeChecked = false;
+async function ensureGitExclude() {
+  if (excludeChecked) return;
+  excludeChecked = true;
+  const r = await git("rev-parse", "--git-path", "info/exclude");
+  if (r.code !== 0) return;
+  const file = path.resolve(WORKING_DIR, r.out.trim());
+  try {
+    const cur = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+    if (!cur.split(/\r?\n/).includes(`${ATTACH_DIR_NAME}/`)) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.appendFileSync(file, `${cur && !cur.endsWith("\n") ? "\n" : ""}${ATTACH_DIR_NAME}/\n`);
+    }
+  } catch (e) {
+    log.warn(`git exclude 설정 실패: ${e.message}`);
+  }
+}
+
+/** 오래된 첨부 이미지를 지운다. */
+function cleanupAttachments() {
+  if (!ATTACH_KEEP_HOURS) return;
+  const root = path.join(WORKING_DIR, ATTACH_DIR_NAME);
+  const cutoff = Date.now() - ATTACH_KEEP_HOURS * 3600_000;
+  try {
+    for (const dir of fs.readdirSync(root)) {
+      const d = path.join(root, dir);
+      if (!fs.statSync(d).isDirectory()) continue;
+      for (const f of fs.readdirSync(d)) {
+        const fp = path.join(d, f);
+        if (fs.statSync(fp).mtimeMs < cutoff) fs.rmSync(fp, { force: true });
+      }
+      if (!fs.readdirSync(d).length) fs.rmdirSync(d);
+    }
+  } catch {
+    /* 폴더가 없으면 할 일 없음 */
+  }
+}
+
+/** 이미지를 작업 폴더 안에 저장하고, 작업 폴더 기준 상대 경로를 돌려준다. */
+async function saveImage(cid, buf, name, kind) {
+  await ensureGitExclude();
+  cleanupAttachments();
+  const dir = path.join(WORKING_DIR, ATTACH_DIR_NAME, safeName(cid));
+  fs.mkdirSync(dir, { recursive: true });
+  const stem = safeName(name).replace(/\.[A-Za-z0-9]+$/, "");
+  const file = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${stem}.${kind}`;
+  fs.writeFileSync(path.join(dir, file), buf);
+  return [ATTACH_DIR_NAME, safeName(cid), file].join("/");
+}
+
+/** 음성을 글자로 바꾼다. 음성 파일은 작업 폴더 밖 임시 폴더에 두고 끝나면 지운다. */
+export async function transcribe(buf, name) {
+  if (WHISPER_MODE === "off") throw new Error("음성 인식이 꺼져 있어요. `.env`의 WHISPER_MODE를 api 또는 command로 설정하세요.");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "claude-bot-audio-"));
+  try {
+    const file = path.join(tmp, "audio." + (extOf(name) || "ogg"));
+    fs.writeFileSync(file, buf);
+    let text;
+    if (WHISPER_MODE === "api") {
+      const form = new FormData();
+      form.append("file", new Blob([buf]), safeName(name));
+      form.append("model", WHISPER_MODEL);
+      if (WHISPER_LANGUAGE) form.append("language", WHISPER_LANGUAGE);
+      form.append("response_format", "json");
+      const res = await fetch(WHISPER_API_URL, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${WHISPER_API_KEY}` },
+        body: form,
+        signal: AbortSignal.timeout(WHISPER_TIMEOUT_SEC * 1000),
+      });
+      const body = await res.text();
+      if (!res.ok) throw new Error(`음성 인식 API 오류 (HTTP ${res.status}): ${body.slice(0, 200)}`);
+      try {
+        text = JSON.parse(body).text;
+      } catch {
+        text = body;
+      }
+    } else {
+      let wav = "";
+      if (WHISPER_COMMAND.includes("{wav}")) {
+        wav = path.join(tmp, "audio16k.wav");
+        const conv = await spawnCollect("ffmpeg", ["-nostdin", "-y", "-i", file, "-ar", "16000", "-ac", "1", wav], {
+          cwd: tmp, env: process.env, timeoutMs: 60_000,
+        });
+        if (conv.code !== 0) {
+          throw new Error(conv.code === -1 ? "ffmpeg를 찾을 수 없어요. 설치하거나 WHISPER_COMMAND에서 {wav} 대신 {file}을 쓰세요." : `음성 변환 실패: ${conv.stderr.slice(-200)}`);
+        }
+      }
+      // 셸을 거치지 않고 인자 단위로 실행한다 (파일 이름이 명령으로 해석되지 않도록)
+      const [cmd, ...args] = shellSplit(WHISPER_COMMAND).map((a) => a.replaceAll("{file}", file).replaceAll("{wav}", wav));
+      const res = await spawnCollect(expandHome(cmd), args, { cwd: tmp, env: process.env, timeoutMs: WHISPER_TIMEOUT_SEC * 1000 });
+      if (res.timedOut) throw new Error(`음성 인식이 ${WHISPER_TIMEOUT_SEC}초 안에 끝나지 않았어요.`);
+      if (res.code !== 0) {
+        throw new Error(res.code === -1 ? `음성 인식 명령 '${cmd}'을(를) 실행할 수 없어요.` : `음성 인식 실패 (code ${res.code}): ${res.stderr.slice(-200)}`);
+      }
+      text = res.stdout;
+    }
+    text = String(text || "").replace(/\s+/g, " ").trim();
+    if (!text) throw new Error("음성에서 말을 알아듣지 못했어요.");
+    return text;
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+/**
+ * 메시지의 첨부를 처리해서 지시문에 반영한다.
+ * 음성은 받아써서 지시문에 더하고, 이미지는 작업 폴더에 저장한 뒤 경로를 지시문에 붙인다.
+ * 돌려주는 값: 처리된 지시문. 처리할 수 없으면 null (이미 사용자에게 알린 상태).
+ */
+async function ingestAttachments(msg, text) {
+  const cid = msg.channelId;
+  const notes = [];
+  const spoken = [];
+  const images = [];
+  const list = msg.attachments.slice(0, ATTACH_MAX_FILES);
+  if (msg.attachments.length > ATTACH_MAX_FILES) notes.push(`첨부는 한 번에 ${ATTACH_MAX_FILES}개까지만 처리해요. 나머지는 건너뛰었어요.`);
+
+  for (const att of list) {
+    const label = `\`${safeName(att.name)}\``;
+    const kind = classifyAttachment(att);
+    if (!kind) {
+      notes.push(`${label}: 지원하지 않는 첨부예요 (이미지와 음성만 처리해요).`);
+      continue;
+    }
+    if (att.size > ATTACH_MAX_MB * 1024 * 1024) {
+      notes.push(`${label}: ${ATTACH_MAX_MB}MB를 넘어서 건너뛰었어요.`);
+      continue;
+    }
+    if (kind === "audio" && WHISPER_MODE === "off") {
+      notes.push(`${label}: 음성 인식이 꺼져 있어요. \`.env\`의 \`WHISPER_MODE\`를 설정하세요.`);
+      continue;
+    }
+    try {
+      const buf = await att.download();
+      if (buf.length > ATTACH_MAX_MB * 1024 * 1024) throw new Error(`${ATTACH_MAX_MB}MB를 넘어요`);
+      if (kind === "image") {
+        const real = sniffImage(buf);
+        if (!real) throw new Error("이미지 파일이 아니에요");
+        images.push(await saveImage(cid, buf, att.name, real));
+      } else {
+        spoken.push(await transcribe(buf, att.name));
+      }
+    } catch (e) {
+      log.warn(`첨부 처리 실패: channel=${cid} name=${att.name} ${e.message}`);
+      notes.push(`${label}: ${e.message}`);
+    }
+  }
+
+  if (spoken.length) {
+    // 잘못 받아쓴 채로 실행되는 것을 알아챌 수 있게, 받아쓴 내용을 먼저 보여준다
+    await msg.reply(`🎙️ 받아쓴 내용: ${spoken.join(" ").slice(0, 1500)}`);
+    text = [text, ...spoken].filter(Boolean).join("\n");
+  }
+  if (notes.length) await msg.reply(`📎 ${notes.join("\n📎 ")}`);
+  if (images.length) {
+    text =
+      (text || "첨부한 이미지를 보고 무엇인지 설명해라.") +
+      "\n\n[첨부 이미지 — Read 도구로 열어서 직접 확인해라]\n" +
+      images.map((p) => `- ${p}`).join("\n");
+  }
+  log.info(`첨부: channel=${cid} 이미지 ${images.length} 음성 ${spoken.length} 건너뜀 ${notes.length}`);
+  return text || null;
+}
+
+// ── PC 상태 ───────────────────────────────────────────
+const gb = (n) => `${(n / 1024 ** 3).toFixed(1)}GB`;
+
+/** 짧은 시간 동안의 CPU 사용률(%) */
+async function cpuPercent(ms = 400) {
+  const snap = () => os.cpus().reduce((a, c) => {
+    const t = c.times;
+    a.idle += t.idle;
+    a.total += t.user + t.nice + t.sys + t.idle + t.irq;
+    return a;
+  }, { idle: 0, total: 0 });
+  const a = snap();
+  await sleep(ms);
+  const b = snap();
+  const total = b.total - a.total;
+  return total > 0 ? (1 - (b.idle - a.idle) / total) * 100 : 0;
+}
+
+function fmtUptime(sec) {
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  return (d ? `${d}일 ` : "") + (d || h ? `${h}시간 ` : "") + `${m}분`;
+}
+
+/** !system: 봇이 돌아가는 PC의 상태 */
+export async function systemReport() {
+  const lines = ["**🖥️ PC 상태**"];
+  const cpu = await cpuPercent();
+  const cores = os.cpus().length;
+  lines.push(`CPU \`${bar(cpu, 10)}\` ${cpu.toFixed(0)}% (${cores}코어${IS_WIN ? "" : `, 부하 ${os.loadavg()[0].toFixed(2)}`})`);
+
+  const total = os.totalmem();
+  const used = total - os.freemem();
+  lines.push(`메모리 \`${bar((used / total) * 100, 10)}\` ${gb(used)} / ${gb(total)}`);
+
+  try {
+    const st = fs.statfsSync(WORKING_DIR);
+    const dTotal = st.blocks * st.bsize;
+    const dFree = st.bavail * st.bsize;
+    lines.push(`디스크 \`${bar(((dTotal - dFree) / dTotal) * 100, 10)}\` ${gb(dTotal - dFree)} / ${gb(dTotal)} (작업 폴더 기준)`);
+  } catch {
+    /* 지원하지 않는 환경 */
+  }
+
+  // 그래픽카드 (NVIDIA가 있을 때만)
+  const smi = await spawnCollect(
+    "nvidia-smi",
+    ["--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"],
+    { cwd: WORKING_DIR, env: process.env, timeoutMs: 5000 },
+  );
+  if (smi.code === 0) {
+    for (const row of smi.stdout.trim().split("\n").filter(Boolean)) {
+      const [name, util, mUsed, mTotal, temp] = row.split(",").map((x) => x.trim());
+      lines.push(`GPU ${name}: ${util}% · ${(mUsed / 1024).toFixed(1)}GB / ${(mTotal / 1024).toFixed(1)}GB · ${temp}°C`);
+    }
+  }
+
+  lines.push(`가동 시간: PC ${fmtUptime(os.uptime())} · 봇 ${fmtUptime(process.uptime())}`);
+  lines.push(`봇: 메모리 ${(process.memoryUsage().rss / 1024 ** 2).toFixed(0)}MB · 실행 중인 작업 ${running.size}개 · 예약 ${schedules.length}개`);
+  lines.push(`-# ${os.hostname()} · ${os.type()} ${os.release()} · Node ${process.version}`);
+  if (BESZEL_URL) lines.push(`자세한 기록과 그래프: ${BESZEL_URL}`);
+  return lines.join("\n");
+}
+
 // ── 디스코드 봇 ───────────────────────────────────────
 const HELP_TEXT = `**명령어**
 \`(메시지)\` Claude에게 작업 전달
 \`!review 작업\` 오너 작업 → 리뷰어 검토 → (필요 시) 중재자 판정
 \`!schedule [매일|평일|주말|월,수,금] HH:MM 작업\` 예약 · \`!schedule list\` · \`!schedule del 번호\`
 \`!context\` 컨텍스트 상태 · \`!compact [남길 내용] [--show]\` 요약 후 새 세션
-\`!usage\` 사용량 · \`!status\` 상태 · \`!cancel\` 중단 · \`!reset\` 세션 초기화 · \`!reset all\` 중재 내용까지 초기화`;
+\`!usage\` 사용량 · \`!status\` 상태 · \`!system\` PC 상태 · \`!cancel\` 중단
+\`!reset\` 세션 초기화 · \`!reset all\` 중재 내용까지 초기화
+**첨부** 이미지는 Claude가 열어 보고, 음성 메시지는 받아써서 지시로 처리해요`;
 
 /** 디스코드 글자 수 제한에 맞게 나눈다. 이모지 같은 2칸짜리 문자는 쪼개지 않는다. */
 export function chunk(text, size = 1900) {
@@ -1317,11 +1648,17 @@ function statusText(cid) {
 
 /**
  * 메시지 한 건 처리. 디스코드 라이브러리와 분리해 두어 따로 시험할 수 있다.
- * msg = { text, channelId, authorId, reply(text), send(text), typing() }
+ * msg = { text, channelId, authorId, reply(text), send(text), typing(),
+ *         attachments?: [{ name, size, contentType, download(): Promise<Buffer> }] }
  */
 export async function handleMessage(msg) {
-  const { text, channelId: cid } = msg;
-  log.info(`요청: user=${msg.authorId} channel=${cid} text=${JSON.stringify(text.slice(0, 200))}`);
+  const cid = msg.channelId;
+  let text = msg.text;
+  const attachments = msg.attachments || [];
+  log.info(
+    `요청: user=${msg.authorId} channel=${cid} text=${JSON.stringify(text.slice(0, 200))}` +
+      (attachments.length ? ` 첨부=${attachments.length}` : ""),
+  );
 
   if (text === "!help" || text === "!도움말") return msg.reply(HELP_TEXT);
   if (text === "!reset" || text === "!reset all") {
@@ -1347,8 +1684,22 @@ export async function handleMessage(msg) {
   if (text === "!usage") return msg.reply(usageReport());
   if (text === "!context") return msg.reply(contextReport(cid));
   if (text === "!status") return msg.reply(statusText(cid));
+  if (text === "!system") return msg.reply(await systemReport());
   if (text === "!schedule" || text.startsWith("!schedule ")) {
     return msg.reply(handleScheduleCmd(cid, msg.authorId, text.slice("!schedule".length).trim()));
+  }
+
+  // 첨부 처리: 작업 지시(일반 메시지, !review)에만 적용하고 다른 명령에는 적용하지 않는다
+  const isTask = !text.startsWith("!") || text === "!review" || text.startsWith("!review ");
+  if (attachments.length && isTask) {
+    const stop = msg.typing();
+    try {
+      text = await ingestAttachments({ ...msg, attachments }, text);
+    } finally {
+      stop();
+    }
+    if (text === null) return;
+    if (text === "!review") return msg.reply("작업 내용을 적어 주세요.");
   }
   if (!text) return;
 
@@ -1453,6 +1804,12 @@ async function start() {
         text: message.content.replace(new RegExp(`<@!?${client.user.id}>`, "g"), "").trim(),
         channelId: message.channelId,
         authorId: message.author.id,
+        attachments: [...message.attachments.values()].map((a) => ({
+          name: a.name,
+          size: a.size,
+          contentType: a.contentType,
+          download: () => downloadAttachment(a.url),
+        })),
         reply: (t) => message.reply(t),
         send: (t) => message.channel.send(t),
         // '입력 중' 표시는 10초쯤 유지되므로 끝날 때까지 주기적으로 다시 보냄
