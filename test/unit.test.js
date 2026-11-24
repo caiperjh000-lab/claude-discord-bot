@@ -113,3 +113,11 @@ test("첨부 주소 확인", () => {
   assert.equal(bot.isDiscordAttachmentUrl("file:///etc/passwd"), false);
   assert.equal(bot.isDiscordAttachmentUrl("not a url"), false);
 });
+
+test("오너에게 알려줄 셸 허용 범위", () => {
+  assert.match(bot.shellScopeText("Read,Edit,Write,Glob,Grep"), /셸 명령을 쓸 수 없다/);
+  assert.match(bot.shellScopeText("Read,Bash"), /모든 명령을 실행할 수 있다/);
+  const t = bot.shellScopeText("Read,Edit,Bash(npm install *),Bash(npm test),Bash(git commit -m *)");
+  assert.match(t, /npm install \* , npm test , git commit -m \*/);
+  assert.match(t, /셸 전체가 막힌 것이 아니니/);
+});
