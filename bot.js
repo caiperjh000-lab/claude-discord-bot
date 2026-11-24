@@ -158,6 +158,22 @@ const COMPACT_AFTER_TOKENS = int("COMPACT_AFTER_TOKENS", 150000); // 0 = 끔
 const REPORT_MAX_CHARS = int("REPORT_MAX_CHARS", 3000);
 const DAILY_RUN_LIMIT = int("DAILY_RUN_LIMIT", 0); // 0 = 무제한
 const SHOW_USAGE = bool("SHOW_USAGE", true);
+
+// 오너가 작업을 마치고 보고하는 방식에 대한 지침 (on | off)
+const REPORT_GUIDE = bool("REPORT_GUIDE", true);
+const REPORT_GUIDE_TEXT = `너는 디스코드 봇을 통해 사용자의 PC에서 일한다. 사용자는 다른 기기(주로 휴대폰)에서 지시하고, 네 마지막 답변이 그대로 디스코드에 올라간다.
+작업을 마치면 사용자가 묻지 않아도 결과를 보고해라. 그때 상황에 맞게 쓰고, 정해진 양식에 끼워 맞추지 마라.
+- 첫 줄에 결과부터 말해라. 됐는지, 안 됐는지, 일부만 됐는지.
+- 간단한 일이 문제없이 끝났으면 한두 줄이면 된다.
+- 설치나 실행을 했으면 무엇을 설치·실행했는지와 확인한 결과(버전, 통과·실패 수 등)를 적어라.
+- 여러 단계를 거쳤거나 여러 파일을 바꿨으면, 한 일을 짧은 목록으로 정리해라.
+- 실패했거나 일부만 됐으면 무엇이 안 됐는지, 원인, 사용자가 할 수 있는 다음 조치를 적어라.
+- 셸 명령은 한 번에 하나씩 단순하게 실행해라. 허용 여부를 명령 단위로 검사하므로, 파이프(|)나 &&, 리다이렉트, cd를 붙여 여러 명령을 이으면 허용된 명령도 거부된다.
+- 셸 명령을 쓸 수 없거나 거부됐으면 어떤 명령이었는지 알리고, 봇 설정 파일(.env)의 ALLOWED_TOOLS에 그 명령을 허용해야 한다고 안내해라. 다른 방법으로 우회하지 마라.
+- 요청이 모호해서 무엇을 해야 할지 여러 갈래로 갈리면, 추측해서 만들지 말고 무엇을 정해야 하는지 질문 하나로 먼저 물어라.
+- 확인하지 못한 것을 확인한 것처럼 쓰지 마라. 실행해 보지 않았으면 그렇게 말해라.
+- 파일은 작업 폴더 기준의 짧은 경로로 적어라. 전체 경로를 길게 쓰지 마라.
+- 작업 과정을 늘어놓거나 묻지 않은 제안을 덧붙이지 말고, 휴대폰 화면에서 읽기 쉽게 써라.`;
 const CONTEXT_WINDOW = int("CONTEXT_WINDOW", 200000);
 const CONTEXT_WARN_PCT = int("CONTEXT_WARN_PCT", 70); // 0 = 경고 끔
 
@@ -519,6 +535,7 @@ export async function runClaude(cid, prompt, opts = {}) {
     model = MODEL,
     role = "work",
     minimal = MINIMAL_TOOLS,
+    guide = REPORT_GUIDE,
     retried = false,
   } = opts;
 
@@ -558,6 +575,9 @@ export async function runClaude(cid, prompt, opts = {}) {
   }
   const deny = [disallowed, DENY_RULES].filter(Boolean).join(",");
   if (deny) args.push("--disallowedTools", deny);
+  // 보고 지침은 시스템 프롬프트 끝에 붙인다. 같은 세션의 모든 호출(요약 포함)에 똑같이 붙여야
+  // 프롬프트 캐시가 유지된다. 리뷰어·중재자는 정해진 답변 형식이 있으므로 붙이지 않는다.
+  if (guide) args.push("--append-system-prompt", REPORT_GUIDE_TEXT);
   if (model) args.push("--model", model);
   if (sess.id) args.push("--resume", sess.id);
   args.push(...CLAUDE_EXTRA_ARGS);
@@ -992,6 +1012,7 @@ export async function runReadonly(cid, prompt, { tools, model, maxTurns, role })
     model,
     role,
     minimal: true, // 읽기 전용 역할은 항상 적힌 도구만 불러옴 (쓰기 도구 자체가 없음)
+    guide: false, // 리뷰어·중재자는 정해진 답변 형식을 따름
   });
   let warn = "";
   if (before !== null && (await gitSnapshot()) !== before) {
