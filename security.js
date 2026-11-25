@@ -1,0 +1,265 @@
+/**
+ * 보안 보조 기능 (디스코드·Claude Code 없이 시험할 수 있게 분리)
+ *
+ * - TOTP(인증 앱 6자리 코드): 디스코드 계정이 털려도 코드 없이는 봇을 못 쓰게 함
+ * - 비밀값 가리기: 디스코드에 올리는 글에서 토큰·키를 가림
+ * - 작업 폴더 위치 검사: Claude가 봇 설정이나 홈 폴더 전체에 손대지 못하게 함
+ * - 샌드박스 설정 만들기
+ */
+
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+// ── TOTP (RFC 6238) ───────────────────────────────────
+const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+export function base32Encode(buf) {
+  let bits = 0;
+  let value = 0;
+  let out = "";
+  for (const byte of buf) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      out += B32[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) out += B32[(value << (5 - bits)) & 31];
+  return out;
+}
+
+export function base32Decode(str) {
+  const clean = str.toUpperCase().replace(/[\s=-]/g, "");
+  let bits = 0;
+  let value = 0;
+  const out = [];
+  for (const ch of clean) {
+    const idx = B32.indexOf(ch);
+    if (idx < 0) throw new Error(`TOTP 비밀값에 쓸 수 없는 글자가 있습니다: '${ch}'`);
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 255);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(out);
+}
+
+export function generateSecret(bytes = 20) {
+  return base32Encode(randomBytes(bytes));
+}
+
+/** 특정 시간 칸(counter)의 6자리 코드 */
+export function totpAt(secretB32, counter, digits = 6) {
+  const key = base32Decode(secretB32);
+  const msg = Buffer.alloc(8);
+  msg.writeBigUInt64BE(BigInt(counter));
+  const h = createHmac("sha1", key).update(msg).digest();
+  const off = h[h.length - 1] & 15;
+  const bin = ((h[off] & 0x7f) << 24) | (h[off + 1] << 16) | (h[off + 2] << 8) | h[off + 3];
+  return String(bin % 10 ** digits).padStart(digits, "0");
+}
+
+export const totpCounter = (now = Date.now(), step = 30) => Math.floor(now / 1000 / step);
+
+/**
+ * 코드가 맞으면 그 시간 칸(counter)을, 틀리면 -1을 돌려준다.
+ * 휴대폰 시계가 조금 어긋나도 되게 앞뒤 한 칸(±30초)까지 받아준다.
+ */
+export function verifyTotp(secretB32, code, now = Date.now(), window = 1) {
+  if (!/^\d{6}$/.test(String(code))) return -1;
+  const c = totpCounter(now);
+  const given = Buffer.from(String(code));
+  let found = -1;
+  for (let d = -window; d <= window; d++) {
+    // 시간 차이로 코드를 알아내지 못하게 상수 시간으로 비교
+    if (timingSafeEqual(Buffer.from(totpAt(secretB32, c + d)), given) && found < 0) found = c + d;
+  }
+  return found;
+}
+
+export function otpauthUri(secretB32, account = "claude-discord-bot", issuer = "ClaudeDiscordBot") {
+  const label = encodeURIComponent(`${issuer}:${account}`);
+  return `otpauth://totp/${label}?secret=${secretB32}&issuer=${encodeURIComponent(issuer)}&algorithm=SHA1&digits=6&period=30`;
+}
+
+/**
+ * 사용자별 잠금 상태.
+ * - 코드를 맞히면 unlockMs 동안 풀림. 재시작하면 다시 잠김(메모리에만 둠).
+ * - 같은 코드를 두 번 쓸 수 없음(가로챈 코드 재사용 방지).
+ * - 연속으로 틀리면 잠시 시도를 막음(무작위 대입 방지).
+ */
+export class UnlockGate {
+  constructor({ secret, unlockMs = 4 * 3600_000, maxFails = 5, lockoutMs = 15 * 60_000, maxLockoutMs = 24 * 3600_000, now = () => Date.now() }) {
+    this.secret = secret;
+    this.unlockMs = unlockMs;
+    this.maxFails = maxFails;
+    this.lockoutMs = lockoutMs;
+    this.maxLockoutMs = maxLockoutMs;
+    this.now = now;
+    this.until = new Map(); // userId → 풀린 상태가 끝나는 시각
+    this.fails = new Map(); // userId → { n, blockedUntil, strikes }
+    this.usedCounter = -1; // 마지막으로 쓴 코드의 시간 칸 (모든 사용자 공통)
+  }
+
+  get enabled() {
+    return Boolean(this.secret);
+  }
+
+  isUnlocked(userId) {
+    if (!this.enabled) return true;
+    return (this.until.get(userId) || 0) > this.now();
+  }
+
+  remainingMs(userId) {
+    return Math.max(0, (this.until.get(userId) || 0) - this.now());
+  }
+
+  lock(userId) {
+    this.until.delete(userId);
+  }
+
+  lockAll() {
+    this.until.clear();
+  }
+
+  /**
+   * 코드를 확인한다. 결과: { ok, reason?, retryMs? }
+   * reason: "blocked" (시도 제한 중) | "invalid" (틀림) | "reused" (이미 쓴 코드)
+   */
+  check(userId, code) {
+    const t = this.now();
+    const f = this.fails.get(userId) || { n: 0, blockedUntil: 0, strikes: 0 };
+    if (f.blockedUntil > t) return { ok: false, reason: "blocked", retryMs: f.blockedUntil - t };
+
+    const counter = verifyTotp(this.secret, code, t);
+    if (counter < 0 || counter <= this.usedCounter) {
+      f.n += 1;
+      if (f.n >= this.maxFails) {
+        // 막힐 때마다 막는 시간을 두 배로 늘린다 (15분 → 30분 → 1시간 … 최대 24시간)
+        f.blockedUntil = t + Math.min(this.lockoutMs * 2 ** f.strikes, this.maxLockoutMs);
+        f.strikes += 1;
+        f.n = 0;
+      }
+      this.fails.set(userId, f);
+      return { ok: false, reason: counter < 0 ? "invalid" : "reused" };
+    }
+    this.usedCounter = counter;
+    this.fails.delete(userId);
+    return { ok: true };
+  }
+
+  unlock(userId, code) {
+    const r = this.check(userId, code);
+    if (r.ok) this.until.set(userId, this.now() + this.unlockMs);
+    return r;
+  }
+}
+
+// ── 비밀값 가리기 ─────────────────────────────────────
+// 오탐이 적은, 모양이 분명한 것만 가린다.
+const SECRET_PATTERNS = [
+  ["디스코드 웹훅", /https?:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[\w-]+/g],
+  ["디스코드 토큰", /\b[MNO][A-Za-z\d_-]{23,27}\.[A-Za-z\d_-]{6}\.[A-Za-z\d_-]{27,40}\b/g],
+  ["Anthropic 키", /\bsk-ant-[A-Za-z\d_-]{20,}/g],
+  ["OpenAI 키", /\bsk-(?:proj-|svcacct-)?[A-Za-z\d_-]{32,}/g],
+  ["GitHub 토큰", /\b(?:gh[pousr]_[A-Za-z\d]{36,}|github_pat_[A-Za-z\d_]{40,})\b/g],
+  ["AWS 키", /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g],
+  ["Google 키", /\bAIza[\w-]{35}\b/g],
+  ["Slack 토큰", /\bxox[abprs]-[A-Za-z\d-]{10,}/g],
+  ["텔레그램 봇 토큰", /\b\d{8,10}:AA[\w-]{33}\b/g],
+  ["개인 키", /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g],
+];
+
+/** 글에서 비밀값을 [가림: 종류]로 바꾼다. 문자열이 아니면 그대로 돌려준다. */
+export function redactSecrets(text) {
+  if (typeof text !== "string" || !text) return text;
+  let out = text;
+  for (const [label, re] of SECRET_PATTERNS) out = out.replace(re, `[가림: ${label}]`);
+  return out;
+}
+
+// ── 작업 폴더 위치 검사 ───────────────────────────────
+// 심볼릭 링크(윈도우 정션 포함)를 따라간 실제 경로로 비교한다. 아직 없는 경로는 있는 부분까지만 따라간다.
+function realish(p) {
+  let cur = path.resolve(p);
+  const rest = [];
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync.native(cur), ...rest);
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return path.resolve(p);
+      rest.unshift(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+const norm = (p) => {
+  const r = realish(p);
+  // 윈도우와 macOS 기본 디스크는 대소문자를 구분하지 않는다
+  return process.platform === "win32" || process.platform === "darwin" ? r.toLowerCase() : r;
+};
+
+/** a가 b와 같거나 b 안에 있으면 true */
+export function isInside(a, b) {
+  const A = norm(a);
+  const B = norm(b);
+  if (A === B) return true;
+  const rel = path.relative(B, A);
+  return Boolean(rel) && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+/**
+ * Claude가 작업하는 폴더가 위험한 곳이면 문제 목록을 돌려준다 (없으면 빈 배열).
+ * - 홈 폴더나 드라이브 맨 위: ~/.ssh, 브라우저, 디스코드 토큰까지 Claude가 닿을 수 있음
+ * - 봇 폴더나 상태 폴더를 품고 있음: 봇 토큰(.env), 세션·로그를 읽거나 고칠 수 있음
+ */
+export function workingDirProblems(workDir, { botDir, stateDir, envFile, home = os.homedir() }) {
+  const problems = [];
+  const w = norm(workDir);
+  if (path.parse(w).root === w) problems.push("드라이브나 파일 시스템의 맨 위 폴더입니다");
+  if (isInside(home, workDir)) problems.push("홈 폴더이거나 홈 폴더를 품고 있습니다 (~/.ssh, 브라우저·디스코드 로그인 정보까지 닿을 수 있음)");
+  if (botDir && isInside(botDir, workDir)) problems.push("봇 폴더를 품고 있습니다 (봇 토큰이 든 .env와 봇 코드를 Claude가 고칠 수 있음)");
+  else if (botDir && isInside(workDir, botDir)) problems.push("봇 폴더 안에 있습니다 (바로 위의 .env와 봇 코드에 셸 명령으로 닿을 수 있음)");
+  if (stateDir && isInside(stateDir, workDir)) problems.push("STATE_DIR을 품고 있습니다 (세션·예약·로그를 Claude가 고칠 수 있음)");
+  if (envFile && isInside(envFile, workDir)) problems.push(".env 파일이 작업 폴더 안에 있습니다");
+  return problems;
+}
+
+// ── 샌드박스 설정 ─────────────────────────────────────
+// 셸 명령이 읽지 못하게 막을 곳: 로그인 정보·키·브라우저·디스코드
+export const SANDBOX_DENY_READ = [
+  "~/.ssh",
+  "~/.aws",
+  "~/.gnupg",
+  "~/.config/gh",
+  "~/.config/discord",
+  "~/.config/google-chrome",
+  "~/.config/chromium",
+  "~/.config/BraveSoftware",
+  "~/.mozilla",
+  "~/.docker",
+  "~/.kube",
+  "~/.npmrc",
+  "~/.netrc",
+  "~/.git-credentials",
+  "~/.claude/.credentials.json",
+];
+
+/** claude --settings 에 넘길 샌드박스 설정 */
+export function sandboxSettings({ allowedDomains = [], denyRead = [] } = {}) {
+  return {
+    sandbox: {
+      enabled: true,
+      failIfUnavailable: true, // 샌드박스를 못 켜면 샌드박스 없이 돌리지 말고 멈춤
+      allowUnsandboxedCommands: false, // 실패한 명령을 샌드박스 밖에서 다시 시도하지 않음
+      network: { allowedDomains, strictAllowlist: true },
+      filesystem: { denyRead: [...SANDBOX_DENY_READ, ...denyRead] },
+    },
+  };
+}

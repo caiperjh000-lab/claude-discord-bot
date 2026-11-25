@@ -1,0 +1,156 @@
+// 보안 보조 기능 시험: npm test
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  UnlockGate,
+  base32Decode,
+  base32Encode,
+  generateSecret,
+  isInside,
+  redactSecrets,
+  sandboxSettings,
+  totpAt,
+  totpCounter,
+  verifyTotp,
+  workingDirProblems,
+} from "../security.js";
+
+// RFC 6238 부록 B의 시험 값 (SHA1, 비밀값 "12345678901234567890")
+const RFC_SECRET = base32Encode(Buffer.from("12345678901234567890"));
+
+test("TOTP: RFC 6238 시험 값과 일치", () => {
+  // 8자리 기준 시험 값의 끝 6자리
+  assert.equal(totpAt(RFC_SECRET, totpCounter(59 * 1000)), "287082");
+  assert.equal(totpAt(RFC_SECRET, totpCounter(1111111109 * 1000)), "081804");
+  assert.equal(totpAt(RFC_SECRET, totpCounter(1234567890 * 1000)), "005924");
+  assert.equal(totpAt(RFC_SECRET, totpCounter(2000000000 * 1000)), "279037");
+});
+
+test("base32 왕복", () => {
+  const s = generateSecret();
+  assert.equal(base32Encode(base32Decode(s)), s);
+  assert.equal(base32Decode(s).length, 20);
+  assert.throws(() => base32Decode("ABC1"));
+});
+
+test("TOTP: 앞뒤 30초까지 받고 그 밖은 거부", () => {
+  const now = 1_700_000_000_000;
+  const c = totpCounter(now);
+  assert.equal(verifyTotp(RFC_SECRET, totpAt(RFC_SECRET, c), now), c);
+  assert.equal(verifyTotp(RFC_SECRET, totpAt(RFC_SECRET, c - 1), now), c - 1);
+  assert.equal(verifyTotp(RFC_SECRET, totpAt(RFC_SECRET, c + 1), now), c + 1);
+  assert.equal(verifyTotp(RFC_SECRET, totpAt(RFC_SECRET, c - 3), now), -1);
+  assert.equal(verifyTotp(RFC_SECRET, "12345", now), -1);
+  assert.equal(verifyTotp(RFC_SECRET, "abcdef", now), -1);
+});
+
+test("잠금: 코드로 풀리고, 시간이 지나면 다시 잠김", () => {
+  let t = 1_700_000_000_000;
+  const g = new UnlockGate({ secret: RFC_SECRET, unlockMs: 3600_000, now: () => t });
+  assert.equal(g.isUnlocked("u1"), false);
+  assert.equal(g.unlock("u1", totpAt(RFC_SECRET, totpCounter(t))).ok, true);
+  assert.equal(g.isUnlocked("u1"), true);
+  assert.equal(g.isUnlocked("u2"), false, "다른 사용자는 따로");
+  t += 3600_001;
+  assert.equal(g.isUnlocked("u1"), false);
+});
+
+test("잠금: 같은 코드는 두 번 못 씀", () => {
+  const t = 1_700_000_000_000;
+  const g = new UnlockGate({ secret: RFC_SECRET, now: () => t });
+  const code = totpAt(RFC_SECRET, totpCounter(t));
+  assert.equal(g.unlock("u1", code).ok, true);
+  assert.equal(g.check("u1", code).reason, "reused");
+});
+
+test("잠금: 5번 틀리면 15분 동안 막힘", () => {
+  let t = 1_700_000_000_000;
+  const g = new UnlockGate({ secret: RFC_SECRET, now: () => t });
+  for (let n = 0; n < 5; n++) assert.equal(g.unlock("u1", "000000").ok, false);
+  const good = totpAt(RFC_SECRET, totpCounter(t));
+  const r = g.unlock("u1", good);
+  assert.equal(r.reason, "blocked", "맞는 코드여도 막힌 동안은 거부");
+  t += 15 * 60_000 + 1;
+  // 다시 5번 틀리면 이번엔 30분
+  for (let n = 0; n < 5; n++) g.unlock("u1", "000000");
+  const r2 = g.unlock("u1", totpAt(RFC_SECRET, totpCounter(t)));
+  assert.equal(r2.reason, "blocked");
+  assert.ok(r2.retryMs > 29 * 60_000 && r2.retryMs <= 30 * 60_000, `retry ${r2.retryMs}`);
+  t += 30 * 60_000 + 1;
+  assert.equal(g.unlock("u1", totpAt(RFC_SECRET, totpCounter(t))).ok, true);
+});
+
+test("잠금: !lock 하면 바로 잠김, 비밀값이 없으면 항상 열림", () => {
+  const t = 1_700_000_000_000;
+  const g = new UnlockGate({ secret: RFC_SECRET, now: () => t });
+  g.unlock("u1", totpAt(RFC_SECRET, totpCounter(t)));
+  g.lock("u1");
+  assert.equal(g.isUnlocked("u1"), false);
+  assert.equal(new UnlockGate({ secret: "" }).isUnlocked("anyone"), true);
+});
+
+test("비밀값 가리기", () => {
+  const fakeDiscord = ["MTA", "x".repeat(21), ".", "GaBcDe", ".", "y".repeat(38)].join("");
+  const cases = [
+    [`토큰은 ${fakeDiscord} 입니다`, "디스코드 토큰"],
+    ["https://discord.com/api/webhooks/123456789012345678/abcDEF_ghi-jkl", "디스코드 웹훅"],
+    [`key=sk-ant-api03-${"a".repeat(40)}`, "Anthropic 키"],
+    [`ghp_${"A".repeat(36)}`, "GitHub 토큰"],
+    ["AKIAIOSFODNN7EXAMPLE", "AWS 키"],
+    [`AIza${"B".repeat(35)}`, "Google 키"],
+    ["-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----", "개인 키"],
+  ];
+  for (const [input, label] of cases) {
+    const out = redactSecrets(input);
+    assert.ok(out.includes(`[가림: ${label}]`), `${label}: ${out}`);
+  }
+  // 평범한 글은 그대로
+  for (const plain of ["테스트 12개 통과했습니다", "commit 3699ec939965d8b3ba465e8414c41723930519da", "https://github.com/user/repo", "sk-learn 설치"]) {
+    assert.equal(redactSecrets(plain), plain);
+  }
+  assert.equal(redactSecrets(undefined), undefined);
+});
+
+test("폴더 포함 관계", () => {
+  assert.equal(isInside("/a/b/c", "/a/b"), true);
+  assert.equal(isInside("/a/b", "/a/b"), true);
+  assert.equal(isInside("/a/bc", "/a/b"), false);
+  assert.equal(isInside("/a", "/a/b"), false);
+  assert.equal(isInside("/a/..foo", "/a/b"), false);
+  assert.equal(isInside("/a/b/..foo", "/a/b"), true, "'..foo'라는 이름의 하위 폴더");
+});
+
+test("심볼릭 링크로 홈 폴더를 가리키는 작업 폴더도 거부", { skip: process.platform === "win32" }, () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "sec-link-"));
+  const home = path.join(base, "home");
+  fs.mkdirSync(home);
+  const link = path.join(base, "innocent-looking");
+  fs.symlinkSync(home, link);
+  assert.ok(workingDirProblems(link, { home }).some((p) => p.includes("홈 폴더")));
+});
+
+test("작업 폴더 위치 검사", () => {
+  const home = path.join(os.tmpdir(), "fakehome");
+  const bot = path.join(home, "claude-discord-bot");
+  const opts = { botDir: bot, stateDir: bot, envFile: path.join(bot, ".env"), home };
+  assert.deepEqual(workingDirProblems(path.join(home, "claude-workspace"), opts), []);
+  assert.ok(workingDirProblems(home, opts).some((p) => p.includes("홈 폴더")));
+  assert.ok(workingDirProblems(path.parse(home).root, opts).some((p) => p.includes("맨 위")));
+  assert.ok(workingDirProblems(bot, opts).some((p) => p.includes("봇 폴더")));
+  assert.ok(workingDirProblems(path.join(bot, "work"), opts).some((p) => p.includes("봇 폴더 안")));
+  assert.ok(workingDirProblems(path.join(home, "work"), { ...opts, stateDir: path.join(home, "work", "state") }).some((p) => p.includes("STATE_DIR")));
+});
+
+test("샌드박스 설정", () => {
+  const s = sandboxSettings({ allowedDomains: ["registry.npmjs.org"], denyRead: ["/bot"] });
+  assert.equal(s.sandbox.enabled, true);
+  assert.equal(s.sandbox.failIfUnavailable, true);
+  assert.equal(s.sandbox.allowUnsandboxedCommands, false);
+  assert.deepEqual(s.sandbox.network.allowedDomains, ["registry.npmjs.org"]);
+  assert.ok(s.sandbox.filesystem.denyRead.includes("~/.ssh"));
+  assert.ok(s.sandbox.filesystem.denyRead.includes("~/.config/discord"));
+  assert.ok(s.sandbox.filesystem.denyRead.includes("/bot"));
+});
