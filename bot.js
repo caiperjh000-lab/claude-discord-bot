@@ -8,7 +8,7 @@
  * - 스케줄러: 정해진 시간에 작업을 실행하고 결과를 채널에 보냄
  *             (앞선 예약 작업이 아직 돌고 있으면 건너뜀)
  * - 진행 상황 표시: 오너가 지금 무엇을 하는지 상태 메시지 하나를 고쳐 가며 보여주고,
- *                   작업이 길어지면 봇이 먼저 중간 보고를 새 메시지로 올림
+ *                   작업이 길어지면 봇이 먼저 작업 진행 상황을 새 메시지로 올림
  * - 채팅 승인(선택): 허용 목록에 없는 명령을 디스코드 버튼으로 허용·거부
  * - 역할별 권한: 오너(쓰기 가능) · 리뷰어(읽기 전용) · 중재자(읽기 전용)
  * - 검토: 오너가 작업하면 리뷰어가 확인하고, 지적이 있으면 오너가 고침.
@@ -198,8 +198,8 @@ const SHOW_USAGE = bool("SHOW_USAGE", true);
 const PROGRESS = bool("PROGRESS", true);
 const PROGRESS_INTERVAL_MS = 3000; // 상태 메시지를 고치는 최소 간격 (디스코드 수정 제한을 넘지 않게)
 const PROGRESS_STEPS = 5; // 상태 메시지에 보여줄 최근 단계 수
-// 중간 보고: 작업이 길어지면 이 시간(초)마다 봇이 먼저 진행 상황을 새 메시지로 알림 (0 = 끔)
-// 상태 메시지는 고치기만 해서 알림이 오지 않지만, 중간 보고는 새 메시지라 휴대폰에 알림이 온다.
+// 작업 진행 상황: 작업이 길어지면 이 시간(초)마다 봇이 먼저 진행 상황을 새 메시지로 알림 (0 = 끔)
+// 상태 메시지는 고치기만 해서 알림이 오지 않지만, 작업 진행 상황은 새 메시지라 휴대폰에 알림이 온다.
 const PROGRESS_REPORT_SEC = int("PROGRESS_REPORT_SEC", 120);
 
 // 채팅 승인: 허용 목록에 없는 명령을 디스코드 버튼으로 허용·거부 (on | off, 기본 off)
@@ -667,7 +667,7 @@ const fmtElapsed = (ms) => {
  * 도구를 처음 쓸 때 올리므로, 도구 없이 바로 답하는 요청에는 나타나지 않는다.
  * done()을 부르면 상태 메시지를 지운다. 표시가 실패해도 작업에는 영향을 주지 않는다.
  *
- * 중간 보고: ui.report가 있고 작업이 reportEvery(ms)보다 길어지면, 그 간격마다 지금까지의
+ * 작업 진행 상황: ui.report가 있고 작업이 reportEvery(ms)보다 길어지면, 그 간격마다 지금까지의
  * 진행 상황을 새 메시지로 먼저 알린다. say(text)로 받은 Claude의 중간 설명을 함께 싣는다.
  * hold(true)인 동안(사용자의 승인을 기다리는 중)에는 보고하지 않는다.
  */
@@ -706,7 +706,7 @@ export function makeProgress(ui, { interval = PROGRESS_INTERVAL_MS, reportEvery 
     reportedCount = count;
     reportedSaid = said;
     const text =
-      `📣 **중간 보고** · ${fmtElapsed(Date.now() - t0)} 경과 · ${count}단계\n` +
+      `📣 **작업 진행 상황** · ${fmtElapsed(Date.now() - t0)} 경과 · ${count}단계\n` +
       (fresh
         ? (said ? `> ${said}\n` : "") + (steps.length ? `-# 최근 한 일: ${steps.slice(-3).join(" · ")}` : "-# 아직 도구를 쓰지 않고 생각하는 중이에요.")
         : "-# 지난 보고 뒤로 새 단계 없이 같은 작업을 계속하고 있어요. 너무 오래 걸리면 `!cancel`로 멈출 수 있어요.");
@@ -722,7 +722,7 @@ export function makeProgress(ui, { interval = PROGRESS_INTERVAL_MS, reportEvery 
           if (!closed && ui.status) handle = await ui.status(render());
         }
       } catch (e) {
-        log.warn(`중간 보고 실패: ${e?.message}`);
+        log.warn(`작업 진행 상황 실패: ${e?.message}`);
       }
     });
   };
@@ -2121,7 +2121,7 @@ const HELP_TEXT = `**명령어**
 \`!usage\` 사용량 · \`!status\` 상태 · \`!system\` PC 상태 · \`!cancel\` 중단
 \`!reset\` 세션 초기화 · \`!reset all\` 중재 내용까지 초기화
 **첨부** 이미지를 보내면 Claude가 열어 봐요
-**작업 중** 지금 하는 일을 상태 메시지로 보여주고, 끝나면 지워요${PROGRESS && PROGRESS_REPORT_SEC ? ` · 길어지면 ${fmtElapsed(PROGRESS_REPORT_SEC * 1000)}마다 중간 보고를 올려요` : ""}${APPROVALS ? "\n**승인** 허용 목록에 없는 명령은 [허용] [거부] 버튼으로 물어봐요" : ""}`;
+**작업 중** 지금 하는 일을 상태 메시지로 보여주고, 끝나면 지워요${PROGRESS && PROGRESS_REPORT_SEC ? ` · 길어지면 ${fmtElapsed(PROGRESS_REPORT_SEC * 1000)}마다 작업 진행 상황을 올려요` : ""}${APPROVALS ? "\n**승인** 허용 목록에 없는 명령은 [허용] [거부] 버튼으로 물어봐요" : ""}`;
 
 /** 디스코드 글자 수 제한에 맞게 나눈다. 이모지 같은 2칸짜리 문자는 쪼개지 않는다. */
 export function chunk(text, size = 1900) {
@@ -2150,7 +2150,7 @@ function statusText(cid) {
     `중재자 \`${ARBITER_MODE}\` (\`${ARBITER_MODEL || "기본"}\`)\n` +
     `중재 조건: ${[...ARBITER_WHEN].map((k) => ({ no_progress: "진전 없음", rebuttal: "반박 되풀이", loop: "되돌아감" })[k]).concat("안전 상한").join(" · ")}\n` +
     `권한: 오너 쓰기 가능 · 리뷰어·중재자 읽기 전용\n` +
-    `진행 상황 표시: \`${PROGRESS ? "on" : "off"}\`${PROGRESS ? ` (중간 보고 ${PROGRESS_REPORT_SEC ? `${PROGRESS_REPORT_SEC}초마다` : "끔"})` : ""} · 채팅 승인: \`${APPROVALS ? `on (${APPROVAL_TIMEOUT_SEC}초)` : "off"}\`\n` +
+    `진행 상황 표시: \`${PROGRESS ? "on" : "off"}\`${PROGRESS ? ` (작업 진행 상황 알림 ${PROGRESS_REPORT_SEC ? `${PROGRESS_REPORT_SEC}초마다` : "끔"})` : ""} · 채팅 승인: \`${APPROVALS ? `on (${APPROVAL_TIMEOUT_SEC}초)` : "off"}\`\n` +
     `예약: ${n}개 (겹치면 \`${SCHEDULE_OVERLAP === "skip" ? "건너뜀" : "차례로 실행"}\`)`
   );
 }
@@ -2260,7 +2260,7 @@ export async function handleMessage(msg) {
     };
     const ui = {};
     if (msg.status) ui.status = quiet((t) => msg.status(t));
-    if (msg.status) ui.report = quiet((t) => msg.send(t)); // 중간 보고는 새 메시지로 (알림이 감)
+    if (msg.status) ui.report = quiet((t) => msg.send(t)); // 작업 진행 상황은 새 메시지로 (알림이 감)
     if (msg.ask) ui.ask = quiet((req) => msg.ask(req));
     uis.set(cid, ui);
     try {

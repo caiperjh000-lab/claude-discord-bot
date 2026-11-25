@@ -201,7 +201,7 @@ test("검토가 끝났을 때 완료·미완료를 구분", () => {
   assert.equal(bot.outcomeLine(""), "", "검토를 생략했으면 아무 말도 덧붙이지 않음");
 });
 
-test("작업이 길어지면 중간 보고를 새 메시지로 올린다", async () => {
+test("작업이 길어지면 작업 진행 상황을 새 메시지로 올린다", async () => {
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const ev = [];
   const ui = {
@@ -215,7 +215,7 @@ test("작업이 길어지면 중간 보고를 새 메시지로 올린다", async
   await wait(80);
   const first = ev.find((e) => e[0] === "report");
   assert.ok(first, "간격이 지나면 보고");
-  assert.match(first[1], /중간 보고.*2단계/);
+  assert.match(first[1], /작업 진행 상황.*2단계/);
   assert.match(first[1], /> 테스트를 '돌려' 보겠습니다/, "Claude의 중간 설명을 한 줄로");
   assert.match(first[1], /최근 한 일: 수정: a\.js · 실행: npm test/);
   // 보고 뒤에 상태 메시지를 지우고 아래에 다시 올림
