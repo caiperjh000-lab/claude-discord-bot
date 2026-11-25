@@ -12,7 +12,8 @@
  * - 역할별 권한: 오너(쓰기 가능) · 리뷰어(읽기 전용) · 중재자(읽기 전용)
  * - 검토: 오너가 작업하면 리뷰어가 확인하고, 지적이 있으면 오너가 고침.
  *         오너가 반박하면 리뷰어가 그 반박에 답함.
- *         합의가 안 되면 중재자가 판정하고 종료 (무한 루프 방지)
+ *         횟수를 정해 두지 않고, 진전이 있는 동안 계속함.
+ *         진전이 멈추면 중재자가 판정함 (안전 상한으로 무한 루프 방지)
  * - 토큰 절약: 필요한 도구만 불러오기, 용도별 모델 분리, 세션 자동 압축(요약 인계),
  *             변경 없으면 검토 생략, 예약 작업은 새 세션, 하루 실행 한도, 사용량 기록
  *
@@ -42,6 +43,7 @@
  */
 
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -104,7 +106,9 @@ const TIMEZONE = str("TIMEZONE", "Asia/Seoul");
 
 // 리뷰어 에이전트
 const REVIEW_MODE = str("REVIEW_MODE", "command"); // off | command | always
-const REVIEW_ROUNDS = int("REVIEW_ROUNDS", 1);
+// 검토·수정은 횟수를 정해 두지 않고 진전이 있는 동안 계속한다.
+// 이 값은 그래도 끝나지 않을 때를 대비한 안전 상한(오너가 고치는 최대 횟수)이다.
+const REVIEW_ROUNDS = int("REVIEW_ROUNDS", 5);
 export const REVIEW_TOOLS = str("REVIEW_TOOLS", "Read,Glob,Grep");
 export const REVIEW_MODEL = str("REVIEW_MODEL", "sonnet");
 const REVIEW_MAX_TURNS = str("REVIEW_MAX_TURNS", "15");
@@ -115,8 +119,10 @@ const ARBITER_MODE = str("ARBITER_MODE", "on"); // on | off
 const ARBITER_MODEL = str("ARBITER_MODEL"); // 비우면 Claude Code 기본값
 const ARBITER_TOOLS = str("ARBITER_TOOLS", "Read,Glob,Grep");
 const ARBITER_MAX_TURNS = str("ARBITER_MAX_TURNS", "15");
-// FIX 판정 뒤 오너의 최종 수정이 판정대로 됐는지 한 번 확인 (읽기 전용)
+// FIX 판정 뒤 오너의 최종 수정이 판정대로 됐는지 확인 (읽기 전용)
 const VERIFY_FINAL_FIX = bool("VERIFY_FINAL_FIX", true);
+// 확인 결과 빠진 항목이 있으면 오너가 다시 고친다. 이 값은 그 안전 상한(최종 수정 최대 횟수)이다.
+const FINAL_FIX_ROUNDS = int("FINAL_FIX_ROUNDS", 3);
 // 오너에게 전할 메모(중재 결과)를 이 시간이 지나면 버림 (0 = 버리지 않음)
 const NOTE_TTL_HOURS = int("NOTE_TTL_HOURS", 24);
 
@@ -261,6 +267,8 @@ if (!["acceptEdits", "auto"].includes(PERMISSION_MODE)) {
 if (ALLOWED_USER_IDS.size === 0) {
   fail("ALLOWED_USER_IDS가 비어 있습니다. 본인 디스코드 사용자 ID를 넣으세요.");
 }
+if (REVIEW_ROUNDS < 1) fail("REVIEW_ROUNDS는 1 이상이어야 합니다.");
+if (FINAL_FIX_ROUNDS < 1) fail("FINAL_FIX_ROUNDS는 1 이상이어야 합니다.");
 if (!["skip", "queue"].includes(SCHEDULE_OVERLAP)) {
   fail(`SCHEDULE_OVERLAP '${SCHEDULE_OVERLAP}'는 쓸 수 없습니다. skip 또는 queue를 쓰세요.`);
 }
@@ -1148,6 +1156,34 @@ VERDICT: APPROVED
 VERDICT: CHANGES_REQUESTED
 `;
 
+// 오너가 지적을 받고 실제로 고친 뒤의 재검토. 진전이 있었는지도 함께 답하게 한다.
+const reReviewPrompt = ({ task, prevReview, report, changes }) => `너는 코드 검토자(리뷰어)다. 읽기 전용 권한만 있으니 파일을 수정하려 하지 마라.
+오너가 네 지적을 받고 파일을 수정했다. 다시 검토한다.
+
+[원래 요청]
+${task}
+
+[네가 앞서 낸 검토 의견]
+${prevReview}
+
+[오너의 수정 보고]
+${report}
+
+[변경 내역]
+${changes}
+
+먼저 앞서 지적한 항목이 해결됐는지 실제 파일을 근거로 하나씩 확인해라. 오너의 보고만 믿지 마라.
+오너가 동의하지 않는다고 설명한 항목은, 그 설명이 타당하면 철회해라. 체면 때문에 틀린 지적을 고집하지 마라.
+새 지적은 이번 수정으로 새로 생긴 문제나 원래 요청을 어기는 문제만 추가해라. 취향 문제나 요청 범위 밖의 개선은 지적하지 마라.
+\`??\`로 표시된 새 파일은 내용이 위에 없으니 직접 열어 봐라. 전체 저장소를 훑지 마라.
+
+답변 형식:
+- 앞선 지적마다 '해결됨', '철회', '남음' 중 하나와 근거 한 줄. 새 지적이 있으면 그 뒤에 적어라.
+- 마지막 두 줄은 반드시 아래 형식:
+PROGRESS: YES 또는 NO      (앞선 지적 중 하나라도 해결되거나 철회됐으면 YES, 하나도 없으면 NO)
+VERDICT: APPROVED 또는 CHANGES_REQUESTED
+`;
+
 const fixPrompt = ({ review }) => `리뷰어가 아래 문제를 지적했다. 타당한 지적은 고치고, 동의하지 않는 지적은 이유를 짧게 설명해라.
 
 [검토 의견]
@@ -1219,10 +1255,21 @@ RULING: ESCALATE    (사람의 결정이 필요 — 이유를 적어라)
 `;
 
 const finalFixPrompt = ({ ruling }) => `중재자가 최종 판정을 내렸다. 아래 '반드시 고쳐야 할 항목'만 수정해라.
-이것이 마지막 수정이며 이후 추가 검토는 없다. 목록에 없는 것은 건드리지 마라.
+수정이 끝나면 판정대로 반영됐는지 확인받는다. 목록에 없는 것은 건드리지 마라.
 
 [중재 판정]
 ${ruling}
+`;
+
+// 최종 수정 확인에서 빠진 항목이 나왔을 때 오너에게 다시 고치게 한다
+const refixPrompt = ({ ruling, check }) => `중재 판정에 따른 네 수정을 확인한 결과, 아직 반영되지 않은 항목이 있다.
+'반영 안 됨'으로 표시된 항목만 마저 고쳐라. 이미 반영된 것과 목록에 없는 것은 건드리지 마라.
+
+[중재 판정]
+${ruling}
+
+[확인 결과]
+${check}
 `;
 
 const verifyPrompt = ({ ruling, report, changes }) => `너는 중재자다. 네가 내린 FIX 판정을 오너가 제대로 반영했는지 확인한다.
@@ -1271,6 +1318,7 @@ function lastMatch(text, re) {
 export const verdict = (text) => lastMatch(text, /VERDICT:\s*(APPROVED|CHANGES_REQUESTED)/g);
 export const rulingOf = (text) => lastMatch(text, /RULING:\s*(ACCEPT|FIX|ESCALATE)/g);
 export const checkOf = (text) => lastMatch(text, /CHECK:\s*(NOT_DONE|DONE)/g);
+export const progressOf = (text) => lastMatch(text, /PROGRESS:\s*(YES|NO)/g);
 
 const clip = (text, n = REPORT_MAX_CHARS) => (text.length <= n ? text : text.slice(0, n) + "\n…(생략)");
 
@@ -1350,28 +1398,24 @@ function ownerRun(cid, prompt, { resume, model, task = "" }) {
 }
 
 /**
- * FIX 판정 뒤 오너의 최종 수정이 판정대로 됐는지 한 번 확인한다.
- * 확인만 하고 다시 고치게 하지는 않는다 (여기서 또 반복하면 끝나지 않을 수 있으므로).
- * 반영되지 않았으면 사용자에게 알리고, 오너의 다음 작업에 그 사실을 전한다.
+ * FIX 판정 뒤 오너의 최종 수정이 판정대로 됐는지 확인한다 (결과만 알려주고, 다시 고치게 할지는 호출한 쪽이 정한다).
+ * 돌려주는 값 { state, text }
+ *   done      : 모두 반영됨
+ *   not_done  : 빠진 항목이 있음 (text = 확인 결과)
+ *   unchanged : 오너가 파일을 하나도 바꾸지 않음
+ *   stop      : 확인할 수 없거나 확인을 꺼 둠 (더 진행하지 않음)
  */
-async function verifyFinalFix(cid, ruling, fix, snap, post, { resume, task }) {
-  const hint = "-# 자동으로 더 고치지는 않아요. `남은 항목 고쳐줘`라고 보내면 오너가 이어서 고쳐요.";
+async function verifyFinalFix(cid, ruling, fix, snap, post) {
   if (!fix.ok) {
     await post("⚠️ **최종 수정 확인** 오너의 최종 수정이 실패해서 판정이 반영되지 않았어요. 직접 확인해 주세요.");
-    return;
+    return { state: "stop" };
   }
   if (!VERIFY_FINAL_FIX) {
-    await post("-# 중재 판정에 따른 마지막 수정이라 추가 검토 없이 종료해요.");
-    return;
+    await post("-# 중재 판정에 따른 수정이라 추가 검토 없이 종료해요.");
+    return { state: "stop" };
   }
   // 파일이 하나도 안 바뀌었으면 물어볼 것도 없이 반영되지 않은 것
-  if (snap !== null && (await gitSnapshot()) === snap) {
-    await post(`⚠️ **최종 수정 확인** (NOT_DONE)\n오너가 파일을 하나도 바꾸지 않았어요. 중재 판정이 반영되지 않았어요.\n${hint}`);
-    if (resume) {
-      setNote(cid, "직전 중재 판정(FIX)을 네가 반영하지 않은 것으로 확인됐다", `네가 받았던 판정:\n${ruling}`, { kind: "pending", task });
-    }
-    return;
-  }
+  if (snap !== null && (await gitSnapshot()) === snap) return { state: "unchanged" };
 
   const res = await runReadonly(
     cid,
@@ -1380,19 +1424,63 @@ async function verifyFinalFix(cid, ruling, fix, snap, post, { resume, task }) {
   );
   const c = res.ok ? checkOf(res.text) : "UNKNOWN";
   log.info(`최종 수정 확인: channel=${cid} check=${c}`);
-  if (c === "DONE") {
-    await post(`✅ **최종 수정 확인** (DONE)\n${res.text}${usageLine(res.rec)}${res.warn}`);
-    return;
-  }
-  await post(`⚠️ **최종 수정 확인** (${c})\n${res.text}${usageLine(res.rec)}${res.warn}\n${hint}`);
-  if (resume && c === "NOT_DONE") {
-    setNote(cid, "직전 중재 판정(FIX)에 대한 네 최종 수정을 확인한 결과, 반영되지 않은 항목이 있다", res.text, { kind: "pending", task });
+  await post(`${c === "DONE" ? "✅" : "⚠️"} **최종 수정 확인** (${c})\n${res.text}${usageLine(res.rec)}${res.warn}`);
+  if (c === "DONE") return { state: "done" };
+  if (c === "NOT_DONE") return { state: "not_done", text: res.text };
+  return { state: "stop", unknown: true };
+}
+
+/**
+ * FIX 판정을 오너가 반영할 때까지 '수정 → 확인'을 되풀이한다. 횟수를 정해 두지 않고,
+ * 확인을 통과하거나 진전이 멈추면(파일이 안 바뀜) 끝낸다. FINAL_FIX_ROUNDS는 안전 상한이다.
+ * 끝내 반영되지 않으면 사용자에게 알리고, 오너의 다음 작업에 그 사실을 전한다.
+ */
+async function finalFixLoop(cid, ruling, post, { resume, model, task }) {
+  const hint = "-# 자동으로 더 고치지는 않아요. `남은 항목 고쳐줘`라고 보내면 오너가 이어서 고쳐요.";
+  let prompt = finalFixPrompt({ ruling: clip(ruling) });
+  let lastCheck = "";
+  for (let n = 1; ; n++) {
+    const snap = await gitSnapshot();
+    const fix = await ownerRun(cid, prompt, { resume, model, task });
+    await post(`🛠️ **최종 수정${n > 1 ? ` ${n}차` : ""}**\n${fix.text}${usageLine(fix.rec)}`);
+    const v = await verifyFinalFix(cid, ruling, fix, snap, post);
+    if (v.state === "done") return;
+    if (v.state === "stop") {
+      if (v.unknown) await post(hint);
+      return;
+    }
+    if (v.state === "unchanged") {
+      await post(
+        `⚠️ **최종 수정 확인** (NOT_DONE)\n오너가 파일을 하나도 바꾸지 않았어요. ` +
+          `${n > 1 ? "남은 항목이 반영되지 않았어요." : "중재 판정이 반영되지 않았어요."}\n${hint}`,
+      );
+      if (resume) {
+        setNote(
+          cid,
+          "직전 중재 판정(FIX)을 네가 반영하지 않은 것으로 확인됐다",
+          lastCheck ? `확인 결과:\n${lastCheck}` : `네가 받았던 판정:\n${ruling}`,
+          { kind: "pending", task },
+        );
+      }
+      return;
+    }
+    // not_done: 빠진 항목이 있음
+    lastCheck = v.text;
+    if (n >= FINAL_FIX_ROUNDS) {
+      await post(`-# 최종 수정을 ${n}회 했지만 반영되지 않은 항목이 남아서 여기서 멈춰요 (안전 상한).\n${hint}`);
+      if (resume) {
+        setNote(cid, "직전 중재 판정(FIX)에 대한 네 최종 수정을 확인한 결과, 반영되지 않은 항목이 있다", v.text, { kind: "pending", task });
+      }
+      return;
+    }
+    await post("-# 반영되지 않은 항목이 있어서 오너가 마저 고쳐요.");
+    prompt = refixPrompt({ ruling: clip(ruling), check: clip(v.text) });
   }
 }
 
 /**
  * 중재자가 판정하고 루프를 끝낸다. 어떤 판정이든 여기서 반드시 종료된다.
- * - FIX: 오너가 최종 수정 → 반영 여부를 한 번 확인
+ * - FIX: 오너가 최종 수정 → 반영 여부 확인 → 빠진 항목이 있으면 다시 수정 (반영될 때까지)
  * - ACCEPT / ESCALATE: 오너를 부르지 않고, 판정 내용을 오너의 다음 작업에 전한다
  */
 export async function arbitrate(cid, task, report, review, reason, post, { resume, model }) {
@@ -1421,10 +1509,7 @@ export async function arbitrate(cid, task, report, review, reason, post, { resum
     if (resume) setNote(cid, "직전 검토에서 리뷰어와 의견이 갈려 중재자가 판정했고, 네 작업이 그대로 확정됐다(ACCEPT)", text);
     await post(`-# 중재 결과 오너의 작업을 그대로 확정했어요.${told}`);
   } else if (r === "FIX") {
-    const snap = await gitSnapshot();
-    const fix = await ownerRun(cid, finalFixPrompt({ ruling: clip(text) }), { resume, model, task });
-    await post(`🛠️ **최종 수정**\n${fix.text}${usageLine(fix.rec)}`);
-    await verifyFinalFix(cid, text, fix, snap, post, { resume, task });
+    await finalFixLoop(cid, text, post, { resume, model, task });
   } else {
     if (resume && ok) {
       setNote(
@@ -1440,14 +1525,21 @@ export async function arbitrate(cid, task, report, review, reason, post, { resum
   }
 }
 
+/** 작업 폴더 상태의 짧은 지문 (같은 상태로 되돌아왔는지 비교하는 데 씀) */
+const stateKey = (snap) => (snap === null ? null : createHash("sha1").update(snap).digest("hex"));
+
 /**
  * 오너 작업 → 리뷰어 검토 → (지적 시) 오너 수정 → 재검토.
  * 오너가 파일을 고치지 않고 반박만 하면, 리뷰어가 그 반박에 답한다.
- * 합의가 안 되면 중재자가 판정하고 종료한다.
  *
- * 종료 보장: 검토(반박에 대한 답변 포함)는 최대 REVIEW_ROUNDS+1회,
- * 오너 수정은 최대 REVIEW_ROUNDS회, 중재는 최대 1회, 중재 후 최종 수정은 최대 1회,
- * 최종 수정 확인은 최대 1회.
+ * 횟수를 정해 두지 않는다. 진전이 있는 동안에는 승인될 때까지 계속하고,
+ * 진전이 멈추면 중재자가 판정한다. 진전이 멈춘 것으로 보는 경우:
+ *   - 오너가 고쳤는데 리뷰어의 앞선 지적이 하나도 해결되지 않음 (PROGRESS: NO)
+ *   - 리뷰어가 반박에 답했는데도 오너가 다시 고치지 않고 거부함
+ *   - 오너의 수정으로 파일이 이전에 검토받았던 상태로 되돌아감 (같은 자리를 맴돎)
+ *
+ * 종료 보장: 위 경우에 걸리지 않고 계속 조금씩 진전하더라도, 오너 수정이 REVIEW_ROUNDS회(안전 상한)에
+ * 이르면 중재로 넘긴다. 중재 판정은 1회, 그 뒤 최종 수정은 최대 FINAL_FIX_ROUNDS회.
  */
 async function runWithReview(cid, task, post, { resume, model }) {
   const before = await gitSnapshot();
@@ -1455,16 +1547,23 @@ async function runWithReview(cid, task, post, { resume, model }) {
   await post(`🛠️ **오너 작업 결과**\n${owner.text}${usageLine(owner.rec)}`);
   if (!owner.ok) return;
 
-  if (REVIEW_SKIP_IF_NO_CHANGES && before !== null && (await gitSnapshot()) === before) {
+  const first = await gitSnapshot();
+  if (REVIEW_SKIP_IF_NO_CHANGES && before !== null && first === before) {
     await post("-# 파일 변경이 없어서 검토를 생략했어요.");
     return;
   }
 
   // 직전 오너 차례가 '파일 변경 없는 반박'이었으면, 그때 리뷰어가 냈던 검토 의견이 들어 있다.
   let rebutted = null;
+  // 직전 오너 차례가 '실제 수정'이었으면, 그 수정을 부른 검토 의견이 들어 있다 (재검토 때 넘김).
+  let prevReview = null;
+  // 지금까지 검토받은 파일 상태들. 같은 상태로 되돌아오면 맴도는 것이다.
+  const seen = new Set(first === null ? [] : [stateKey(first)]);
+  let fixes = 0; // 오너가 수정·반박한 횟수
 
-  for (let rnd = 1; rnd <= REVIEW_ROUNDS + 1; rnd++) {
+  for (let rnd = 1; ; rnd++) {
     const isReply = rebutted !== null;
+    const isRecheck = !isReply && prevReview !== null;
     const prompt = isReply
       ? rebuttalPrompt({
           task: clip(task, 1500),
@@ -1472,7 +1571,14 @@ async function runWithReview(cid, task, post, { resume, model }) {
           rebuttal: clip(owner.text),
           changes: await gitChangesText(),
         })
-      : reviewPrompt({ task: clip(task, 1500), report: clip(owner.text), changes: await gitChangesText() });
+      : isRecheck
+        ? reReviewPrompt({
+            task: clip(task, 1500),
+            prevReview: clip(prevReview),
+            report: clip(owner.text),
+            changes: await gitChangesText(),
+          })
+        : reviewPrompt({ task: clip(task, 1500), report: clip(owner.text), changes: await gitChangesText() });
     const review = await runReadonly(cid, prompt, {
       tools: REVIEW_TOOLS,
       model: REVIEW_MODEL,
@@ -1484,11 +1590,14 @@ async function runWithReview(cid, task, post, { resume, model }) {
     await post(`🔍 **${title}** (${v})\n${review.text}${usageLine(review.rec)}${review.warn}`);
     if (!review.ok || v === "APPROVED") return;
 
-    // 반복 한도 도달 → 중재
-    if (rnd > REVIEW_ROUNDS) {
-      const reason = isReply
-        ? "오너의 반박을 리뷰어가 받아들이지 않음"
-        : `검토·수정을 ${REVIEW_ROUNDS}회 반복했지만 합의하지 못함`;
+    // 진전이 멈췄거나 안전 상한에 이르면 중재
+    let reason = null;
+    if (isRecheck && progressOf(review.text) === "NO") {
+      reason = "오너가 고쳤지만 리뷰어의 앞선 지적이 하나도 해결되지 않음 (진전 없음)";
+    } else if (fixes >= REVIEW_ROUNDS) {
+      reason = `검토·수정을 ${fixes}회 반복했지만 합의하지 못함 (안전 상한)`;
+    }
+    if (reason) {
       await arbitrate(cid, task, owner.text, review.text, reason, post, { resume, model });
       return;
     }
@@ -1496,9 +1605,11 @@ async function runWithReview(cid, task, post, { resume, model }) {
     const snap = await gitSnapshot();
     const fix = isReply ? fixAfterReplyPrompt : fixPrompt;
     owner = await ownerRun(cid, fix({ review: clip(review.text) }), { resume, model, task });
+    fixes += 1;
     // 오너가 파일을 고치지 않았으면 '수정'이 아니라 '반박'
-    const onlyRebuttal = owner.ok && snap !== null && (await gitSnapshot()) === snap;
-    const ownerTitle = onlyRebuttal ? `오너 반박 ${rnd}차 (파일 변경 없음)` : `오너 수정 ${rnd}차`;
+    const after = await gitSnapshot();
+    const onlyRebuttal = owner.ok && snap !== null && after === snap;
+    const ownerTitle = onlyRebuttal ? `오너 반박 ${fixes}차 (파일 변경 없음)` : `오너 수정 ${fixes}차`;
     await post(`${onlyRebuttal ? "💬" : "🛠️"} **${ownerTitle}**\n${owner.text}${usageLine(owner.rec)}`);
     if (!owner.ok) return;
 
@@ -1510,8 +1621,18 @@ async function runWithReview(cid, task, post, { resume, model }) {
       }
       // 다음 차례에 리뷰어가 이 반박에 답하게 한다
       rebutted = review.text;
+      prevReview = null;
     } else {
       rebutted = null;
+      prevReview = review.text;
+      if (after !== null) {
+        const key = stateKey(after);
+        if (seen.has(key)) {
+          await arbitrate(cid, task, owner.text, review.text, "오너의 수정으로 파일이 이전에 검토받은 상태로 되돌아감 (같은 자리를 맴돎)", post, { resume, model });
+          return;
+        }
+        seen.add(key);
+      }
     }
   }
 }
@@ -1912,7 +2033,7 @@ function statusText(cid) {
     `실행 중: ${running.has(cid) ? "예" : "아니오"}\n` +
     `작업 폴더: \`${WORKING_DIR}\`\n허용 도구: \`${ALLOWED_TOOLS}\`\n` +
     `모델: 오너 \`${MODEL || "기본"}\` · 리뷰어 \`${REVIEW_MODEL || "기본"}\`\n` +
-    `검토 모드: \`${REVIEW_MODE}\` (최대 ${REVIEW_ROUNDS}회 수정) · ` +
+    `검토 모드: \`${REVIEW_MODE}\` (진전이 있는 동안 계속 · 안전 상한: 수정 ${REVIEW_ROUNDS}회, 최종 수정 ${FINAL_FIX_ROUNDS}회) · ` +
     `중재자 \`${ARBITER_MODE}\` (\`${ARBITER_MODEL || "기본"}\`)\n` +
     `권한: 오너 쓰기 가능 · 리뷰어·중재자 읽기 전용\n` +
     `진행 상황 표시: \`${PROGRESS ? "on" : "off"}\` · 채팅 승인: \`${APPROVALS ? `on (${APPROVAL_TIMEOUT_SEC}초)` : "off"}\`\n` +

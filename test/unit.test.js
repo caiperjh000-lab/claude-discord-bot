@@ -176,3 +176,10 @@ test("진행 상황 메시지는 하나만 올리고 고친다", async () => {
   await bot.makeProgress({ status: async () => ev2.push(1) }).done();
   assert.equal(ev2.length, 0);
 });
+
+test("재검토의 진전 여부 읽기", () => {
+  assert.equal(bot.progressOf("1. 해결됨\nPROGRESS: YES\nVERDICT: CHANGES_REQUESTED"), "YES");
+  assert.equal(bot.progressOf("PROGRESS: YES 또는 NO 중에서...\n남음\nPROGRESS: NO\nVERDICT: CHANGES_REQUESTED"), "NO", "마지막 것을 읽음");
+  assert.equal(bot.progressOf("VERDICT: CHANGES_REQUESTED"), "UNKNOWN", "없으면 진전 없음으로 단정하지 않음");
+  assert.equal(bot.verdict("PROGRESS: NO\nVERDICT: CHANGES_REQUESTED"), "CHANGES_REQUESTED");
+});
