@@ -200,3 +200,54 @@ test("검토가 끝났을 때 완료·미완료를 구분", () => {
   }
   assert.equal(bot.outcomeLine(""), "", "검토를 생략했으면 아무 말도 덧붙이지 않음");
 });
+
+test("작업이 길어지면 중간 보고를 새 메시지로 올린다", async () => {
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const ev = [];
+  const ui = {
+    status: async (t) => (ev.push(["status", t]), { edit: async (x) => ev.push(["edit", x]), remove: async () => ev.push(["remove"]) }),
+    report: async (t) => ev.push(["report", t]),
+  };
+  const p = bot.makeProgress(ui, { interval: 10, reportEvery: 60 });
+  p.say("테스트를 `돌려`\n보겠습니다");
+  p.step("수정: a.js");
+  p.step("실행: npm test");
+  await wait(80);
+  const first = ev.find((e) => e[0] === "report");
+  assert.ok(first, "간격이 지나면 보고");
+  assert.match(first[1], /중간 보고.*2단계/);
+  assert.match(first[1], /> 테스트를 '돌려' 보겠습니다/, "Claude의 중간 설명을 한 줄로");
+  assert.match(first[1], /최근 한 일: 수정: a\.js · 실행: npm test/);
+  // 보고 뒤에 상태 메시지를 지우고 아래에 다시 올림
+  const kinds = ev.map((e) => e[0]);
+  const at = kinds.indexOf("report");
+  assert.deepEqual(kinds.slice(at, at + 3), ["report", "remove", "status"]);
+  // 새 단계가 없으면 같은 내용을 되풀이하지 않고 '계속하고 있다'고만 알림
+  await wait(70);
+  const reports = ev.filter((e) => e[0] === "report");
+  assert.ok(reports.length >= 2);
+  assert.match(reports.at(-1)[1], /새 단계 없이 같은 작업을 계속/);
+  // 승인을 기다리는 동안에는 보고하지 않음
+  p.hold(true);
+  const n = ev.filter((e) => e[0] === "report").length;
+  await wait(140);
+  assert.equal(ev.filter((e) => e[0] === "report").length, n);
+  p.hold(false);
+  await p.done();
+  const m = ev.filter((e) => e[0] === "report").length;
+  await wait(140);
+  assert.equal(ev.filter((e) => e[0] === "report").length, m, "끝난 뒤에는 보고하지 않음");
+  assert.equal(ev.at(-1)[0], "remove", "끝나면 상태 메시지를 지움");
+  // 금방 끝나는 작업은 보고가 없음
+  const ev2 = [];
+  const q = bot.makeProgress({ status: ui.status, report: async (t) => ev2.push(t) }, { interval: 10, reportEvery: 500 });
+  q.step("읽기: a");
+  await wait(30);
+  await q.done();
+  assert.equal(ev2.length, 0);
+  // 보고 수단이 없거나 간격이 0이면 보고하지 않음
+  const r = bot.makeProgress({ status: ui.status }, { interval: 10, reportEvery: 20 });
+  r.step("x");
+  await wait(60);
+  await r.done();
+});
