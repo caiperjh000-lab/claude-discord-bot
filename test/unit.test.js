@@ -251,3 +251,32 @@ test("작업이 길어지면 작업 진행 상황을 새 메시지로 올린다"
   await wait(60);
   await r.done();
 });
+
+test("리뷰어·중재자가 일하는 동안의 상태 표시와 첫 마디", async () => {
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const ev = [];
+  const ui = {
+    status: async (t) => (ev.push(["status", t]), { edit: async () => {}, remove: async () => ev.push(["remove"]) }),
+    intro: async (t, who) => ev.push(["intro", t, who]),
+  };
+  const p = bot.makeProgress(ui, { interval: 10, reportEvery: 0, who: "reviewer" });
+  p.intro("  실제 파일로 확인하겠습니다.  ");
+  p.step("읽기: a.js");
+  await wait(40);
+  await p.done();
+  assert.deepEqual(ev[0], ["intro", "실제 파일로 확인하겠습니다.", "reviewer"], "첫 마디가 상태 메시지보다 먼저, 누구의 말인지와 함께");
+  assert.match(ev[1][1], /리뷰어 검토 중/);
+  const ev2 = [];
+  const q = bot.makeProgress({ status: async (t) => (ev2.push(t), { edit: async () => {}, remove: async () => {} }) }, { interval: 10, reportEvery: 0, who: "arbiter" });
+  q.intro("첫 마디 수단이 없으면 조용히 넘어감");
+  q.step("읽기: b.js");
+  await wait(40);
+  await q.done();
+  assert.match(ev2[0], /중재자 확인 중/);
+  const ev3 = [];
+  const o = bot.makeProgress({ status: async (t) => (ev3.push(t), { edit: async () => {}, remove: async () => {} }) }, { interval: 10, reportEvery: 0 });
+  o.step("읽기: c.js");
+  await wait(40);
+  await o.done();
+  assert.match(ev3[0], /^⚙️ \*\*작업 중\*\*/, "오너는 그냥 '작업 중'");
+});

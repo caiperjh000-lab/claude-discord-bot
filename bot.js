@@ -202,6 +202,21 @@ const PROGRESS_STEPS = 5; // 상태 메시지에 보여줄 최근 단계 수
 // 상태 메시지는 고치기만 해서 알림이 오지 않지만, 작업 진행 상황은 새 메시지라 휴대폰에 알림이 온다.
 const PROGRESS_REPORT_SEC = int("PROGRESS_REPORT_SEC", 120);
 
+// 작업을 시작하면서 오너가 한 첫 마디(무엇을 하려는지)를 곧바로 올림 (on | off)
+// 도구를 써서 실제 작업으로 이어질 때만 올리고, 바로 답하는 질문에는 올리지 않는다.
+// 리뷰어와 중재자도 검토·판정을 시작하면서 한 첫 마디를 같은 방식으로 올린다.
+const PROGRESS_INTRO = bool("PROGRESS_INTRO", true);
+const INTRO_MAX_CHARS = 600;
+
+// 역할별 이름 표시: 오너·리뷰어·중재자의 글을 각자의 이름과 프로필로 올림 (on | off, 기본 off)
+// 서버 채널에서 웹훅으로 올리며, 봇에 '웹후크 관리' 권한이 필요하다. DM이나 권한이 없는 채널에서는 봇 이름으로 올린다.
+const PERSONAS = bool("PERSONAS", false);
+export const PERSONA = {
+  owner: { name: str("OWNER_NAME", "오너"), avatar: str("OWNER_AVATAR") },
+  reviewer: { name: str("REVIEWER_NAME", "리뷰어"), avatar: str("REVIEWER_AVATAR") },
+  arbiter: { name: str("ARBITER_NAME", "중재자"), avatar: str("ARBITER_AVATAR") },
+};
+
 // 채팅 승인: 허용 목록에 없는 명령을 디스코드 버튼으로 허용·거부 (on | off, 기본 off)
 // 켜면 허용된 디스코드 계정이 '허용'을 눌러 PC에서 어떤 명령이든 실행시킬 수 있게 된다.
 const APPROVALS = bool("APPROVALS", false);
@@ -236,7 +251,7 @@ export function shellScopeText(tools, approvals = false) {
 
 const REPORT_GUIDE_TEXT = `너는 디스코드 봇을 통해 사용자의 PC에서 일한다. 사용자는 다른 기기(주로 휴대폰)에서 지시하고, 네 마지막 답변이 그대로 디스코드에 올라간다.
 작업을 마치면 사용자가 묻지 않아도 결과를 보고해라. 그때 상황에 맞게 쓰고, 정해진 양식에 끼워 맞추지 마라.
-사용자에게는 항상 정중한 존댓말("~했습니다", "~해 주세요")로 답해라. 이 지침의 말투를 따라 반말로 쓰지 마라.
+${PROGRESS && PROGRESS_INTRO ? "파일을 읽거나 명령을 실행해야 하는 일이면, 시작하기 전에 무엇을 하려는지 한두 문장으로 먼저 말해라. 사용자가 그 말을 곧바로 본다.\n" : ""}사용자에게는 항상 정중한 존댓말("~했습니다", "~해 주세요")로 답해라. 이 지침의 말투를 따라 반말로 쓰지 마라.
 - 첫 줄에 결과부터 말해라. 됐는지, 안 됐는지, 일부만 됐는지.
 - 간단한 일이 문제없이 끝났으면 한두 줄이면 된다.
 - 설치나 실행을 했으면 무엇을 설치·실행했는지와 확인한 결과(버전, 통과·실패 수 등)를 적어라.
@@ -294,6 +309,15 @@ if (ALLOWED_USER_IDS.size === 0) {
 }
 if (REVIEW_ROUNDS < 1) fail("REVIEW_ROUNDS는 1 이상이어야 합니다.");
 if (FINAL_FIX_ROUNDS < 1) fail("FINAL_FIX_ROUNDS는 1 이상이어야 합니다.");
+if (PERSONAS) {
+  for (const [key, p] of Object.entries(PERSONA)) {
+    const label = `${key.toUpperCase()}_NAME`;
+    // 디스코드는 웹훅 이름에 1~80자, 'discord'·'clyde' 금지 등의 제한을 둔다
+    if (!p.name || p.name.length > 80) fail(`${label}은 1~80자여야 합니다.`);
+    if (/discord|clyde|@|#|:|```/i.test(p.name)) fail(`${label}에는 discord, clyde, @, #, :, \`\`\` 를 쓸 수 없습니다.`);
+    if (p.avatar && !/^https:\/\//.test(p.avatar)) fail(`${key.toUpperCase()}_AVATAR는 https:// 로 시작하는 이미지 주소여야 합니다.`);
+  }
+}
 if (PROGRESS_REPORT_SEC !== 0 && PROGRESS_REPORT_SEC < 30) fail("PROGRESS_REPORT_SEC는 0(끔) 또는 30 이상이어야 합니다.");
 if (!["skip", "queue"].includes(SCHEDULE_OVERLAP)) {
   fail(`SCHEDULE_OVERLAP '${SCHEDULE_OVERLAP}'는 쓸 수 없습니다. skip 또는 queue를 쓰세요.`);
@@ -391,6 +415,8 @@ export const cancelled = new Set();
 // 채널 ID → 지금 실행 중인 작업이 디스코드에 진행 상황을 올리거나 승인을 물을 때 쓰는 함수 묶음
 //   status(text) → { edit(text), remove() }   상태 메시지를 올리고, 고치고, 지운다
 //   ask({ text, signal }) → { allow, by }     버튼으로 허용·거부를 묻는다 (사용자와 대화 중인 작업에만 있음)
+//   report(text)                              작업 진행 상황을 새 메시지로 올린다
+//   intro(text)                               오너의 첫 마디를 올린다
 export const uis = new Map();
 
 /** 채널당 한 번에 하나만 실행하기 위한 잠금 */
@@ -671,7 +697,10 @@ const fmtElapsed = (ms) => {
  * 진행 상황을 새 메시지로 먼저 알린다. say(text)로 받은 Claude의 중간 설명을 함께 싣는다.
  * hold(true)인 동안(사용자의 승인을 기다리는 중)에는 보고하지 않는다.
  */
-export function makeProgress(ui, { interval = PROGRESS_INTERVAL_MS, reportEvery = PROGRESS_REPORT_SEC * 1000 } = {}) {
+export function makeProgress(ui, { interval = PROGRESS_INTERVAL_MS, reportEvery = PROGRESS_REPORT_SEC * 1000, who = "owner" } = {}) {
+  // 누가 일하는 중인지 (리뷰어·중재자는 이름을 밝히고, 오너는 그냥 '작업 중')
+  const doing = who === "reviewer" ? "리뷰어 검토 중" : who === "arbiter" ? "중재자 확인 중" : "작업 중";
+  const whoTag = who === "reviewer" ? " (리뷰어)" : who === "arbiter" ? " (중재자)" : "";
   const t0 = Date.now();
   const steps = [];
   let count = 0;
@@ -685,7 +714,7 @@ export function makeProgress(ui, { interval = PROGRESS_INTERVAL_MS, reportEvery 
   let reportedSaid = "";
   let chain = Promise.resolve();
   const render = () =>
-    `⚙️ **작업 중** · ${count}단계 · ${fmtElapsed(Date.now() - t0)}\n` + steps.map((x) => `-# ${x}`).join("\n");
+    `⚙️ **${doing}** · ${count}단계 · ${fmtElapsed(Date.now() - t0)}\n` + steps.map((x) => `-# ${x}`).join("\n");
   const flush = () => {
     timer = null;
     last = Date.now();
@@ -706,7 +735,7 @@ export function makeProgress(ui, { interval = PROGRESS_INTERVAL_MS, reportEvery 
     reportedCount = count;
     reportedSaid = said;
     const text =
-      `📣 **작업 진행 상황** · ${fmtElapsed(Date.now() - t0)} 경과 · ${count}단계\n` +
+      `📣 **작업 진행 상황**${whoTag} · ${fmtElapsed(Date.now() - t0)} 경과 · ${count}단계\n` +
       (fresh
         ? (said ? `> ${said}\n` : "") + (steps.length ? `-# 최근 한 일: ${steps.slice(-3).join(" · ")}` : "-# 아직 도구를 쓰지 않고 생각하는 중이에요.")
         : "-# 지난 보고 뒤로 새 단계 없이 같은 작업을 계속하고 있어요. 너무 오래 걸리면 `!cancel`로 멈출 수 있어요.");
@@ -741,6 +770,19 @@ export function makeProgress(ui, { interval = PROGRESS_INTERVAL_MS, reportEvery 
     },
     hold(v) {
       held = !!v;
+    },
+    /** 첫 마디를 올린다 (상태 메시지보다 먼저 올라가도록 같은 줄에 세운다). */
+    intro(text) {
+      const t = String(text ?? "").trim();
+      if (!t || closed || typeof ui.intro !== "function") return;
+      const body = t.length > INTRO_MAX_CHARS ? t.slice(0, INTRO_MAX_CHARS - 1) + "…" : t;
+      chain = chain.then(async () => {
+        try {
+          await ui.intro(body, who);
+        } catch (e) {
+          log.warn(`첫 마디 전달 실패: ${e?.message}`);
+        }
+      });
     },
     async done() {
       closed = true;
@@ -816,6 +858,9 @@ async function askApproval(cid, ui, tool, input, outer) {
   return { allow: false, message };
 }
 
+// 역할 이름으로 올릴 수 없을 때, 첫 마디 앞에 붙여 누구의 말인지 알리는 표시
+const INTRO_MARK = { owner: "🧭", reviewer: "🔍 **리뷰어**:", arbiter: "⚖️ **중재자**:" };
+
 // ── Claude 실행 ────────────────────────────────────────
 /**
  * Claude Code를 실행하고 { text, ok, rec }를 돌려준다.
@@ -853,9 +898,10 @@ export async function runClaude(cid, prompt, opts = {}) {
   const note = resume && role === "work" ? liveNote(cid) : undefined;
   if (note) input = `${note}\n\n${input}`;
 
-  // 오너 실행이고 디스코드에 올릴 수단이 있으면, 진행 상황을 받아 보기 위해 스트림 방식으로 실행한다.
-  // 리뷰어·중재자·요약은 예전처럼 결과만 한 번에 받는다.
-  const ui = role === "work" || role === "schedule" ? uis.get(cid) : null;
+  // 디스코드에 올릴 수단이 있으면, 진행 상황을 받아 보기 위해 스트림 방식으로 실행한다.
+  // 오너뿐 아니라 리뷰어·중재자가 일하는 모습도 보여준다. 요약은 예전처럼 결과만 한 번에 받는다.
+  const who = { work: "owner", schedule: "owner", review: "reviewer", arbiter: "arbiter", verify: "arbiter" }[role] || null;
+  const ui = who ? uis.get(cid) : null;
   // 승인은 사용자가 직접 지시한 작업에만 묻는다. 예약 작업은 물어볼 사람이 없으니 바로 거부한다.
   const canAsk = APPROVALS && role === "work" && typeof ui?.ask === "function";
   const showProgress = PROGRESS && typeof ui?.status === "function";
@@ -916,7 +962,7 @@ export async function runClaude(cid, prompt, opts = {}) {
   };
   arm();
 
-  const progress = showProgress ? makeProgress(ui) : null;
+  const progress = showProgress ? makeProgress(ui, { who }) : null;
   const ended = new AbortController(); // 프로세스가 끝나면 열려 있는 승인 요청을 닫는다
   const asks = new Map(); // 요청 ID → 그 요청을 취소하는 함수
   let resultEv = null;
@@ -967,6 +1013,11 @@ export async function runClaude(cid, prompt, opts = {}) {
     });
   };
 
+  // 오너의 첫 마디: 요청을 처음 받아 시작하는 실행에서만 올린다 (지적을 받아 고치는 실행에서는 올리지 않음)
+  const wantIntro = PROGRESS_INTRO && !opts.noIntro;
+  let firstWords = "";
+  let toolSeen = false;
+
   const onLine = (line, c) => {
     let ev;
     try {
@@ -980,8 +1031,15 @@ export async function runClaude(cid, prompt, opts = {}) {
       setTimeout(() => stopProc(c), 10_000).unref(); // 그래도 안 끝나면 정리 (이미 끝났으면 아무 일도 없음)
     } else if (ev.type === "assistant") {
       for (const b of ev.message?.content || []) {
-        if (b?.type === "tool_use") progress?.step(describeTool(b.name, b.input));
-        else if (b?.type === "text" && !ev.parent_tool_use_id) progress?.say(b.text);
+        if (b?.type === "tool_use") {
+          // 처음 도구를 쓰는 순간, 그 전에 한 말(무엇을 하려는지)을 첫 마디로 올린다
+          if (!toolSeen && wantIntro && firstWords) progress?.intro(firstWords);
+          toolSeen = true;
+          progress?.step(describeTool(b.name, b.input));
+        } else if (b?.type === "text" && !ev.parent_tool_use_id) {
+          if (!toolSeen) firstWords = b.text;
+          progress?.say(b.text);
+        }
       }
     } else if (ev.type === "control_request") {
       onControl(ev, c).catch((e) => log.error(`승인 처리 중 오류: channel=${cid}`, e));
@@ -1449,6 +1507,10 @@ async function gitChangesText() {
  */
 export async function runReadonly(cid, prompt, { tools, model, maxTurns, role }) {
   const before = await gitSnapshot();
+  // 리뷰어·중재자도 일을 시작하며 무엇을 볼지 먼저 말하게 해서, 그 첫 마디를 채널에 올린다
+  if (PROGRESS && PROGRESS_INTRO) {
+    prompt += "\n파일을 열어 보기 전에, 무엇을 확인할지 먼저 한 문장으로 말해라. (이 한 문장은 답변 형식에 포함되지 않는다.)\n";
+  }
   const res = await runClaude(cid, prompt, {
     resume: false,
     tools,
@@ -1471,7 +1533,7 @@ export async function runReadonly(cid, prompt, { tools, model, maxTurns, role })
 /** 오너 실행. 예약 작업처럼 세션을 잇지 않는 경우엔 원래 요청을 같이 넘긴다. */
 function ownerRun(cid, prompt, { resume, model, task = "" }) {
   if (!resume && task) prompt = `[원래 요청]\n${clip(task, 1500)}\n\n` + prompt;
-  return runClaude(cid, prompt, { resume, model, role: "work" });
+  return runClaude(cid, prompt, { resume, model, role: "work", noIntro: !!task });
 }
 
 /**
@@ -1501,7 +1563,7 @@ async function verifyFinalFix(cid, ruling, fix, snap, post) {
   );
   const c = res.ok ? checkOf(res.text) : "UNKNOWN";
   log.info(`최종 수정 확인: channel=${cid} check=${c}`);
-  await post(`${c === "DONE" ? "✅" : "⚠️"} **최종 수정 확인** (${c})\n${res.text}${usageLine(res.rec)}${res.warn}`);
+  await post(`${c === "DONE" ? "✅" : "⚠️"} **최종 수정 확인** (${c})\n${res.text}${usageLine(res.rec)}${res.warn}`, "arbiter");
   if (c === "DONE") return { state: "done" };
   if (c === "NOT_DONE") return { state: "not_done", text: res.text };
   return { state: "stop", unknown: true };
@@ -1521,7 +1583,7 @@ async function finalFixLoop(cid, ruling, post, { resume, model, task }) {
   for (let n = 1; ; n++) {
     const snap = await gitSnapshot();
     const fix = await ownerRun(cid, prompt, { resume, model, task });
-    await post(`🛠️ **최종 수정${n > 1 ? ` ${n}차` : ""}**\n${fix.text}${usageLine(fix.rec)}`);
+    await post(`🛠️ **최종 수정${n > 1 ? ` ${n}차` : ""}**\n${fix.text}${usageLine(fix.rec)}`, "owner");
     const v = await verifyFinalFix(cid, ruling, fix, snap, post);
     if (v.state === "done") return "fixed";
     if (v.state === "stop") {
@@ -1581,7 +1643,7 @@ export async function arbitrate(cid, task, report, review, reason, post, { resum
     { tools: ARBITER_TOOLS, model: ARBITER_MODEL, maxTurns: ARBITER_MAX_TURNS, role: "arbiter" },
   );
   const r = ok ? rulingOf(text) : "UNKNOWN";
-  await post(`⚖️ **중재** (${r}) · 사유: ${reason}\n${text}${usageLine(rec)}${warn}`);
+  await post(`⚖️ **중재** (${r}) · 사유: ${reason}\n${text}${usageLine(rec)}${warn}`, "arbiter");
   log.info(`중재: channel=${cid} reason=${reason} ruling=${r}`);
   const told = resume ? " 판정 내용은 다음 작업 때 오너에게 전달돼요." : "";
 
@@ -1656,17 +1718,25 @@ async function runWithReview(cid, task, post, opts) {
 }
 
 /** 검토 흐름 본체. 어떻게 끝났는지를 돌려준다 (outcomeLine 참고, 검토를 생략했으면 ""). */
-async function reviewLoop(cid, task, post, { resume, model }) {
+async function reviewLoop(cid, task, post, { resume, model, explicit = false }) {
   const before = await gitSnapshot();
   let owner = await ownerRun(cid, task, { resume, model });
-  await post(`🛠️ **오너 작업 결과**\n${owner.text}${usageLine(owner.rec)}`);
+  await post(`🛠️ **오너 작업 결과**\n${owner.text}${usageLine(owner.rec)}`, "owner");
   if (!owner.ok) return "owner_failed";
 
   const first = await gitSnapshot();
-  if (REVIEW_SKIP_IF_NO_CHANGES && before !== null && first === before) {
+  // 오너가 파일을 바꾸지 않았으면 결과물은 '답변'이다 (분석, 설명, 조사 등).
+  let textOnly = before !== null && first === before;
+  // 자동 검토(REVIEW_MODE=always)에서는 사용량을 아끼려고 생략하지만,
+  // 사용자가 !review로 직접 시킨 검토는 생략하지 않고 리뷰어가 답변 내용을 검증한다.
+  if (textOnly && REVIEW_SKIP_IF_NO_CHANGES && !explicit) {
     await post("-# 파일 변경이 없어서 검토를 생략했어요.");
     return "";
   }
+  const changesText = async () =>
+    textOnly
+      ? "(오너가 파일을 바꾸지 않았다. 이번 요청의 결과물은 파일이 아니라 오너의 답변이다. 답변 내용이 사실인지, 빠뜨린 것이 없는지 실제 파일을 근거로 검증해라.)"
+      : gitChangesText();
 
   // 직전 오너 차례가 '파일 변경 없는 반박'이었으면, 그때 리뷰어가 냈던 검토 의견이 들어 있다.
   let rebutted = null;
@@ -1684,16 +1754,16 @@ async function reviewLoop(cid, task, post, { resume, model }) {
           task: clip(task, 1500),
           prevReview: clip(rebutted),
           rebuttal: clip(owner.text),
-          changes: await gitChangesText(),
+          changes: await changesText(),
         })
       : isRecheck
         ? reReviewPrompt({
             task: clip(task, 1500),
             prevReview: clip(prevReview),
             report: clip(owner.text),
-            changes: await gitChangesText(),
+            changes: await changesText(),
           })
-        : reviewPrompt({ task: clip(task, 1500), report: clip(owner.text), changes: await gitChangesText() });
+        : reviewPrompt({ task: clip(task, 1500), report: clip(owner.text), changes: await changesText() });
     const review = await runReadonly(cid, prompt, {
       tools: REVIEW_TOOLS,
       model: REVIEW_MODEL,
@@ -1702,7 +1772,7 @@ async function reviewLoop(cid, task, post, { resume, model }) {
     });
     const v = verdict(review.text);
     const title = isReply ? `리뷰어 답변 ${rnd}차 (오너의 반박에 대해)` : `리뷰어 검토 ${rnd}차`;
-    await post(`🔍 **${title}** (${v})\n${review.text}${usageLine(review.rec)}${review.warn}`);
+    await post(`🔍 **${title}** (${v})\n${review.text}${usageLine(review.rec)}${review.warn}`, "reviewer");
     if (!review.ok) return "review_failed";
     if (v === "APPROVED") return "approved";
 
@@ -1719,13 +1789,18 @@ async function reviewLoop(cid, task, post, { resume, model }) {
 
     const snap = await gitSnapshot();
     const fix = isReply ? fixAfterReplyPrompt : fixPrompt;
-    owner = await ownerRun(cid, fix({ review: clip(review.text) }), { resume, model, task });
+    const answerNote = textOnly
+      ? "이번 요청의 결과물은 파일이 아니라 네 답변이다. 타당한 지적은 반영해서 답변 전체를 고쳐 다시 써라.\n\n"
+      : "";
+    owner = await ownerRun(cid, answerNote + fix({ review: clip(review.text) }), { resume, model, task });
     fixes += 1;
     // 오너가 파일을 고치지 않았으면 '수정'이 아니라 '반박'
     const after = await gitSnapshot();
-    const onlyRebuttal = owner.ok && snap !== null && after === snap;
-    const ownerTitle = onlyRebuttal ? `오너 반박 ${fixes}차 (파일 변경 없음)` : `오너 수정 ${fixes}차`;
-    await post(`${onlyRebuttal ? "💬" : "🛠️"} **${ownerTitle}**\n${owner.text}${usageLine(owner.rec)}`);
+    // 결과물이 답변인 요청에서는 파일이 안 바뀌는 것이 정상이므로 '반박'으로 보지 않는다
+    const onlyRebuttal = !textOnly && owner.ok && snap !== null && after === snap;
+    if (textOnly && snap !== null && after !== snap) textOnly = false; // 오너가 파일을 고치기 시작함
+    const ownerTitle = onlyRebuttal ? `오너 반박 ${fixes}차 (파일 변경 없음)` : textOnly ? `오너 답변 수정 ${fixes}차` : `오너 수정 ${fixes}차`;
+    await post(`${onlyRebuttal ? "💬" : "🛠️"} **${ownerTitle}**\n${owner.text}${usageLine(owner.rec)}`, "owner");
     if (!owner.ok) return "owner_failed";
 
     if (onlyRebuttal) {
@@ -1739,7 +1814,7 @@ async function reviewLoop(cid, task, post, { resume, model }) {
     } else {
       rebutted = null;
       prevReview = review.text;
-      if (after !== null) {
+      if (after !== null && !textOnly) {
         const key = stateKey(after);
         if (seen.has(key) && ARBITER_WHEN.has("loop")) {
           return arbitrate(cid, task, owner.text, review.text, "오너의 수정으로 파일이 이전에 검토받은 상태로 되돌아감 (같은 자리를 맴돎)", post, { resume, model });
@@ -1753,9 +1828,11 @@ async function reviewLoop(cid, task, post, { resume, model }) {
 /** 메시지/예약 공통 실행 진입점 */
 export async function execute(cid, text, post, { scheduled = false } = {}) {
   let useReview = false;
+  let explicit = false; // 사용자가 !review로 직접 검토를 시켰는지
   if (text.startsWith("!review")) {
     text = text.slice("!review".length).trim();
     useReview = REVIEW_MODE !== "off";
+    explicit = useReview;
   } else if (REVIEW_MODE === "always") {
     useReview = true;
   }
@@ -1771,10 +1848,10 @@ export async function execute(cid, text, post, { scheduled = false } = {}) {
 
   cancelled.delete(cid);
   if (useReview) {
-    await runWithReview(cid, text, post, { resume, model });
+    await runWithReview(cid, text, post, { resume, model, explicit });
   } else {
     const { text: result, rec } = await runClaude(cid, text, { resume, model, role: scheduled ? "schedule" : "work" });
-    await post(result + usageLine(rec) + (resume ? contextHint(cid) : ""));
+    await post(result + usageLine(rec) + (resume ? contextHint(cid) : ""), "owner", { ping: true });
   }
 }
 
@@ -2150,6 +2227,7 @@ function statusText(cid) {
     `중재자 \`${ARBITER_MODE}\` (\`${ARBITER_MODEL || "기본"}\`)\n` +
     `중재 조건: ${[...ARBITER_WHEN].map((k) => ({ no_progress: "진전 없음", rebuttal: "반박 되풀이", loop: "되돌아감" })[k]).concat("안전 상한").join(" · ")}\n` +
     `권한: 오너 쓰기 가능 · 리뷰어·중재자 읽기 전용\n` +
+    `역할별 이름 표시: \`${PERSONAS ? `on (${PERSONA.owner.name} · ${PERSONA.reviewer.name} · ${PERSONA.arbiter.name})` : "off"}\`\n` +
     `진행 상황 표시: \`${PROGRESS ? "on" : "off"}\`${PROGRESS ? ` (작업 진행 상황 알림 ${PROGRESS_REPORT_SEC ? `${PROGRESS_REPORT_SEC}초마다` : "끔"})` : ""} · 채팅 승인: \`${APPROVALS ? `on (${APPROVAL_TIMEOUT_SEC}초)` : "off"}\`\n` +
     `예약: ${n}개 (겹치면 \`${SCHEDULE_OVERLAP === "skip" ? "건너뜀" : "차례로 실행"}\`)`
   );
@@ -2160,6 +2238,7 @@ function statusText(cid) {
  * msg = { text, channelId, authorId, reply(text), send(text), typing(),
  *         attachments?: [{ name, size, contentType, download(): Promise<Buffer> }],
  *         status?(text): Promise<{ edit(text), remove() }>,      진행 상황 메시지 (선택)
+ *         sendAs?(who, text): Promise<boolean>,                  역할 이름으로 올리기. 못 올렸으면 false (선택)
  *         ask?({ text, tool, signal }): Promise<{ allow, by }> } 버튼으로 허용·거부 묻기 (선택)
  */
 export async function handleMessage(msg) {
@@ -2219,10 +2298,16 @@ export async function handleMessage(msg) {
 
   let first = true;
   let typingCtl = null;
-  let post = async (out) => {
+  // who가 있으면(owner·reviewer·arbiter) 그 역할의 이름으로 올린다. 그럴 수 없는 곳에서는 봇 이름으로 올린다.
+  // ping이 참이면, 역할 이름으로 올릴 때 마지막 조각에서 요청한 사람을 불러 알림이 가게 한다
+  // (봇 이름으로 올릴 때는 답장 형태라 원래 알림이 간다).
+  let post = async (out, who, { ping = false } = {}) => {
     const parts = chunk(out);
     for (let i = 0; i < parts.length; i++) {
-      if (first) {
+      const mention = ping && i === parts.length - 1 ? msg.authorId : null;
+      if (PERSONAS && who && msg.sendAs && (await msg.sendAs(who, parts[i], mention))) {
+        // 역할 이름으로 올렸음
+      } else if (first) {
         first = false;
         await msg.reply(parts[i]);
       } else {
@@ -2240,20 +2325,20 @@ export async function handleMessage(msg) {
     // 봇이 메시지를 보내면 디스코드가 '입력하고 있어요' 표시를 지운다.
     // 검토처럼 중간 결과를 여러 번 올리는 작업에서는 올린 뒤에 표시를 다시 켠다.
     const send = post;
-    post = async (out) => {
+    post = async (out, who, opts) => {
       stopTyping.pause?.(); // 보내는 동안에는 표시를 갱신하지 않음
       try {
-        await send(out);
+        await send(out, who, opts);
       } finally {
         stopTyping.kick?.();
       }
     };
     // 진행 상황 메시지와 승인 요청도 봇이 올리는 메시지라 '입력하고 있어요' 표시를 지운다.
     // 상태 메시지는 올린 뒤 표시를 다시 켜고, 승인 요청은 사용자가 답할 때까지 표시를 꺼 둔다.
-    const quiet = (fn) => async (arg) => {
+    const quiet = (fn) => async (...args) => {
       stopTyping.pause?.();
       try {
-        return await fn(arg);
+        return await fn(...args);
       } finally {
         stopTyping.kick?.();
       }
@@ -2262,6 +2347,13 @@ export async function handleMessage(msg) {
     if (msg.status) ui.status = quiet((t) => msg.status(t));
     if (msg.status) ui.report = quiet((t) => msg.send(t)); // 작업 진행 상황은 새 메시지로 (알림이 감)
     if (msg.ask) ui.ask = quiet((req) => msg.ask(req));
+    // 첫 마디: 역할 이름을 쓸 수 있으면 그 이름으로, 아니면 봇이 누구의 말인지 표시를 붙여서 올린다
+    if (msg.status) {
+      ui.intro = quiet(async (t, who = "owner") => {
+        if (PERSONAS && msg.sendAs && (await msg.sendAs(who, t))) return;
+        await msg.send(`${INTRO_MARK[who] || INTRO_MARK.owner} ${t}`);
+      });
+    }
     uis.set(cid, ui);
     try {
       if (text === "!compact" || text.startsWith("!compact ")) {
@@ -2290,11 +2382,12 @@ const schedActive = new Map();
  * 예약 작업 한 건 실행.
  * send(text)는 채널에 메시지를 보내는 함수, typing()은 '입력하고 있어요' 표시를 켜는 함수(선택).
  * status(text)는 진행 상황 메시지를 올리는 함수(선택). 예약 작업은 승인을 묻지 않는다.
+ * sendAs(who, text)는 역할 이름으로 올리는 함수(선택). 못 올렸으면 false를 돌려준다.
  * batch는 같은 시각에 함께 시작된 예약들의 묶음 표시. 같은 묶음끼리는 차례로 실행하고,
  * 앞선 시각에 시작된 예약 작업이 아직 끝나지 않았으면 이번 것은 건너뛴다.
  * 돌려주는 값: 실행했으면 true, 건너뛰었으면 false.
  */
-export async function runScheduled(s, send, typing, { status, batch = Symbol("batch") } = {}) {
+export async function runScheduled(s, send, typing, { status, sendAs, batch = Symbol("batch") } = {}) {
   const cid = String(s.channel_id);
   const active = schedActive.get(cid);
   if (SCHEDULE_OVERLAP === "skip" && active && active.batch !== batch) {
@@ -2309,7 +2402,7 @@ export async function runScheduled(s, send, typing, { status, batch = Symbol("ba
   schedActive.set(cid, mine);
   log.info(`예약 실행: #${s.id} channel=${cid}`);
   try {
-    await runScheduledLocked(s, cid, send, typing, status, mine);
+    await runScheduledLocked(s, cid, send, typing, status, mine, sendAs);
   } finally {
     mine.count -= 1;
     if (mine.count === 0 && schedActive.get(cid) === mine) schedActive.delete(cid);
@@ -2317,16 +2410,16 @@ export async function runScheduled(s, send, typing, { status, batch = Symbol("ba
   return true;
 }
 
-async function runScheduledLocked(s, cid, send, typing, status, mine) {
+async function runScheduledLocked(s, cid, send, typing, status, mine, sendAs) {
   await lockFor(cid).run(async () => {
     mine.id = s.id;
     const stopTyping = typing?.() ?? (() => {});
-    const post = async (text) => {
+    const post = async (text, who) => {
       stopTyping.pause?.(); // 보내는 동안에는 표시를 갱신하지 않음
       try {
         const parts = chunk(text);
         for (let i = 0; i < parts.length; i++) {
-          await send(parts[i]);
+          if (!(PERSONAS && who && sendAs && (await sendAs(who, parts[i])))) await send(parts[i]);
           if (i < parts.length - 1) await stopTyping.now?.(); // 다음 조각이 남아 있으면 표시 유지
         }
       } finally {
@@ -2334,15 +2427,22 @@ async function runScheduledLocked(s, cid, send, typing, status, mine) {
       }
     };
     if (status) {
-      const quiet = (fn) => async (t) => {
+      const quiet = (fn) => async (...args) => {
         stopTyping.pause?.();
         try {
-          return await fn(t);
+          return await fn(...args);
         } finally {
           stopTyping.kick?.();
         }
       };
-      uis.set(cid, { status: quiet(status), report: quiet(send) });
+      uis.set(cid, {
+        status: quiet(status),
+        report: quiet(send),
+        intro: quiet(async (t, who = "owner") => {
+          if (PERSONAS && sendAs && (await sendAs(who, t))) return;
+          await send(`${INTRO_MARK[who] || INTRO_MARK.owner} ${t}`);
+        }),
+      });
     }
     try {
       await post(`⏰ 예약 작업 \`#${s.id}\` 시작: ${s.prompt.slice(0, 100)}`);
@@ -2472,6 +2572,46 @@ async function start() {
     });
   };
 
+  // 역할별 이름 표시에 쓰는 웹훅. 주소(토큰)는 파일에 남기지 않고 실행 중에만 들고 있는다.
+  const hooks = new Map(); // 채널 ID → 웹훅 (쓸 수 없는 채널은 null)
+  const hookFor = async (channel) => {
+    const base = channel.isThread?.() ? channel.parent : channel;
+    if (!base || typeof base.fetchWebhooks !== "function") return null; // DM 등 웹훅이 없는 곳
+    if (hooks.has(base.id)) return hooks.get(base.id);
+    let hook = null;
+    try {
+      const mine = (await base.fetchWebhooks()).find((w) => w.owner?.id === client.user.id && w.token);
+      hook = mine ?? (await base.createWebhook({ name: "Claude 역할 표시", reason: "오너·리뷰어·중재자 이름으로 글을 올리기 위함" }));
+    } catch (e) {
+      log.warn(`channel=${base.id}에서 웹훅을 쓸 수 없어 봇 이름으로 올립니다 (봇에 '웹후크 관리' 권한이 필요): ${e?.message}`);
+    }
+    hooks.set(base.id, hook);
+    return hook;
+  };
+  /** 역할(owner·reviewer·arbiter)의 이름으로 글을 올린다. 올렸으면 true, 못 올렸으면 false. */
+  const sendAs = async (channel, who, text, mention = null) => {
+    const persona = PERSONA[who];
+    if (!PERSONAS || !persona) return false;
+    const hook = await hookFor(channel);
+    if (!hook) return false;
+    try {
+      await hook.send({
+        // mention이 있으면 요청한 사람만 불러서 알림이 가게 한다 (그 밖의 멘션은 모두 막음)
+        content: mention ? `${text}\n-# <@${mention}>` : text,
+        username: persona.name,
+        ...(persona.avatar ? { avatarURL: persona.avatar } : {}),
+        allowedMentions: mention ? { parse: [], users: [String(mention)] } : { parse: [] },
+        ...(channel.isThread?.() ? { threadId: channel.id } : {}),
+      });
+      return true;
+    } catch (e) {
+      // 웹훅이 지워졌을 수 있으니 다음에 다시 찾게 하고, 이번 글은 봇 이름으로 올린다
+      hooks.delete((channel.isThread?.() ? channel.parent : channel)?.id);
+      log.warn(`역할 이름으로 올리지 못해 봇 이름으로 올립니다: ${e?.message}`);
+      return false;
+    }
+  };
+
   client.once(Events.ClientReady, (c) => {
     log.info(
       `로그인: ${c.user.tag} (허용 사용자 ${ALLOWED_USER_IDS.size}명, 예약 ${schedules.length}개, ` +
@@ -2486,6 +2626,7 @@ async function start() {
           const channel = await client.channels.fetch(String(s.channel_id));
           await runScheduled(s, (t) => channel.send(t), () => startTyping(channel), {
             status: (t) => sendStatus(channel, t),
+            sendAs: (who, t) => sendAs(channel, who, t),
             batch,
           });
         })().catch((e) => log.error(`예약 작업 #${s.id} 를 시작하지 못함 (채널 접근 실패?)`, e));
@@ -2495,7 +2636,8 @@ async function start() {
 
   client.on(Events.MessageCreate, async (message) => {
     try {
-      if (message.author.bot) return;
+      // 봇과 웹훅이 올린 글은 명령으로 받지 않는다 (역할 이름으로 올린 글 포함)
+      if (message.author.bot || message.webhookId) return;
 
       const isDm = message.channel.type === ChannelType.DM;
       const mentioned = message.mentions.users.has(client.user.id);
@@ -2520,6 +2662,7 @@ async function start() {
         typing: () => startTyping(message.channel),
         status: (t) => sendStatus(message.channel, t),
         ask: (req) => askButtons(message.channel, req),
+        sendAs: (who, t, mention) => sendAs(message.channel, who, t, mention),
       });
     } catch (e) {
       log.error("메시지 처리 중 오류", e);
