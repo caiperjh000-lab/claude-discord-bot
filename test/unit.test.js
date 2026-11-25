@@ -121,3 +121,58 @@ test("오너에게 알려줄 셸 허용 범위", () => {
   assert.match(t, /npm install \* , npm test , git commit -m \*/);
   assert.match(t, /셸 전체가 막힌 것이 아니니/);
 });
+
+test("채팅 승인을 켰을 때의 셸 안내", () => {
+  const t = bot.shellScopeText("Read,Edit,Bash(npm test)", true);
+  assert.match(t, /바로 실행되는 명령은 다음과 같다 → npm test/);
+  assert.match(t, /사용자에게 승인 요청이 가고/);
+  assert.match(bot.shellScopeText("Read,Edit", true), /바로 실행되는 명령은 없다/);
+  assert.match(bot.shellScopeText("Read,Bash", true), /모든 명령을 실행할 수 있다/);
+});
+
+test("진행 상황 한 줄 표시", () => {
+  assert.equal(bot.describeTool("Bash", { command: "npm test\n  --watch" }), "실행: npm test --watch");
+  assert.equal(bot.describeTool("Read", { file_path: path.join(bot.WORKING_DIR, "src", "a.js") }), `읽기: ${path.join("src", "a.js")}`);
+  assert.equal(bot.describeTool("Read", { file_path: "/etc/passwd" }), "읽기: /etc/passwd", "작업 폴더 밖은 전체 경로");
+  assert.equal(bot.describeTool("Edit", { file_path: "b.js" }), "수정: b.js");
+  assert.equal(bot.describeTool("Grep", { pattern: "a`b" }), "검색: a'b", "백틱은 바꿔서 표시");
+  assert.equal(bot.describeTool("mcp__x__y", {}), "mcp__x__y");
+  assert.equal(bot.describeTool("Bash", undefined), "실행: ");
+  assert.ok(bot.describeTool("Bash", { command: "x".repeat(500) }).length <= 95);
+});
+
+test("승인 요청 문구", () => {
+  const fence = "`".repeat(3);
+  const t = bot.approvalText("Bash", { command: "pip install requests", description: "Install requests" }, 300);
+  assert.match(t, /승인 요청/);
+  assert.ok(t.includes(`${fence}\npip install requests\n${fence}`), "명령 전체를 코드 블록으로");
+  assert.match(t, /설명: Install requests/);
+  assert.match(t, /5분 안에/);
+  // 명령 안에 코드 블록 표시가 있어도 블록이 깨지지 않게
+  assert.equal(bot.approvalText("Bash", { command: `echo ${fence} hi` }, 60).split(fence).length, 3);
+  // 다 보여줄 수 없는 긴 요청은 묻지 않음
+  assert.equal(bot.approvalText("Bash", { command: "x".repeat(1501) }), null);
+  assert.equal(bot.approvalText("Write", { file_path: "a", content: "y".repeat(3000) }), null);
+  assert.match(bot.approvalText("Read", { file_path: "/etc/hosts" }, 30), /\/etc\/hosts[\s\S]*30초 안에/);
+});
+
+test("진행 상황 메시지는 하나만 올리고 고친다", async () => {
+  const ev = [];
+  const ui = { status: async (t) => (ev.push(["status", t]), { edit: async (x) => ev.push(["edit", x]), remove: async () => ev.push(["remove"]) }) };
+  const p = bot.makeProgress(ui, { interval: 30 });
+  p.step("하나");
+  await new Promise((r) => setTimeout(r, 15));
+  for (let i = 0; i < 8; i++) p.step(`단계${i}`);
+  await new Promise((r) => setTimeout(r, 80));
+  await p.done();
+  p.step("끝난 뒤"); // 끝난 뒤에는 아무것도 올리지 않음
+  await new Promise((r) => setTimeout(r, 60));
+  assert.deepEqual(ev.map((e) => e[0]), ["status", "edit", "remove"]);
+  assert.match(ev[0][1], /1단계[\s\S]*하나/);
+  assert.match(ev[1][1], /9단계/);
+  assert.equal(ev[1][1].split("\n").length, 6, "최근 5단계만");
+  // 도구를 한 번도 안 썼으면 올리지도 지우지도 않음
+  const ev2 = [];
+  await bot.makeProgress({ status: async () => ev2.push(1) }).done();
+  assert.equal(ev2.length, 0);
+});

@@ -6,6 +6,9 @@
  * - 채널당 한 번에 하나의 작업만 실행
  * - 기본은 파일 읽기/수정만 허용, Bash는 .env에서 켜야 함
  * - 스케줄러: 정해진 시간에 작업을 실행하고 결과를 채널에 보냄
+ *             (앞선 예약 작업이 아직 돌고 있으면 건너뜀)
+ * - 진행 상황 표시: 오너가 지금 무엇을 하는지 상태 메시지 하나를 고쳐 가며 보여줌
+ * - 채팅 승인(선택): 허용 목록에 없는 명령을 디스코드 버튼으로 허용·거부
  * - 역할별 권한: 오너(쓰기 가능) · 리뷰어(읽기 전용) · 중재자(읽기 전용)
  * - 검토: 오너가 작업하면 리뷰어가 확인하고, 지적이 있으면 오너가 고침.
  *         오너가 반박하면 리뷰어가 그 반박에 답함.
@@ -13,7 +16,7 @@
  * - 토큰 절약: 필요한 도구만 불러오기, 용도별 모델 분리, 세션 자동 압축(요약 인계),
  *             변경 없으면 검토 생략, 예약 작업은 새 세션, 하루 실행 한도, 사용량 기록
  *
- * Claude Code 2.1.259 이상 필요.
+ * Claude Code 2.1.259 이상 필요. (진행 상황 표시·채팅 승인은 2.1.331에서 확인)
  *
  * 명령어
  *   아무 메시지                     → Claude에게 작업 전달
@@ -27,6 +30,10 @@
  *   !usage                          → 오늘·이번 주 사용량
  *   !system                         → PC의 CPU·메모리·디스크 상태
  *
+ * 작업 중
+ *   상태 메시지                     → 지금 쓰는 도구를 보여줌 (PROGRESS)
+ *   승인 요청 [허용] [거부]         → 허용 목록에 없는 명령을 물어봄 (APPROVALS=on일 때만)
+ *
  * 첨부
  *   이미지(png, jpg, gif, webp)     → 작업 폴더에 저장하고 Claude가 열어 봄
  *   !reset                          → 세션 초기화 (결정을 기다리는 중재 내용은 남김)
@@ -38,6 +45,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { pathToFileURL } from "node:url";
 
 // .env 읽기 (이미 설정된 환경변수는 덮어쓰지 않음)
@@ -158,14 +166,35 @@ const REPORT_MAX_CHARS = int("REPORT_MAX_CHARS", 3000);
 const DAILY_RUN_LIMIT = int("DAILY_RUN_LIMIT", 0); // 0 = 무제한
 const SHOW_USAGE = bool("SHOW_USAGE", true);
 
+// 진행 상황 표시: 오너가 쓰는 도구를 상태 메시지 하나에 고쳐 가며 보여줌 (on | off)
+const PROGRESS = bool("PROGRESS", true);
+const PROGRESS_INTERVAL_MS = 3000; // 상태 메시지를 고치는 최소 간격 (디스코드 수정 제한을 넘지 않게)
+const PROGRESS_STEPS = 5; // 상태 메시지에 보여줄 최근 단계 수
+
+// 채팅 승인: 허용 목록에 없는 명령을 디스코드 버튼으로 허용·거부 (on | off, 기본 off)
+// 켜면 허용된 디스코드 계정이 '허용'을 눌러 PC에서 어떤 명령이든 실행시킬 수 있게 된다.
+const APPROVALS = bool("APPROVALS", false);
+const APPROVAL_TIMEOUT_SEC = int("APPROVAL_TIMEOUT_SEC", 300); // 이 시간 안에 누르지 않으면 거부
+const APPROVAL_MAX_CHARS = 1500; // 승인 화면에 다 보여줄 수 없는 긴 요청은 묻지 않고 거부
+// 예약 시각에 같은 채널의 앞선 예약 작업이 아직 돌고 있을 때: skip(건너뜀) | queue(끝나면 실행)
+const SCHEDULE_OVERLAP = str("SCHEDULE_OVERLAP", "skip");
+
 // 오너가 작업을 마치고 보고하는 방식에 대한 지침 (on | off)
 const REPORT_GUIDE = bool("REPORT_GUIDE", true);
 /** 오너에게 알려줄 셸 명령 허용 범위 (ALLOWED_TOOLS에서 뽑음) */
-export function shellScopeText(tools) {
+export function shellScopeText(tools, approvals = false) {
   const list = splitTools(tools);
   if (list.includes("Bash")) return "셸 명령: 모든 명령을 실행할 수 있다.";
   const rules = list.map((t) => (t.match(/^Bash\((.*)\)$/) || [])[1]).filter(Boolean);
-  if (!rules.length) return "셸 명령: 이 봇에서는 셸 명령을 쓸 수 없다. 조회나 실행을 시도하지 말고, 필요하면 무엇을 허용해야 하는지 안내해라.";
+  if (!rules.length && !approvals) return "셸 명령: 이 봇에서는 셸 명령을 쓸 수 없다. 조회나 실행을 시도하지 말고, 필요하면 무엇을 허용해야 하는지 안내해라.";
+  if (approvals) {
+    return (
+      (rules.length ? `셸 명령: 바로 실행되는 명령은 다음과 같다 → ${rules.join(" , ")}\n` : "셸 명령: 바로 실행되는 명령은 없다.\n") +
+      "그 밖의 명령은 실행을 시도하면 사용자에게 승인 요청이 가고, 사용자가 허용해야 실행된다. 꼭 필요한 명령만 요청해라.\n" +
+      "사용자는 휴대폰에서 명령을 읽고 판단하므로, 승인이 필요한 명령은 짧고 무엇을 하는지 분명하게 써라.\n" +
+      "사용자가 거부했거나 응답이 없어 거부됐으면 다른 방법으로 우회하지 말고 그 사실을 보고해라. 예약 작업에서는 승인 요청 없이 거부된다."
+    );
+  }
   return (
     `셸 명령: 허용된 명령은 다음과 같다 → ${rules.join(" , ")}\n` +
     "이 목록의 명령은 실행된다. 목록에 없는 명령은 대부분 거부된다(조회만 하는 명령과 작업 폴더 안의 파일 작업은 예외로 실행될 수 있다).\n" +
@@ -182,9 +211,13 @@ const REPORT_GUIDE_TEXT = `너는 디스코드 봇을 통해 사용자의 PC에�
 - 설치나 실행을 했으면 무엇을 설치·실행했는지와 확인한 결과(버전, 통과·실패 수 등)를 적어라.
 - 여러 단계를 거쳤거나 여러 파일을 바꿨으면, 한 일을 짧은 목록으로 정리해라.
 - 실패했거나 일부만 됐으면 무엇이 안 됐는지, 원인, 사용자가 할 수 있는 다음 조치를 적어라.
-${shellScopeText(ALLOWED_TOOLS)}
+${shellScopeText(ALLOWED_TOOLS, APPROVALS)}
 - 셸 명령은 한 번에 하나씩 단순하게 실행해라. 허용 여부를 명령 단위로 검사하므로, 파이프(|)나 &&, 리다이렉트, cd를 붙여 여러 명령을 이으면 허용된 명령도 거부된다.
-- 꼭 필요한 명령이 거부됐으면 어떤 명령이었는지 알리고, 봇 설정 파일(.env)의 ALLOWED_TOOLS에 그 명령을 허용해야 한다고 안내해라. 다른 방법으로 우회하지 마라.
+${
+  APPROVALS
+    ? "- 승인 요청 없이 곧바로 거부된 명령(금지 규칙에 걸린 경우 등)은 어떤 명령이었는지 알려라. 다른 방법으로 우회하지 마라."
+    : "- 꼭 필요한 명령이 거부됐으면 어떤 명령이었는지 알리고, 봇 설정 파일(.env)의 ALLOWED_TOOLS에 그 명령을 허용해야 한다고 안내해라. 다른 방법으로 우회하지 마라."
+}
 - 요청이 모호해서 무엇을 해야 할지 여러 갈래로 갈리면, 추측해서 만들지 말고 무엇을 정해야 하는지 질문 하나로 먼저 물어라.
 - 확인하지 못한 것을 확인한 것처럼 쓰지 마라. 실행해 보지 않았으면 그렇게 말해라.
 - 파일은 작업 폴더 기준의 짧은 경로로 적어라. 전체 경로를 길게 쓰지 마라.
@@ -227,6 +260,19 @@ if (!["acceptEdits", "auto"].includes(PERMISSION_MODE)) {
 }
 if (ALLOWED_USER_IDS.size === 0) {
   fail("ALLOWED_USER_IDS가 비어 있습니다. 본인 디스코드 사용자 ID를 넣으세요.");
+}
+if (!["skip", "queue"].includes(SCHEDULE_OVERLAP)) {
+  fail(`SCHEDULE_OVERLAP '${SCHEDULE_OVERLAP}'는 쓸 수 없습니다. skip 또는 queue를 쓰세요.`);
+}
+if (APPROVALS) {
+  if (APPROVAL_TIMEOUT_SEC < 10) fail("APPROVAL_TIMEOUT_SEC는 10 이상이어야 합니다.");
+  console.warn(
+    "[주의] APPROVALS=on: 허용 목록에 없는 명령도 디스코드에서 '허용'을 누르면 이 PC에서 실행됩니다. " +
+      "디스코드 계정이 도용되면 PC가 위험해지니, 2단계 인증을 켠 계정만 ALLOWED_USER_IDS에 두세요.",
+  );
+  if (!["acceptEdits", "default", "manual"].includes(PERMISSION_MODE)) {
+    console.warn(`[경고] PERMISSION_MODE=${PERMISSION_MODE}에서는 승인 요청이 오지 않을 수 있습니다. acceptEdits로 두세요.`);
+  }
 }
 try {
   new Intl.DateTimeFormat("en-US", { timeZone: TIMEZONE });
@@ -308,6 +354,10 @@ export const schedules = loadJson(SCHEDULES_FILE, []);
 export const usage = loadJson(USAGE_FILE, {}); // 날짜 → 합계
 export const running = new Map(); // 채널 ID → 실행 중인 프로세스
 export const cancelled = new Set();
+// 채널 ID → 지금 실행 중인 작업이 디스코드에 진행 상황을 올리거나 승인을 물을 때 쓰는 함수 묶음
+//   status(text) → { edit(text), remove() }   상태 메시지를 올리고, 고치고, 지운다
+//   ask({ text, signal }) → { allow, by }     버튼으로 허용·거부를 묻는다 (사용자와 대화 중인 작업에만 있음)
+export const uis = new Map();
 
 /** 채널당 한 번에 하나만 실행하기 위한 잠금 */
 class Mutex {
@@ -365,8 +415,11 @@ export async function stopProc(child, graceMs = 5000) {
   }
 }
 
-/** 프로세스를 띄우고 표준 입력으로 input을 넘긴 뒤 출력을 모은다. */
-function spawnCollect(cmd, args, { cwd, env, input, onSpawn, timeoutMs = 0 }) {
+/**
+ * 프로세스를 띄우고 표준 입력으로 input을 넘긴 뒤 출력을 모은다.
+ * onLine을 주면 표준 출력을 줄 단위로도 넘겨준다. holdStdin이면 input을 쓴 뒤에도 표준 입력을 열어 둔다.
+ */
+function spawnCollect(cmd, args, { cwd, env, input, onSpawn, timeoutMs = 0, onLine, holdStdin = false }) {
   return new Promise((resolve) => {
     let timer = null;
     const child = spawn(cmd, args, {
@@ -378,7 +431,29 @@ function spawnCollect(cmd, args, { cwd, env, input, onSpawn, timeoutMs = 0 }) {
     });
     const out = [];
     const err = [];
-    child.stdout.on("data", (d) => out.push(d));
+    const decoder = new StringDecoder("utf8"); // 한글이 조각 경계에서 잘리지 않게
+    let pending = "";
+    const feed = (textPart) => {
+      pending += textPart;
+      let nl;
+      while ((nl = pending.indexOf("\n")) >= 0) {
+        const line = pending.slice(0, nl).trim();
+        pending = pending.slice(nl + 1);
+        if (!line) continue;
+        try {
+          onLine(line, child);
+        } catch (e) {
+          log.error("출력 처리 중 오류", e);
+        }
+      }
+    };
+    child.stdout.on("data", (d) => {
+      out.push(d);
+      if (onLine) feed(decoder.write(d));
+    });
+    child.stdout.on("end", () => {
+      if (onLine) feed(decoder.end() + "\n");
+    });
     child.stderr.on("data", (d) => err.push(d));
     child.stdin.on("error", () => {}); // 프로세스가 먼저 끝난 경우(EPIPE) 무시
     let settled = false;
@@ -403,7 +478,8 @@ function spawnCollect(cmd, args, { cwd, env, input, onSpawn, timeoutMs = 0 }) {
     });
     child.once("close", (code, sig) => finish(code ?? (sig ? 128 : 0)));
     onSpawn?.(child);
-    child.stdin.end(input ?? "");
+    if (holdStdin) child.stdin.write(input ?? "");
+    else child.stdin.end(input ?? "");
   });
 }
 
@@ -515,6 +591,153 @@ function liveNote(cid) {
 
 export const fmtK = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 
+// ── 진행 상황 표시 · 채팅 승인 ────────────────────────
+const oneLine = (v, n = 90) => {
+  const t = String(v ?? "").replace(/\s+/g, " ").replace(/`/g, "'").trim();
+  return t.length <= n ? t : t.slice(0, n - 1) + "…";
+};
+
+/** 작업 폴더 안의 경로는 짧게 줄여서 보여준다. */
+function shortPath(p) {
+  if (!p) return "";
+  const rel = path.relative(WORKING_DIR, path.resolve(WORKING_DIR, String(p)));
+  return rel && !rel.startsWith("..") && !path.isAbsolute(rel) ? rel : String(p);
+}
+
+/** 도구 호출 한 건을 사람이 읽을 한 줄로 바꾼다. */
+export function describeTool(name, input = {}) {
+  const i = input || {};
+  switch (name) {
+    case "Bash": return `실행: ${oneLine(i.command)}`;
+    case "Read": return `읽기: ${oneLine(shortPath(i.file_path))}`;
+    case "Write": return `작성: ${oneLine(shortPath(i.file_path))}`;
+    case "Edit":
+    case "MultiEdit": return `수정: ${oneLine(shortPath(i.file_path))}`;
+    case "NotebookEdit": return `수정: ${oneLine(shortPath(i.notebook_path))}`;
+    case "Glob": return `파일 찾기: ${oneLine(i.pattern)}`;
+    case "Grep": return `검색: ${oneLine(i.pattern)}`;
+    case "WebFetch": return `웹 열기: ${oneLine(i.url)}`;
+    case "WebSearch": return `웹 검색: ${oneLine(i.query)}`;
+    default: return oneLine(name, 60);
+  }
+}
+
+const fmtElapsed = (ms) => {
+  const sec = Math.round(ms / 1000);
+  return sec < 60 ? `${sec}초` : `${Math.floor(sec / 60)}분 ${sec % 60}초`;
+};
+
+/**
+ * 상태 메시지 하나를 올려 두고, 단계가 늘 때마다 고친다 (새 메시지를 계속 보내지 않음).
+ * 도구를 처음 쓸 때 올리므로, 도구 없이 바로 답하는 요청에는 나타나지 않는다.
+ * done()을 부르면 상태 메시지를 지운다. 표시가 실패해도 작업에는 영향을 주지 않는다.
+ */
+export function makeProgress(ui, { interval = PROGRESS_INTERVAL_MS } = {}) {
+  const t0 = Date.now();
+  const steps = [];
+  let count = 0;
+  let handle = null;
+  let last = 0;
+  let timer = null;
+  let closed = false;
+  let chain = Promise.resolve();
+  const render = () =>
+    `⚙️ **작업 중** · ${count}단계 · ${fmtElapsed(Date.now() - t0)}\n` + steps.map((x) => `-# ${x}`).join("\n");
+  const flush = () => {
+    timer = null;
+    last = Date.now();
+    chain = chain.then(async () => {
+      if (closed) return;
+      try {
+        const text = render();
+        if (handle) await handle.edit(text);
+        else handle = await ui.status(text);
+      } catch (e) {
+        log.warn(`진행 상황 표시 실패: ${e?.message}`);
+      }
+    });
+  };
+  return {
+    step(desc) {
+      count += 1;
+      steps.push(desc);
+      if (steps.length > PROGRESS_STEPS) steps.shift();
+      if (closed || timer) return;
+      timer = setTimeout(flush, Math.max(0, last + interval - Date.now()));
+    },
+    async done() {
+      closed = true;
+      clearTimeout(timer);
+      await chain;
+      if (handle) await Promise.resolve(handle.remove()).catch((e) => log.warn(`상태 메시지 삭제 실패: ${e?.message}`));
+      handle = null;
+    },
+  };
+}
+
+/** 승인 요청을 사용자에게 보여줄 글로 바꾼다. 다 보여줄 수 없을 만큼 길면 null. */
+export function approvalText(tool, input = {}, timeoutSec = APPROVAL_TIMEOUT_SEC) {
+  const i = input || {};
+  const detail = tool === "Bash" && typeof i.command === "string" ? i.command : JSON.stringify(i, null, 1);
+  if (!detail || detail.length > APPROVAL_MAX_CHARS) return null;
+  const why = tool === "Bash" && i.description ? `\n설명: ${oneLine(i.description, 200)}` : "";
+  const wait = timeoutSec >= 60 ? `${Math.round(timeoutSec / 60)}분` : `${timeoutSec}초`;
+  const fence = "`".repeat(3);
+  return (
+    `🔐 **승인 요청** · ${oneLine(tool, 40)}\n` +
+    `${fence}\n${detail.replaceAll(fence, "` ` `")}\n${fence}` +
+    why +
+    `\n-# 허용하면 이 PC에서 위 내용이 그대로 실행돼요. 잘 모르는 명령이면 거부하세요. ${wait} 안에 누르지 않으면 거부돼요.`
+  );
+}
+
+/**
+ * 승인 요청 한 건을 사용자에게 묻고 { allow, message }를 돌려준다.
+ * 물어볼 수 없거나, 응답이 없거나, 오류가 나면 항상 거부한다.
+ */
+async function askApproval(cid, ui, tool, input, outer) {
+  const text = approvalText(tool, input);
+  const brief = oneLine(tool === "Bash" ? input?.command : JSON.stringify(input ?? {}), 300);
+  if (!text) {
+    log.warn(`승인 요청 자동 거부(너무 김): channel=${cid} tool=${tool} ${brief}`);
+    return {
+      allow: false,
+      message: "요청 내용이 너무 길어 사용자에게 다 보여줄 수 없어서 거부되었습니다. 더 짧고 단순한 명령으로 나눠서 다시 요청하세요.",
+    };
+  }
+  const ac = new AbortController();
+  const onOuter = () => ac.abort("cancelled");
+  if (outer.aborted) onOuter();
+  else outer.addEventListener("abort", onOuter, { once: true });
+  const timer = setTimeout(() => ac.abort("timeout"), APPROVAL_TIMEOUT_SEC * 1000);
+  const aborted = new Promise((r) => {
+    if (ac.signal.aborted) r({ allow: false, reason: ac.signal.reason });
+    else ac.signal.addEventListener("abort", () => r({ allow: false, reason: ac.signal.reason }), { once: true });
+  });
+  let res;
+  try {
+    res = await Promise.race([Promise.resolve(ui.ask({ text, tool, signal: ac.signal })), aborted]);
+  } catch (e) {
+    log.error(`승인 요청 실패: channel=${cid}`, e);
+    res = { allow: false, reason: "error" };
+  } finally {
+    clearTimeout(timer);
+    outer.removeEventListener("abort", onOuter);
+    if (!ac.signal.aborted) ac.abort("done");
+  }
+  const allow = res?.allow === true; // 분명한 허용이 아니면 모두 거부
+  const reason = allow ? "" : res?.reason || "denied";
+  log.info(`승인 요청: channel=${cid} tool=${tool} → ${allow ? "허용" : `거부(${reason})`} by=${res?.by || "-"} ${brief}`);
+  if (allow) return { allow: true };
+  const message =
+    reason === "timeout"
+      ? "사용자가 시간 안에 응답하지 않아 거부되었습니다. 다른 방법으로 우회하지 말고, 이 명령이 승인되지 않아 하지 못했다고 보고하세요."
+      : reason === "error"
+        ? "승인 요청을 사용자에게 보여주지 못해 거부되었습니다. 우회하지 말고 그 사실을 보고하세요."
+        : "사용자가 이 요청을 거부했습니다. 다른 방법으로 우회하지 말고, 거부되어 하지 못했다고 보고하세요.";
+  return { allow: false, message };
+}
+
 // ── Claude 실행 ────────────────────────────────────────
 /**
  * Claude Code를 실행하고 { text, ok, rec }를 돌려준다.
@@ -552,14 +775,27 @@ export async function runClaude(cid, prompt, opts = {}) {
   const note = resume && role === "work" ? liveNote(cid) : undefined;
   if (note) input = `${note}\n\n${input}`;
 
+  // 오너 실행이고 디스코드에 올릴 수단이 있으면, 진행 상황을 받아 보기 위해 스트림 방식으로 실행한다.
+  // 리뷰어·중재자·요약은 예전처럼 결과만 한 번에 받는다.
+  const ui = role === "work" || role === "schedule" ? uis.get(cid) : null;
+  // 승인은 사용자가 직접 지시한 작업에만 묻는다. 예약 작업은 물어볼 사람이 없으니 바로 거부한다.
+  const canAsk = APPROVALS && role === "work" && typeof ui?.ask === "function";
+  const showProgress = PROGRESS && typeof ui?.status === "function";
+  const stream = canAsk || showProgress;
+
   // 프롬프트는 인자가 아니라 표준 입력으로 넘긴다.
   // ("--"로 시작하는 메시지가 옵션으로 해석되는 것과 길이 제한을 피함)
   const args = [
     "-p",
-    "--output-format", "json",
+    ...(stream
+      ? ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
+      : ["--output-format", "json"]),
     "--permission-mode", permissionMode,
-    // 승인이 필요한 요청은 물어볼 사람이 없으니 바로 거부하고, 재시도하지 않게 함
-    "--permission-prompts", "none",
+    ...(canAsk
+      ? // 승인이 필요한 요청을 표준 출력으로 보내게 해서, 봇이 디스코드에서 물어본 뒤 답한다
+        ["--permission-prompts", "host", "--permission-prompt-tool", "stdio"]
+      : // 승인이 필요한 요청은 물어볼 사람이 없으니 바로 거부하고, 재시도하지 않게 함
+        ["--permission-prompts", "none"]),
     "--max-turns", String(maxTurns),
   ];
   // 자동 승인 규칙: 범위 없는 파일 도구는 제외 (작업 폴더 제한을 유지하기 위해)
@@ -584,25 +820,109 @@ export async function runClaude(cid, prompt, opts = {}) {
 
   let child;
   let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    if (child) stopProc(child);
-  }, TIMEOUT_SEC * 1000);
+  // 시간 제한: 사용자의 승인을 기다리는 동안에는 시간을 재지 않는다.
+  let timer = null;
+  let left = TIMEOUT_SEC * 1000;
+  let armedAt = 0;
+  let waiting = 0;
+  const arm = () => {
+    armedAt = Date.now();
+    timer = setTimeout(() => {
+      timedOut = true;
+      if (child) stopProc(child);
+    }, Math.max(1000, left));
+  };
+  const disarm = () => {
+    clearTimeout(timer);
+    left -= Date.now() - armedAt;
+  };
+  arm();
+
+  const progress = showProgress ? makeProgress(ui) : null;
+  const ended = new AbortController(); // 프로세스가 끝나면 열려 있는 승인 요청을 닫는다
+  const asks = new Map(); // 요청 ID → 그 요청을 취소하는 함수
+  let resultEv = null;
+
+  const sendLine = (c, obj) => {
+    if (c.stdin.writable) c.stdin.write(JSON.stringify(obj) + "\n");
+  };
+
+  const onControl = async (ev, c) => {
+    const id = ev.request_id;
+    const rq = ev.request || {};
+    if (rq.subtype !== "can_use_tool") {
+      sendLine(c, { type: "control_response", response: { subtype: "error", request_id: id, error: "지원하지 않는 요청" } });
+      return;
+    }
+    let decision;
+    if (!canAsk) {
+      decision = { allow: false, message: "이 작업에서는 승인을 받을 수 없어 거부되었습니다." };
+    } else {
+      const one = new AbortController();
+      const stop = () => one.abort();
+      ended.signal.addEventListener("abort", stop, { once: true });
+      asks.set(id, stop);
+      if (waiting++ === 0) disarm();
+      try {
+        decision = await askApproval(cid, ui, rq.tool_name || "?", rq.input || {}, one.signal);
+      } finally {
+        if (--waiting === 0 && !ended.signal.aborted) arm();
+        asks.delete(id);
+        ended.signal.removeEventListener("abort", stop);
+      }
+    }
+    sendLine(c, {
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: id,
+        response: decision.allow
+          ? { behavior: "allow", updatedInput: rq.input || {} }
+          : { behavior: "deny", message: decision.message },
+      },
+    });
+  };
+
+  const onLine = (line, c) => {
+    let ev;
+    try {
+      ev = JSON.parse(line);
+    } catch {
+      return; // JSON이 아닌 줄은 무시
+    }
+    if (ev.type === "result") {
+      resultEv = ev;
+      c.stdin.end(); // 결과가 나왔으니 표준 입력을 닫아 프로세스가 끝나게 한다
+      setTimeout(() => stopProc(c), 10_000).unref(); // 그래도 안 끝나면 정리 (이미 끝났으면 아무 일도 없음)
+    } else if (ev.type === "assistant") {
+      for (const b of ev.message?.content || []) {
+        if (b?.type === "tool_use") progress?.step(describeTool(b.name, b.input));
+      }
+    } else if (ev.type === "control_request") {
+      onControl(ev, c).catch((e) => log.error(`승인 처리 중 오류: channel=${cid}`, e));
+    } else if (ev.type === "control_cancel_request") {
+      asks.get(ev.request_id)?.(); // Claude Code가 요청을 거둬들임
+    }
+  };
 
   let res;
   try {
     res = await spawnCollect(CLAUDE_PATH, args, {
       cwd: WORKING_DIR,
       env,
-      input,
+      input: stream ? JSON.stringify({ type: "user", message: { role: "user", content: input } }) + "\n" : input,
+      holdStdin: stream,
+      onLine: stream ? onLine : undefined,
       onSpawn: (c) => {
         child = c;
         running.set(cid, c);
       },
     });
   } finally {
+    ended.abort();
     clearTimeout(timer);
     running.delete(cid);
+    await progress?.done(); // 답변을 올리기 전에 상태 메시지를 지운다
   }
   const { code, stdout, stderr } = res;
 
@@ -610,7 +930,7 @@ export async function runClaude(cid, prompt, opts = {}) {
     cancelled.delete(cid);
     return { text: "🛑 중단됨", ok: false, rec: null };
   }
-  if (timedOut) {
+  if (timedOut && !resultEv) {
     return { text: `⏱️ ${TIMEOUT_SEC}초 시간 초과로 중단했어요.`, ok: false, rec: null };
   }
 
@@ -626,15 +946,20 @@ export async function runClaude(cid, prompt, opts = {}) {
     }
   }
 
-  if (code !== 0 && !stdout.trim()) {
+  if (code !== 0 && (stream ? !resultEv : !stdout.trim())) {
     return { text: `❌ 실행 실패 (code ${code})\n\`\`\`${stderr.slice(-1500)}\`\`\``, ok: false, rec: null };
   }
 
   let data;
-  try {
-    data = JSON.parse(stdout);
-  } catch {
-    return { text: stdout || "(출력 없음)", ok: true, rec: null };
+  if (stream) {
+    if (!resultEv) return { text: "❌ Claude Code가 결과를 내지 않고 끝났어요.", ok: false, rec: null };
+    data = resultEv;
+  } else {
+    try {
+      data = JSON.parse(stdout);
+    } catch {
+      return { text: stdout || "(출력 없음)", ok: true, rec: null };
+    }
   }
 
   const rec = recordUsage(data, role);
@@ -1561,7 +1886,8 @@ const HELP_TEXT = `**명령어**
 \`!context\` 컨텍스트 상태 · \`!compact [남길 내용] [--show]\` 요약 후 새 세션
 \`!usage\` 사용량 · \`!status\` 상태 · \`!system\` PC 상태 · \`!cancel\` 중단
 \`!reset\` 세션 초기화 · \`!reset all\` 중재 내용까지 초기화
-**첨부** 이미지를 보내면 Claude가 열어 봐요`;
+**첨부** 이미지를 보내면 Claude가 열어 봐요
+**작업 중** 지금 하는 일을 상태 메시지로 보여주고, 끝나면 지워요${APPROVALS ? "\n**승인** 허용 목록에 없는 명령은 [허용] [거부] 버튼으로 물어봐요" : ""}`;
 
 /** 디스코드 글자 수 제한에 맞게 나눈다. 이모지 같은 2칸짜리 문자는 쪼개지 않는다. */
 export function chunk(text, size = 1900) {
@@ -1588,14 +1914,18 @@ function statusText(cid) {
     `모델: 오너 \`${MODEL || "기본"}\` · 리뷰어 \`${REVIEW_MODEL || "기본"}\`\n` +
     `검토 모드: \`${REVIEW_MODE}\` (최대 ${REVIEW_ROUNDS}회 수정) · ` +
     `중재자 \`${ARBITER_MODE}\` (\`${ARBITER_MODEL || "기본"}\`)\n` +
-    `권한: 오너 쓰기 가능 · 리뷰어·중재자 읽기 전용\n예약: ${n}개`
+    `권한: 오너 쓰기 가능 · 리뷰어·중재자 읽기 전용\n` +
+    `진행 상황 표시: \`${PROGRESS ? "on" : "off"}\` · 채팅 승인: \`${APPROVALS ? `on (${APPROVAL_TIMEOUT_SEC}초)` : "off"}\`\n` +
+    `예약: ${n}개 (겹치면 \`${SCHEDULE_OVERLAP === "skip" ? "건너뜀" : "차례로 실행"}\`)`
   );
 }
 
 /**
  * 메시지 한 건 처리. 디스코드 라이브러리와 분리해 두어 따로 시험할 수 있다.
  * msg = { text, channelId, authorId, reply(text), send(text), typing(),
- *         attachments?: [{ name, size, contentType, download(): Promise<Buffer> }] }
+ *         attachments?: [{ name, size, contentType, download(): Promise<Buffer> }],
+ *         status?(text): Promise<{ edit(text), remove() }>,      진행 상황 메시지 (선택)
+ *         ask?({ text, tool, signal }): Promise<{ allow, by }> } 버튼으로 허용·거부 묻기 (선택)
  */
 export async function handleMessage(msg) {
   const cid = msg.channelId;
@@ -1683,6 +2013,20 @@ export async function handleMessage(msg) {
         stopTyping.kick?.();
       }
     };
+    // 진행 상황 메시지와 승인 요청도 봇이 올리는 메시지라 '입력하고 있어요' 표시를 지운다.
+    // 상태 메시지는 올린 뒤 표시를 다시 켜고, 승인 요청은 사용자가 답할 때까지 표시를 꺼 둔다.
+    const quiet = (fn) => async (arg) => {
+      stopTyping.pause?.();
+      try {
+        return await fn(arg);
+      } finally {
+        stopTyping.kick?.();
+      }
+    };
+    const ui = {};
+    if (msg.status) ui.status = quiet((t) => msg.status(t));
+    if (msg.ask) ui.ask = quiet((req) => msg.ask(req));
+    uis.set(cid, ui);
     try {
       if (text === "!compact" || text.startsWith("!compact ")) {
         let keep = text.slice("!compact".length).trim();
@@ -1697,19 +2041,49 @@ export async function handleMessage(msg) {
       log.error(`작업 중 오류: channel=${cid}`, e);
       await post(`❌ 봇 내부 오류: \`${e?.name}: ${e?.message}\``).catch(() => {});
     } finally {
+      uis.delete(cid);
       stopTyping();
     }
   });
 }
 
+// 채널 ID → 지금 돌고 있거나 차례를 기다리는 예약 작업 { batch, count, id }
+const schedActive = new Map();
+
 /**
  * 예약 작업 한 건 실행.
  * send(text)는 채널에 메시지를 보내는 함수, typing()은 '입력하고 있어요' 표시를 켜는 함수(선택).
+ * status(text)는 진행 상황 메시지를 올리는 함수(선택). 예약 작업은 승인을 묻지 않는다.
+ * batch는 같은 시각에 함께 시작된 예약들의 묶음 표시. 같은 묶음끼리는 차례로 실행하고,
+ * 앞선 시각에 시작된 예약 작업이 아직 끝나지 않았으면 이번 것은 건너뛴다.
+ * 돌려주는 값: 실행했으면 true, 건너뛰었으면 false.
  */
-export async function runScheduled(s, send, typing) {
+export async function runScheduled(s, send, typing, { status, batch = Symbol("batch") } = {}) {
   const cid = String(s.channel_id);
+  const active = schedActive.get(cid);
+  if (SCHEDULE_OVERLAP === "skip" && active && active.batch !== batch) {
+    log.warn(`예약 건너뜀: #${s.id} channel=${cid} (앞선 예약 #${active.id} 실행 중)`);
+    await Promise.resolve(
+      send(`⏭️ 예약 작업 \`#${s.id}\`은 건너뛰었어요. 앞선 예약 작업 \`#${active.id}\`이 아직 끝나지 않았어요.`),
+    ).catch((e) => log.warn(`건너뜀 안내 실패: ${e?.message}`));
+    return false;
+  }
+  const mine = active && active.batch === batch ? active : { batch, count: 0, id: s.id };
+  mine.count += 1;
+  schedActive.set(cid, mine);
   log.info(`예약 실행: #${s.id} channel=${cid}`);
+  try {
+    await runScheduledLocked(s, cid, send, typing, status, mine);
+  } finally {
+    mine.count -= 1;
+    if (mine.count === 0 && schedActive.get(cid) === mine) schedActive.delete(cid);
+  }
+  return true;
+}
+
+async function runScheduledLocked(s, cid, send, typing, status, mine) {
   await lockFor(cid).run(async () => {
+    mine.id = s.id;
     const stopTyping = typing?.() ?? (() => {});
     const post = async (text) => {
       stopTyping.pause?.(); // 보내는 동안에는 표시를 갱신하지 않음
@@ -1723,6 +2097,18 @@ export async function runScheduled(s, send, typing) {
         stopTyping.kick?.();
       }
     };
+    if (status) {
+      uis.set(cid, {
+        status: async (t) => {
+          stopTyping.pause?.();
+          try {
+            return await status(t);
+          } finally {
+            stopTyping.kick?.();
+          }
+        },
+      });
+    }
     try {
       await post(`⏰ 예약 작업 \`#${s.id}\` 시작: ${s.prompt.slice(0, 100)}`);
       await execute(cid, s.prompt, post, { scheduled: true });
@@ -1730,13 +2116,17 @@ export async function runScheduled(s, send, typing) {
       log.error(`예약 작업 #${s.id} 오류`, e);
       await post(`❌ 예약 작업 \`#${s.id}\` 중 오류: \`${e?.name}: ${e?.message}\``).catch(() => {});
     } finally {
+      uis.delete(cid);
       stopTyping();
     }
   });
 }
 
 async function start() {
-  const { Client, GatewayIntentBits, Partials, Events, ChannelType } = await import("discord.js");
+  const {
+    Client, GatewayIntentBits, Partials, Events, ChannelType,
+    ActionRowBuilder, ButtonBuilder, ButtonStyle, ComponentType, MessageFlags,
+  } = await import("discord.js");
 
   const client = new Client({
     intents: [
@@ -1790,17 +2180,79 @@ async function start() {
     return stop;
   };
 
+  /** 진행 상황 메시지를 올린다. 돌려주는 것으로 고치거나 지운다. */
+  const sendStatus = async (channel, text) => {
+    const m = await channel.send(text);
+    return { edit: (t) => m.edit(t), remove: () => m.delete() };
+  };
+
+  /**
+   * 허용·거부 버튼이 달린 승인 요청을 올리고 답을 기다린다.
+   * 허용된 사용자만 누를 수 있다. signal이 끊기면(시간 초과, 작업 종료) 버튼을 없애고 거부로 끝낸다.
+   */
+  const askButtons = async (channel, { text, signal }) => {
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId("approve").setLabel("허용").setStyle(ButtonStyle.Success),
+      new ButtonBuilder().setCustomId("deny").setLabel("거부").setStyle(ButtonStyle.Danger),
+    );
+    const m = await channel.send({ content: text, components: [row] });
+    return new Promise((resolve) => {
+      let done = false;
+      const collector = m.createMessageComponentCollector({
+        componentType: ComponentType.Button,
+        filter: async (i) => {
+          if (ALLOWED_USER_IDS.has(i.user.id)) return true;
+          log.warn(`승인 버튼 거부: user=${i.user.id} channel=${channel.id}`);
+          await i.reply({ content: "이 버튼은 봇 사용이 허용된 사람만 누를 수 있어요.", flags: MessageFlags.Ephemeral }).catch(() => {});
+          return false;
+        },
+      });
+      const finish = async (res, label, interaction) => {
+        if (done) return;
+        done = true;
+        signal?.removeEventListener("abort", onAbort);
+        collector.stop();
+        const edited = { content: `${text}\n${label}`, components: [] };
+        try {
+          if (interaction) await interaction.update(edited);
+          else await m.edit(edited);
+        } catch (e) {
+          log.warn(`승인 요청 메시지 갱신 실패: ${e?.message}`);
+        }
+        resolve(res);
+      };
+      const onAbort = () =>
+        finish(
+          { allow: false, reason: signal.reason },
+          signal.reason === "timeout" ? "⏱️ 응답이 없어 거부했어요." : "🛑 작업이 끝나서 요청을 닫았어요.",
+        );
+      collector.on("collect", (i) => {
+        const allow = i.customId === "approve";
+        finish({ allow, by: i.user.id }, allow ? `✅ <@${i.user.id}> 님이 허용했어요.` : `🚫 <@${i.user.id}> 님이 거부했어요.`, i);
+      });
+      // 메시지가 지워지는 등으로 수집이 끝나면 거부로 처리
+      collector.on("end", () => finish({ allow: false, reason: "closed" }, "🛑 요청이 닫혔어요."));
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  };
+
   client.once(Events.ClientReady, (c) => {
     log.info(
       `로그인: ${c.user.tag} (허용 사용자 ${ALLOWED_USER_IDS.size}명, 예약 ${schedules.length}개, ` +
-        `검토 ${REVIEW_MODE}, 모델 ${MODEL || "기본"}/${REVIEW_MODEL || "기본"})`,
+        `검토 ${REVIEW_MODE}, 모델 ${MODEL || "기본"}/${REVIEW_MODEL || "기본"}, ` +
+        `진행 표시 ${PROGRESS ? "on" : "off"}, 채팅 승인 ${APPROVALS ? "on" : "off"})`,
     );
     log.info(`스케줄러 시작 (${TIMEZONE})`);
     setInterval(() => {
+      const batch = Symbol("batch"); // 같은 시각에 걸린 예약들은 한 묶음으로 차례로 실행
       for (const s of dueSchedules()) {
         (async () => {
           const channel = await client.channels.fetch(String(s.channel_id));
-          await runScheduled(s, (t) => channel.send(t), () => startTyping(channel));
+          await runScheduled(s, (t) => channel.send(t), () => startTyping(channel), {
+            status: (t) => sendStatus(channel, t),
+            batch,
+          });
         })().catch((e) => log.error(`예약 작업 #${s.id} 를 시작하지 못함 (채널 접근 실패?)`, e));
       }
     }, 20_000);
@@ -1831,6 +2283,8 @@ async function start() {
         reply: (t) => message.reply(t),
         send: (t) => message.channel.send(t),
         typing: () => startTyping(message.channel),
+        status: (t) => sendStatus(message.channel, t),
+        ask: (req) => askButtons(message.channel, req),
       });
     } catch (e) {
       log.error("메시지 처리 중 오류", e);
