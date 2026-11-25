@@ -35,6 +35,7 @@ Claude Code **2.1.331**에서 실제로 실행해 확인했습니다. 2.1.259 �
 2. **Reset Token**으로 토큰을 발급하고 복사해 둡니다. (다시 볼 수 없으니 바로 저장)
 3. 같은 화면에서 **Message Content Intent**를 켭니다.
 4. **OAuth2 → URL Generator**에서 `bot`을 선택하고, 권한은 `Send Messages`, `Read Message History`만 고릅니다.
+   - 역할별 이름 표시(선택 기능)를 쓸 계획이면 `Manage Webhooks`도 함께 고릅니다. 나중에 서버 설정에서 켜도 됩니다.
 5. 생성된 URL로 본인 서버에 봇을 초대합니다.
 6. 본인 사용자 ID 확인: 디스코드 **설정 → 고급 → 개발자 모드** 켜기 → 내 프로필 우클릭 → **ID 복사**
 
@@ -234,7 +235,7 @@ Claude가 도구를 쓰기 시작하면 봇이 상태 메시지를 하나 올리
 - 최근 5단계와 지금까지의 단계 수, 걸린 시간을 보여줍니다. 약 3초에 한 번까지만 고칩니다.
 - 작업이 끝나면 상태 메시지를 **지우고** 결과를 답장으로 올립니다.
 - 도구를 쓰지 않고 바로 답하는 질문에는 나타나지 않습니다.
-- 오너의 작업과 예약 작업에 표시합니다. 리뷰어·중재자의 검토 과정은 표시하지 않습니다.
+- 오너의 작업과 예약 작업, 그리고 검토에서 리뷰어·중재자가 일하는 동안에도 표시합니다 (`리뷰어 검토 중`, `중재자 확인 중`).
 
 **작업 진행 상황 (봇이 먼저 알림)**
 
@@ -539,6 +540,28 @@ Claude Code는 오래 쓰면 대화, 연 파일, 지침이 계속 쌓여서 둔�
 - 요청은 구체적으로: "로그인 고쳐줘"보다 "src/auth.py의 login()에서 빈 비밀번호 처리" 쪽이 훨씬 적게 씁니다.
 - 캐시 적중률(`!usage`)이 낮으면 세션을 너무 자주 리셋하고 있다는 뜻입니다.
 - 세션 도중에 `MODEL`이나 `ALLOWED_TOOLS`를 바꾸면 캐시가 깨져서 그 세션의 대화를 통째로 다시 읽습니다. 바꾼 뒤에는 `!reset`이나 `!compact`를 하세요. (요약도 같은 이유로 오너와 같은 모델로 실행합니다.)
+
+## 설정 한눈에 보기
+
+모든 설정은 `.env`에 적습니다. 각 항목의 자세한 설명과 기본값은 [.env.example](.env.example)에 있습니다. 처음에는 맨 위 두 개만 채우면 됩니다.
+
+| 묶음 | 설정 | 하는 일 |
+|---|---|---|
+| 필수 | `DISCORD_BOT_TOKEN`, `ALLOWED_USER_IDS` | 봇 토큰, 봇을 쓸 수 있는 사용자 |
+| 기본 | `ALLOWED_CHANNEL_IDS`, `WORKING_DIR`, `TIMEZONE`, `STATE_DIR`, `CLAUDE_BIN` | 멘션 없이 쓸 채널, 작업 폴더, 시간대, 상태 파일 위치, Claude Code 실행 파일 |
+| 권한 | `PERMISSION_MODE`, `ALLOWED_TOOLS`, `DENY_RULES`, `MINIMAL_TOOLS` | 오너가 쓸 수 있는 도구와 금지 규칙 |
+| 실행 | `MODEL`, `MAX_TURNS`, `TIMEOUT_SEC`, `DAILY_RUN_LIMIT`, `CLAUDE_EXTRA_ARGS` | 모델, 한 번에 쓸 최대 턴 수, 시간 제한, 하루 실행 한도, 추가 실행 옵션 |
+| 알림 | `PROGRESS`, `PROGRESS_INTRO`, `PROGRESS_REPORT_SEC`, `REPORT_GUIDE`, `SHOW_USAGE` | 상태 메시지, 첫 마디, 작업 진행 상황 간격, 결과 보고 지침, 사용량 표시 |
+| 역할 이름 | `PERSONAS`, `OWNER_NAME`, `REVIEWER_NAME`, `ARBITER_NAME`, `OWNER_AVATAR`, `REVIEWER_AVATAR`, `ARBITER_AVATAR` | 오너·리뷰어·중재자를 각자의 이름과 그림으로 표시 |
+| 채팅 승인 | `APPROVALS`, `APPROVAL_TIMEOUT_SEC` | 허용 목록에 없는 명령을 버튼으로 허용·거부 |
+| 검토 | `REVIEW_MODE`, `REVIEW_ROUNDS`, `REVIEW_TOOLS`, `REVIEW_MODEL`, `REVIEW_MAX_TURNS`, `REVIEW_SKIP_IF_NO_CHANGES`, `REVIEW_DIFF_MAX_CHARS`, `REPORT_MAX_CHARS` | 검토를 언제 붙일지, 안전 상한, 리뷰어의 도구·모델·턴 수, 넘겨줄 내용의 길이 |
+| 중재 | `ARBITER_MODE`, `ARBITER_WHEN`, `ARBITER_MODEL`, `ARBITER_TOOLS`, `ARBITER_MAX_TURNS`, `VERIFY_FINAL_FIX`, `FINAL_FIX_ROUNDS`, `NOTE_TTL_HOURS` | 중재자 사용 여부와 조건, 최종 수정 확인과 상한, 오너에게 전할 메모의 보관 시간 |
+| 예약 | `SCHEDULE_NEW_SESSION`, `SCHEDULE_MODEL`, `SCHEDULE_OVERLAP` | 예약 작업의 세션, 모델, 겹칠 때의 처리 |
+| 컨텍스트 | `COMPACT_AFTER_RUNS`, `COMPACT_AFTER_TOKENS`, `CONTEXT_WARN_PCT`, `CONTEXT_WINDOW` | 자동 요약 기준, 경고 기준, 컨텍스트 크기를 알 수 없을 때 쓸 값 |
+| 첨부 | `ATTACH_MAX_MB`, `ATTACH_MAX_FILES`, `ATTACH_KEEP_HOURS` | 이미지 첨부의 크기, 개수, 보관 시간 |
+| 기타 | `BESZEL_URL` | `!system`에 함께 보여줄 Beszel 대시보드 주소 |
+
+설정을 바꾼 뒤에는 봇을 껐다 켜야 적용됩니다. 지금 적용된 주요 설정은 디스코드에서 `!status`로 볼 수 있습니다.
 
 ## 보안 원칙
 
