@@ -191,3 +191,12 @@ test("중재 조건 읽기", () => {
   assert.equal(bot.parseArbiterWhen("").size, 0, "비우면 안전 상한만");
   assert.throws(() => bot.parseArbiterWhen("no_progress,아무거나"), /아무거나/);
 });
+
+test("검토가 끝났을 때 완료·미완료를 구분", () => {
+  for (const c of ["approved", "accepted", "fixed"]) assert.match(bot.outcomeLine(c), /^✅ \*\*작업 완료\*\*/, c);
+  for (const c of ["escalated", "no_ruling", "no_arbiter", "not_fixed", "fix_failed", "unverified", "unchecked", "owner_failed", "review_failed"]) {
+    assert.doesNotMatch(bot.outcomeLine(c), /작업 완료/, `${c}는 완료라고 하면 안 됨`);
+    assert.match(bot.outcomeLine(c), /미완료|확인 안 됨/, c);
+  }
+  assert.equal(bot.outcomeLine(""), "", "검토를 생략했으면 아무 말도 덧붙이지 않음");
+});

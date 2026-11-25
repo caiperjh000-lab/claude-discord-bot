@@ -1455,6 +1455,8 @@ async function verifyFinalFix(cid, ruling, fix, snap, post) {
  * FIX 판정을 오너가 반영할 때까지 '수정 → 확인'을 되풀이한다. 횟수를 정해 두지 않고,
  * 확인을 통과하거나 진전이 멈추면(파일이 안 바뀜) 끝낸다. FINAL_FIX_ROUNDS는 안전 상한이다.
  * 끝내 반영되지 않으면 사용자에게 알리고, 오너의 다음 작업에 그 사실을 전한다.
+ * 돌려주는 값: fixed(반영 확인) | not_fixed(반영 안 됨) | fix_failed(수정 실패)
+ *              | unverified(확인을 끝내지 못함) | unchecked(확인을 꺼 둠)
  */
 async function finalFixLoop(cid, ruling, post, { resume, model, task }) {
   const hint = "-# 자동으로 더 고치지는 않아요. `남은 항목 고쳐줘`라고 보내면 오너가 이어서 고쳐요.";
@@ -1465,10 +1467,10 @@ async function finalFixLoop(cid, ruling, post, { resume, model, task }) {
     const fix = await ownerRun(cid, prompt, { resume, model, task });
     await post(`🛠️ **최종 수정${n > 1 ? ` ${n}차` : ""}**\n${fix.text}${usageLine(fix.rec)}`);
     const v = await verifyFinalFix(cid, ruling, fix, snap, post);
-    if (v.state === "done") return;
+    if (v.state === "done") return "fixed";
     if (v.state === "stop") {
       if (v.unknown) await post(hint);
-      return;
+      return !fix.ok ? "fix_failed" : v.unknown ? "unverified" : "unchecked";
     }
     if (v.state === "unchanged") {
       await post(
@@ -1483,7 +1485,7 @@ async function finalFixLoop(cid, ruling, post, { resume, model, task }) {
           { kind: "pending", task },
         );
       }
-      return;
+      return "not_fixed";
     }
     // not_done: 빠진 항목이 있음
     lastCheck = v.text;
@@ -1492,7 +1494,7 @@ async function finalFixLoop(cid, ruling, post, { resume, model, task }) {
       if (resume) {
         setNote(cid, "직전 중재 판정(FIX)에 대한 네 최종 수정을 확인한 결과, 반영되지 않은 항목이 있다", v.text, { kind: "pending", task });
       }
-      return;
+      return "not_fixed";
     }
     await post("-# 반영되지 않은 항목이 있어서 오너가 마저 고쳐요.");
     prompt = refixPrompt({ ruling: clip(ruling), check: clip(v.text) });
@@ -1503,11 +1505,12 @@ async function finalFixLoop(cid, ruling, post, { resume, model, task }) {
  * 중재자가 판정하고 루프를 끝낸다. 어떤 판정이든 여기서 반드시 종료된다.
  * - FIX: 오너가 최종 수정 → 반영 여부 확인 → 빠진 항목이 있으면 다시 수정 (반영될 때까지)
  * - ACCEPT / ESCALATE: 오너를 부르지 않고, 판정 내용을 오너의 다음 작업에 전한다
+ * 돌려주는 값: accepted | escalated | no_ruling | no_arbiter | finalFixLoop의 결과
  */
 export async function arbitrate(cid, task, report, review, reason, post, { resume, model }) {
   if (ARBITER_MODE === "off") {
     await post(`↩️ ${reason}. 남은 지적은 직접 확인해 주세요.`);
-    return;
+    return "no_arbiter";
   }
 
   const { text, ok, rec, warn } = await runReadonly(
@@ -1528,9 +1531,10 @@ export async function arbitrate(cid, task, report, review, reason, post, { resum
 
   if (r === "ACCEPT") {
     if (resume) setNote(cid, "직전 검토에서 리뷰어와 의견이 갈려 중재자가 판정했고, 네 작업이 그대로 확정됐다(ACCEPT)", text);
-    await post(`-# 중재 결과 오너의 작업을 그대로 확정했어요.${told}`);
+    if (told) await post(`-#${told}`);
+    return "accepted";
   } else if (r === "FIX") {
-    await finalFixLoop(cid, text, post, { resume, model, task });
+    return finalFixLoop(cid, text, post, { resume, model, task });
   } else {
     if (resume && ok) {
       setNote(
@@ -1542,7 +1546,32 @@ export async function arbitrate(cid, task, report, review, reason, post, { resum
         { kind: "pending", task },
       );
     }
-    await post(`🙋 중재자가 결론을 내리지 못했어요. 직접 확인하고 결정해 주세요.${resume && ok ? told : ""}`);
+    if (resume && ok) await post(`-#${told}`);
+    return r === "ESCALATE" ? "escalated" : "no_ruling";
+  }
+}
+
+/**
+ * 검토 흐름이 어떻게 끝났는지 한 줄로 밝힌다.
+ * 중재로 끝났다고 해서 작업이 끝난 것은 아니므로, 완료인지 아닌지를 여기서 분명히 구분한다.
+ * '완료'는 리뷰어가 승인했거나, 중재자가 확정했거나, 중재 판정대로 고쳐진 것이 확인된 경우뿐이다.
+ */
+export function outcomeLine(code) {
+  const todo = " 직접 확인해 주세요.";
+  switch (code) {
+    case "approved": return "✅ **작업 완료** · 리뷰어가 승인했어요.";
+    case "accepted": return "✅ **작업 완료** · 중재자가 오너의 작업을 그대로 확정했어요. (리뷰어의 남은 지적은 받아들이지 않음)";
+    case "fixed": return "✅ **작업 완료** · 중재 판정대로 고쳐진 것을 확인했어요.";
+    case "escalated": return "🙋 **작업 미완료 · 결정이 필요해요** · 중재자가 결론을 내리지 않고 사람의 결정에 맡겼어요. 위 쟁점을 보고 어떻게 할지 알려 주세요.";
+    case "no_ruling": return "⚠️ **작업 미완료** · 중재자가 판정을 내리지 못했어요. 리뷰어의 지적이 해결되지 않은 채로 남아 있어요." + todo;
+    case "no_arbiter": return "⚠️ **작업 미완료** · 리뷰어의 지적이 해결되지 않은 채로 멈췄어요." + todo;
+    case "not_fixed": return "⚠️ **작업 미완료** · 중재자가 고치라고 한 항목이 아직 다 반영되지 않았어요.";
+    case "fix_failed": return "⚠️ **작업 미완료** · 중재 판정에 따른 수정이 실패했어요." + todo;
+    case "unverified": return "⚠️ **완료 여부 확인 안 됨** · 중재 판정대로 고쳤다고 하지만, 확인을 끝내지 못했어요." + todo;
+    case "unchecked": return "⚠️ **완료 여부 확인 안 됨** · 중재 판정에 따라 고쳤지만 확인은 하지 않았어요 (VERIFY_FINAL_FIX=false)." + todo;
+    case "owner_failed": return "⚠️ **작업 미완료** · 오너의 작업이 실패해서 중단했어요.";
+    case "review_failed": return "⚠️ **완료 여부 확인 안 됨** · 리뷰어가 검토를 끝내지 못했어요. 오너의 작업은 검토받지 않은 상태예요." + todo;
+    default: return "";
   }
 }
 
@@ -1563,16 +1592,24 @@ const stateKey = (snap) => (snap === null ? null : createHash("sha1").update(sna
  * 종료 보장: 위 조건을 꺼 두었거나 걸리지 않고 계속 조금씩 진전하더라도, 오너 수정이 REVIEW_ROUNDS회(안전 상한)에
  * 이르면 중재로 넘긴다. 중재 판정은 1회, 그 뒤 최종 수정은 최대 FINAL_FIX_ROUNDS회.
  */
-async function runWithReview(cid, task, post, { resume, model }) {
+async function runWithReview(cid, task, post, opts) {
+  const code = await reviewLoop(cid, task, post, opts);
+  const line = outcomeLine(code);
+  log.info(`검토 종료: channel=${cid} 결과=${code || "검토 생략"}`);
+  if (line) await post(line);
+}
+
+/** 검토 흐름 본체. 어떻게 끝났는지를 돌려준다 (outcomeLine 참고, 검토를 생략했으면 ""). */
+async function reviewLoop(cid, task, post, { resume, model }) {
   const before = await gitSnapshot();
   let owner = await ownerRun(cid, task, { resume, model });
   await post(`🛠️ **오너 작업 결과**\n${owner.text}${usageLine(owner.rec)}`);
-  if (!owner.ok) return;
+  if (!owner.ok) return "owner_failed";
 
   const first = await gitSnapshot();
   if (REVIEW_SKIP_IF_NO_CHANGES && before !== null && first === before) {
     await post("-# 파일 변경이 없어서 검토를 생략했어요.");
-    return;
+    return "";
   }
 
   // 직전 오너 차례가 '파일 변경 없는 반박'이었으면, 그때 리뷰어가 냈던 검토 의견이 들어 있다.
@@ -1610,7 +1647,8 @@ async function runWithReview(cid, task, post, { resume, model }) {
     const v = verdict(review.text);
     const title = isReply ? `리뷰어 답변 ${rnd}차 (오너의 반박에 대해)` : `리뷰어 검토 ${rnd}차`;
     await post(`🔍 **${title}** (${v})\n${review.text}${usageLine(review.rec)}${review.warn}`);
-    if (!review.ok || v === "APPROVED") return;
+    if (!review.ok) return "review_failed";
+    if (v === "APPROVED") return "approved";
 
     // 진전이 멈췄거나 안전 상한에 이르면 중재
     let reason = null;
@@ -1620,8 +1658,7 @@ async function runWithReview(cid, task, post, { resume, model }) {
       reason = `검토·수정을 ${fixes}회 반복했지만 합의하지 못함 (안전 상한)`;
     }
     if (reason) {
-      await arbitrate(cid, task, owner.text, review.text, reason, post, { resume, model });
-      return;
+      return arbitrate(cid, task, owner.text, review.text, reason, post, { resume, model });
     }
 
     const snap = await gitSnapshot();
@@ -1633,13 +1670,12 @@ async function runWithReview(cid, task, post, { resume, model }) {
     const onlyRebuttal = owner.ok && snap !== null && after === snap;
     const ownerTitle = onlyRebuttal ? `오너 반박 ${fixes}차 (파일 변경 없음)` : `오너 수정 ${fixes}차`;
     await post(`${onlyRebuttal ? "💬" : "🛠️"} **${ownerTitle}**\n${owner.text}${usageLine(owner.rec)}`);
-    if (!owner.ok) return;
+    if (!owner.ok) return "owner_failed";
 
     if (onlyRebuttal) {
       if (isReply && ARBITER_WHEN.has("rebuttal")) {
         // 리뷰어가 이미 반박에 답했는데도 오너가 다시 거부 → 더 주고받아도 같으므로 중재
-        await arbitrate(cid, task, owner.text, review.text, "리뷰어가 반박에 답했지만 오너가 다시 받아들이지 않음 (파일 변경 없음)", post, { resume, model });
-        return;
+        return arbitrate(cid, task, owner.text, review.text, "리뷰어가 반박에 답했지만 오너가 다시 받아들이지 않음 (파일 변경 없음)", post, { resume, model });
       }
       // 다음 차례에 리뷰어가 이 반박에 답하게 한다
       rebutted = review.text;
@@ -1650,8 +1686,7 @@ async function runWithReview(cid, task, post, { resume, model }) {
       if (after !== null) {
         const key = stateKey(after);
         if (seen.has(key) && ARBITER_WHEN.has("loop")) {
-          await arbitrate(cid, task, owner.text, review.text, "오너의 수정으로 파일이 이전에 검토받은 상태로 되돌아감 (같은 자리를 맴돎)", post, { resume, model });
-          return;
+          return arbitrate(cid, task, owner.text, review.text, "오너의 수정으로 파일이 이전에 검토받은 상태로 되돌아감 (같은 자리를 맴돎)", post, { resume, model });
         }
         seen.add(key);
       }
