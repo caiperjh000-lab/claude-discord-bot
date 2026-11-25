@@ -183,3 +183,11 @@ test("재검토의 진전 여부 읽기", () => {
   assert.equal(bot.progressOf("VERDICT: CHANGES_REQUESTED"), "UNKNOWN", "없으면 진전 없음으로 단정하지 않음");
   assert.equal(bot.verdict("PROGRESS: NO\nVERDICT: CHANGES_REQUESTED"), "CHANGES_REQUESTED");
 });
+
+test("중재 조건 읽기", () => {
+  assert.deepEqual([...bot.parseArbiterWhen("no_progress,rebuttal,loop")].sort(), ["loop", "no_progress", "rebuttal"]);
+  assert.deepEqual([...bot.parseArbiterWhen(" 진전없음 , 반박 ")].sort(), ["no_progress", "rebuttal"]);
+  assert.deepEqual([...bot.parseArbiterWhen("진전 없음, 되돌아감, LOOP")].sort(), ["loop", "no_progress"]);
+  assert.equal(bot.parseArbiterWhen("").size, 0, "비우면 안전 상한만");
+  assert.throws(() => bot.parseArbiterWhen("no_progress,아무거나"), /아무거나/);
+});

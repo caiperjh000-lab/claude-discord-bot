@@ -116,6 +116,27 @@ const REVIEW_SKIP_IF_NO_CHANGES = bool("REVIEW_SKIP_IF_NO_CHANGES", true);
 
 // 중재자 에이전트: 오너와 리뷰어가 합의하지 못하면 판정을 내림 (읽기 전용)
 const ARBITER_MODE = str("ARBITER_MODE", "on"); // on | off
+// 어떤 때 중재자를 부를지 (쉼표로 여러 개). 안전 상한(REVIEW_ROUNDS)에 이르면 이 설정과 상관없이 부른다.
+//   no_progress (진전없음)  : 오너가 고쳤는데 리뷰어의 앞선 지적이 하나도 해결되지 않음
+//   rebuttal    (반박)      : 리뷰어가 반박에 답했는데도 오너가 다시 고치지 않고 거부함
+//   loop        (되돌아감)  : 오너의 수정으로 파일이 이전에 검토받은 상태로 되돌아감
+const ARBITER_WHEN_NAMES = { no_progress: "no_progress", 진전없음: "no_progress", rebuttal: "rebuttal", 반박: "rebuttal", loop: "loop", 되돌아감: "loop" };
+/** 'no_progress, 반박' → Set{'no_progress','rebuttal'}. 모르는 이름이 있으면 그 이름을 던진다. */
+export function parseArbiterWhen(text) {
+  const out = new Set();
+  for (const raw of text.split(",").map((x) => x.trim().replace(/\s+/g, "")).filter(Boolean)) {
+    const key = ARBITER_WHEN_NAMES[raw.toLowerCase()];
+    if (!key) throw new Error(raw);
+    out.add(key);
+  }
+  return out;
+}
+let ARBITER_WHEN;
+try {
+  ARBITER_WHEN = parseArbiterWhen(str("ARBITER_WHEN", "no_progress,rebuttal,loop"));
+} catch (e) {
+  fail(`ARBITER_WHEN의 '${e.message}'은(는) 알 수 없는 조건입니다. no_progress(진전없음), rebuttal(반박), loop(되돌아감) 중에서 쉼표로 적으세요.`);
+}
 const ARBITER_MODEL = str("ARBITER_MODEL"); // 비우면 Claude Code 기본값
 const ARBITER_TOOLS = str("ARBITER_TOOLS", "Read,Glob,Grep");
 const ARBITER_MAX_TURNS = str("ARBITER_MAX_TURNS", "15");
@@ -1533,12 +1554,13 @@ const stateKey = (snap) => (snap === null ? null : createHash("sha1").update(sna
  * 오너가 파일을 고치지 않고 반박만 하면, 리뷰어가 그 반박에 답한다.
  *
  * 횟수를 정해 두지 않는다. 진전이 있는 동안에는 승인될 때까지 계속하고,
- * 진전이 멈추면 중재자가 판정한다. 진전이 멈춘 것으로 보는 경우:
- *   - 오너가 고쳤는데 리뷰어의 앞선 지적이 하나도 해결되지 않음 (PROGRESS: NO)
- *   - 리뷰어가 반박에 답했는데도 오너가 다시 고치지 않고 거부함
- *   - 오너의 수정으로 파일이 이전에 검토받았던 상태로 되돌아감 (같은 자리를 맴돎)
+ * 중재 조건(ARBITER_WHEN)에 걸리면 중재자가 판정한다:
+ *   - no_progress : 오너가 고쳤는데 리뷰어의 앞선 지적이 하나도 해결되지 않음 (PROGRESS: NO)
+ *   - rebuttal    : 리뷰어가 반박에 답했는데도 오너가 다시 고치지 않고 거부함
+ *   - loop        : 오너의 수정으로 파일이 이전에 검토받았던 상태로 되돌아감 (같은 자리를 맴돎)
+ * 꺼 둔 조건은 중재를 부르지 않고 검토·수정을 그대로 이어간다.
  *
- * 종료 보장: 위 경우에 걸리지 않고 계속 조금씩 진전하더라도, 오너 수정이 REVIEW_ROUNDS회(안전 상한)에
+ * 종료 보장: 위 조건을 꺼 두었거나 걸리지 않고 계속 조금씩 진전하더라도, 오너 수정이 REVIEW_ROUNDS회(안전 상한)에
  * 이르면 중재로 넘긴다. 중재 판정은 1회, 그 뒤 최종 수정은 최대 FINAL_FIX_ROUNDS회.
  */
 async function runWithReview(cid, task, post, { resume, model }) {
@@ -1592,7 +1614,7 @@ async function runWithReview(cid, task, post, { resume, model }) {
 
     // 진전이 멈췄거나 안전 상한에 이르면 중재
     let reason = null;
-    if (isRecheck && progressOf(review.text) === "NO") {
+    if (ARBITER_WHEN.has("no_progress") && isRecheck && progressOf(review.text) === "NO") {
       reason = "오너가 고쳤지만 리뷰어의 앞선 지적이 하나도 해결되지 않음 (진전 없음)";
     } else if (fixes >= REVIEW_ROUNDS) {
       reason = `검토·수정을 ${fixes}회 반복했지만 합의하지 못함 (안전 상한)`;
@@ -1614,7 +1636,7 @@ async function runWithReview(cid, task, post, { resume, model }) {
     if (!owner.ok) return;
 
     if (onlyRebuttal) {
-      if (isReply) {
+      if (isReply && ARBITER_WHEN.has("rebuttal")) {
         // 리뷰어가 이미 반박에 답했는데도 오너가 다시 거부 → 더 주고받아도 같으므로 중재
         await arbitrate(cid, task, owner.text, review.text, "리뷰어가 반박에 답했지만 오너가 다시 받아들이지 않음 (파일 변경 없음)", post, { resume, model });
         return;
@@ -1627,7 +1649,7 @@ async function runWithReview(cid, task, post, { resume, model }) {
       prevReview = review.text;
       if (after !== null) {
         const key = stateKey(after);
-        if (seen.has(key)) {
+        if (seen.has(key) && ARBITER_WHEN.has("loop")) {
           await arbitrate(cid, task, owner.text, review.text, "오너의 수정으로 파일이 이전에 검토받은 상태로 되돌아감 (같은 자리를 맴돎)", post, { resume, model });
           return;
         }
@@ -2035,6 +2057,7 @@ function statusText(cid) {
     `모델: 오너 \`${MODEL || "기본"}\` · 리뷰어 \`${REVIEW_MODEL || "기본"}\`\n` +
     `검토 모드: \`${REVIEW_MODE}\` (진전이 있는 동안 계속 · 안전 상한: 수정 ${REVIEW_ROUNDS}회, 최종 수정 ${FINAL_FIX_ROUNDS}회) · ` +
     `중재자 \`${ARBITER_MODE}\` (\`${ARBITER_MODEL || "기본"}\`)\n` +
+    `중재 조건: ${[...ARBITER_WHEN].map((k) => ({ no_progress: "진전 없음", rebuttal: "반박 되풀이", loop: "되돌아감" })[k]).concat("안전 상한").join(" · ")}\n` +
     `권한: 오너 쓰기 가능 · 리뷰어·중재자 읽기 전용\n` +
     `진행 상황 표시: \`${PROGRESS ? "on" : "off"}\` · 채팅 승인: \`${APPROVALS ? `on (${APPROVAL_TIMEOUT_SEC}초)` : "off"}\`\n` +
     `예약: ${n}개 (겹치면 \`${SCHEDULE_OVERLAP === "skip" ? "건너뜀" : "차례로 실행"}\`)`
