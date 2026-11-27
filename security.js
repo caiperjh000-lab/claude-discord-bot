@@ -263,3 +263,56 @@ export function sandboxSettings({ allowedDomains = [], denyRead = [] } = {}) {
     },
   };
 }
+
+// ── 파일 권한 ────────────────────────────────────────
+/**
+ * 비밀값이 든 파일을 PC의 다른 사용자가 읽지 못하게 '나만 읽고 쓰기'(600)로 좁힌다.
+ * 윈도우는 권한 방식이 달라 건드리지 않는다. 파일이 없거나 바꿀 수 없으면 조용히 넘어간다.
+ * 돌려주는 값: 권한을 좁힌 파일 목록.
+ */
+export function tightenFiles(files, { platform = process.platform } = {}) {
+  if (platform === "win32") return [];
+  const fixed = [];
+  for (const f of files) {
+    try {
+      const st = fs.statSync(f);
+      if (!st.isFile() || (st.mode & 0o077) === 0) continue;
+      fs.chmodSync(f, 0o600);
+      fixed.push(f);
+    } catch {
+      /* 없는 파일이거나 내 소유가 아님 */
+    }
+  }
+  return fixed;
+}
+
+/** 파일을 다른 사용자가 읽을 수 있는지. 확인할 수 없거나 윈도우면 null. */
+export function isLooseFile(file, { platform = process.platform } = {}) {
+  if (platform === "win32") return null;
+  try {
+    return (fs.statSync(file).mode & 0o077) !== 0;
+  } catch {
+    return null;
+  }
+}
+
+// ── 보안 점검 ────────────────────────────────────────
+/**
+ * 감사 로그에서 최근 기간의 수상한 일을 센다.
+ * lines: 로그 줄들, sinceMs: 이 시각 이후만.
+ */
+export function countAlerts(lines, sinceMs) {
+  const kinds = [
+    ["stranger", /\[WARNING\] 거부: user=/], // 허용되지 않은 사람이 봇에 말을 걺
+    ["unlockFail", /잠금 해제 실패\(/],
+    ["lockedRequest", /잠긴 상태에서 요청 거부/],
+    ["approvalFail", /승인 버튼 거부|승인 코드 실패\(/],
+  ];
+  const out = { stranger: 0, unlockFail: 0, lockedRequest: 0, approvalFail: 0 };
+  for (const line of lines) {
+    const t = Date.parse(line.slice(0, 24));
+    if (!Number.isFinite(t) || t < sinceMs) continue;
+    for (const [k, re] of kinds) if (re.test(line)) out[k] += 1;
+  }
+  return out;
+}

@@ -76,3 +76,21 @@ test("틀린 코드는 거부, 맞는 코드면 풀리고 !lock 하면 다시 �
   assert.match(lock.replies[0], /잠갔어요/);
   assert.equal(bot.unlockGate.isUnlocked("1"), false);
 });
+
+test("!security: 잠겨 있으면 보여주지 않고, 풀면 점검 결과를 보여준다", async () => {
+  bot.unlockGate.lockAll();
+  const locked = fakeMsg("!security");
+  await bot.handleMessage(locked.msg);
+  assert.match(locked.replies[0], /잠겨 있어요/);
+  assert.doesNotMatch(locked.replies.join("\n"), /보안 점검/);
+
+  const report = bot.securityReport();
+  assert.match(report, /✅ 인증 앱 코드 잠금: 켜짐/);
+  assert.match(report, /✅ 비밀값 가리기: 켜짐/);
+  assert.match(report, /✅ 채팅 승인: 꺼짐/);
+  assert.match(report, /✅ 허용된 사용자: 1명/);
+  assert.match(report, /➖ 샌드박스: 꺼짐 \(셸 명령을 허용하지 않아 필요 없음\)/);
+  assert.match(report, /최근 24시간.*잠긴 상태에서 온 요청 \d+회/, "방금 거부된 요청이 집계됨");
+  assert.doesNotMatch(report, new RegExp(SECRET), "비밀값은 나오지 않음");
+  assert.doesNotMatch(report, /test-token/);
+});

@@ -32,6 +32,7 @@
  *   !compact [남길 내용] [--show]   → 세션을 요약해서 새 세션으로 넘김
  *   !usage                          → 오늘·이번 주 사용량
  *   !system                         → PC의 CPU·메모리·디스크 상태
+ *   !security                       → 켜져 있는 보호 장치와 최근 수상한 시도 점검
  *
  * 작업 중
  *   상태 메시지                     → 지금 쓰는 도구를 보여줌 (PROGRESS)
@@ -51,7 +52,9 @@ import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { UnlockGate, base32Decode, redactSecrets, sandboxSettings, workingDirProblems } from "./security.js";
+import {
+  UnlockGate, base32Decode, countAlerts, isLooseFile, redactSecrets, sandboxSettings, tightenFiles, workingDirProblems,
+} from "./security.js";
 
 // .env 읽기 (이미 설정된 환경변수는 덮어쓰지 않음)
 try {
@@ -450,12 +453,24 @@ if (IS_WIN && /\.(cmd|bat)$/i.test(CLAUDE_PATH)) {
 fs.mkdirSync(WORKING_DIR, { recursive: true });
 fs.mkdirSync(STATE_DIR, { recursive: true });
 
+// 토큰이 든 .env와 상태 파일을 이 PC의 다른 사용자가 읽지 못하게 권한을 좁힌다 (macOS·Linux)
+const ENV_FILE = path.join(BOT_DIR, ".env");
+{
+  const fixed = tightenFiles([
+    ENV_FILE,
+    ...["sessions.json", "schedules.json", "usage.json", "audit.log"].map((f) => path.join(STATE_DIR, f)),
+  ]);
+  if (fixed.length) {
+    console.warn(`[보안] 다른 사용자가 읽을 수 있던 파일의 권한을 '나만 읽기'로 좁혔습니다: ${fixed.map((f) => path.basename(f)).join(", ")}`);
+  }
+}
+
 // ── 로그 ──────────────────────────────────────────────
 function writeLog(level, msg) {
   const line = `${new Date().toISOString()} [${level}] ${msg}`;
   (level === "INFO" ? console.log : console.error)(line);
   try {
-    fs.appendFileSync(LOG_FILE, line + "\n", "utf8");
+    fs.appendFileSync(LOG_FILE, line + "\n", { encoding: "utf8", mode: 0o600 });
   } catch {
     /* 로그 기록 실패는 무시 */
   }
@@ -477,7 +492,8 @@ function loadJson(file, def) {
 
 function saveJson(file, data) {
   const tmp = file.replace(/\.json$/, "") + ".tmp";
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
+  // 대화 세션·예약 내용은 나만 읽을 수 있게 저장한다 (윈도우에서는 이 권한 값이 무시됨)
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: "utf8", mode: 0o600 });
   fs.renameSync(tmp, file);
 }
 
@@ -2275,7 +2291,7 @@ const HELP_TEXT = `**명령어**
 \`!review 작업\` 오너 작업 → 리뷰어 검토 → (필요 시) 중재자 판정
 \`!schedule [매일|평일|주말|월,수,금] HH:MM 작업\` 예약 · \`!schedule list\` · \`!schedule del 번호\`
 \`!context\` 컨텍스트 상태 · \`!compact [남길 내용] [--show]\` 요약 후 새 세션
-\`!usage\` 사용량 · \`!status\` 상태 · \`!system\` PC 상태 · \`!cancel\` 중단
+\`!usage\` 사용량 · \`!status\` 상태 · \`!system\` PC 상태 · \`!security\` 보안 점검 · \`!cancel\` 중단
 \`!reset\` 세션 초기화 · \`!reset all\` 중재 내용까지 초기화
 **첨부** 이미지를 보내면 Claude가 열어 봐요${TOTP_SECRET ? `\n**잠금** \`!unlock 인증앱코드\` 풀기 (${UNLOCK_HOURS}시간) · \`!lock\` 바로 잠그기` : ""}
 **작업 중** 지금 하는 일을 상태 메시지로 보여주고, 끝나면 지워요${PROGRESS && PROGRESS_REPORT_SEC ? ` · 길어지면 ${fmtElapsed(PROGRESS_REPORT_SEC * 1000)}마다 작업 진행 상황을 올려요` : ""}${APPROVALS ? "\n**승인** 허용 목록에 없는 명령은 [허용] [거부] 버튼으로 물어봐요" : ""}`;
@@ -2313,6 +2329,57 @@ function statusText(cid) {
     `보안: 코드 잠금 \`${TOTP_SECRET ? `on${APPROVAL_TOTP && APPROVALS ? ", 승인에도 코드" : ""}` : "off"}\` · ` +
     `비밀값 가리기 \`${REDACT_SECRETS ? "on" : "off"}\` · 샌드박스 \`${SANDBOX ? "on" : "off"}\``
   );
+}
+
+/** 지금 켜져 있는 보호 장치와 최근 수상한 일을 점검해서 보여준다 (!security). */
+export function securityReport(now = Date.now()) {
+  const ok = (v, good, bad) => `${v ? "✅" : "⚠️"} ${v ? good : bad}`;
+  const tools = splitTools(ALLOWED_TOOLS);
+  const anyBash = tools.includes("Bash");
+  const hasShell = anyBash || tools.some((t) => t.startsWith("Bash(")) || APPROVALS;
+  const loose = isLooseFile(ENV_FILE);
+  const lines = [
+    "🛡️ **보안 점검**",
+    ok(unlockGate.enabled, `인증 앱 코드 잠금: 켜짐 (풀면 ${UNLOCK_HOURS}시간 유지)`, "인증 앱 코드 잠금: 꺼짐. 디스코드 계정이 도용되면 그 사람이 봇을 쓸 수 있어요. `npm run totp-setup`으로 켜세요."),
+    ok(REDACT_SECRETS, "비밀값 가리기: 켜짐", "비밀값 가리기: 꺼짐. 토큰이나 키가 답변에 그대로 올라올 수 있어요."),
+    APPROVALS
+      ? ok(unlockGate.enabled && APPROVAL_TOTP, "채팅 승인: 켜짐, 허용할 때 코드도 확인", "채팅 승인: 켜짐, 코드 확인 없음. '허용' 한 번이면 작업 폴더 밖의 명령도 실행돼요.")
+      : "✅ 채팅 승인: 꺼짐 (허용 목록에 없는 명령은 거부)",
+    ok(!anyBash, `셸 명령: ${tools.some((t) => t.startsWith("Bash(")) ? "정해 둔 명령만 허용" : "쓸 수 없음"}`, "셸 명령: 모든 명령 허용. 꼭 필요한 명령만 `Bash(명령 *)` 꼴로 허용하세요."),
+    SANDBOX
+      ? "✅ 샌드박스: 켜짐"
+      : hasShell
+        ? `⚠️ 샌드박스: 꺼짐${process.platform === "win32" ? " (윈도우에서는 쓸 수 없음. WSL2에서 실행하면 쓸 수 있어요)" : ". 셸 명령을 허용했다면 `SANDBOX=true`를 권해요."}`
+        : "➖ 샌드박스: 꺼짐 (셸 명령을 허용하지 않아 필요 없음)",
+    !fs.existsSync(ENV_FILE)
+      ? "➖ .env 파일: 봇 폴더에 없음 (환경 변수로 설정한 경우)"
+      : loose === null
+        ? "➖ .env 파일 권한: 윈도우에서는 확인하지 않음. 이 PC의 계정을 다른 사람과 같이 쓰지 마세요."
+        : ok(!loose, ".env 파일 권한: 나만 읽을 수 있음", ".env 파일 권한: 다른 사용자도 읽을 수 있음. `chmod 600 .env`를 실행하세요."),
+    ok(ALLOWED_USER_IDS.size === 1, "허용된 사용자: 1명", `허용된 사용자: ${ALLOWED_USER_IDS.size}명. 그중 한 계정만 도용돼도 봇을 쓸 수 있어요.`),
+  ];
+  let alerts = null;
+  try {
+    alerts = countAlerts(fs.readFileSync(LOG_FILE, "utf8").split("\n"), now - 24 * 3600_000);
+  } catch {
+    /* 로그가 아직 없음 */
+  }
+  if (alerts) {
+    const items = [
+      [alerts.stranger, "허용되지 않은 사람이 봇에 말을 건 횟수"],
+      [alerts.unlockFail, "잠금 해제 실패"],
+      [alerts.lockedRequest, "잠긴 상태에서 온 요청"],
+      [alerts.approvalFail, "승인 버튼·코드 거부"],
+    ];
+    const hit = items.filter(([n]) => n > 0);
+    lines.push(
+      hit.length
+        ? `\n**최근 24시간** · ${hit.map(([n, label]) => `${label} ${n}회`).join(" · ")}\n-# 본인이 한 일이 아니라면 \`!lock\`으로 잠그고 디스코드 비밀번호를 바꾸세요. 자세한 기록은 \`audit.log\`에 있어요.`
+        : "\n**최근 24시간** · 수상한 시도 없음",
+    );
+  }
+  lines.push("-# 이 점검은 봇 설정만 봅니다. PC의 악성코드나 디스코드 계정 자체의 보안은 확인하지 못해요.");
+  return lines.join("\n");
 }
 
 /**
@@ -2387,6 +2454,7 @@ export async function handleMessage(msg) {
   if (text === "!context") return msg.reply(contextReport(cid));
   if (text === "!status") return msg.reply(statusText(cid));
   if (text === "!system") return msg.reply(await systemReport());
+  if (text === "!security") return msg.reply(securityReport());
   if (text === "!schedule" || text.startsWith("!schedule ")) {
     return msg.reply(handleScheduleCmd(cid, msg.authorId, text.slice("!schedule".length).trim()));
   }

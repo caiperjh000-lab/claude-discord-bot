@@ -154,3 +154,49 @@ test("샌드박스 설정", () => {
   assert.ok(s.sandbox.filesystem.denyRead.includes("~/.config/discord"));
   assert.ok(s.sandbox.filesystem.denyRead.includes("/bot"));
 });
+
+test("파일 권한: 다른 사용자가 읽을 수 있는 파일만 좁힌다", { skip: process.platform === "win32" }, async () => {
+  const { tightenFiles, isLooseFile } = await import("../security.js");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bot-perm-test-"));
+  const loose = path.join(dir, ".env");
+  const tight = path.join(dir, "sessions.json");
+  fs.writeFileSync(loose, "DISCORD_BOT_TOKEN=x", { mode: 0o644 });
+  fs.chmodSync(loose, 0o644);
+  fs.writeFileSync(tight, "{}", { mode: 0o600 });
+  fs.chmodSync(tight, 0o600);
+  assert.equal(isLooseFile(loose), true);
+  assert.equal(isLooseFile(tight), false);
+  assert.equal(isLooseFile(path.join(dir, "없는파일")), null);
+  const fixed = tightenFiles([loose, tight, path.join(dir, "없는파일"), dir]);
+  assert.deepEqual(fixed, [loose], "느슨한 파일만 고치고, 없는 파일과 폴더는 건너뜀");
+  assert.equal(fs.statSync(loose).mode & 0o777, 0o600);
+  assert.equal(isLooseFile(loose), false);
+  assert.deepEqual(tightenFiles([loose]), [], "이미 좁으면 건드리지 않음");
+});
+
+test("파일 권한: 윈도우에서는 건드리지 않는다", async () => {
+  const { tightenFiles, isLooseFile } = await import("../security.js");
+  assert.deepEqual(tightenFiles(["C:\\bot\\.env"], { platform: "win32" }), []);
+  assert.equal(isLooseFile("C:\\bot\\.env", { platform: "win32" }), null);
+});
+
+test("보안 점검: 감사 로그에서 최근의 수상한 일만 센다", async () => {
+  const { countAlerts } = await import("../security.js");
+  const now = Date.parse("2026-11-27T06:00:00.000Z");
+  const at = (h) => new Date(now - h * 3600_000).toISOString();
+  const lines = [
+    `${at(1)} [WARNING] 거부: user=666 channel=5`,
+    `${at(2)} [WARNING] 잠금 해제 실패(invalid): user=1 channel=5`,
+    `${at(2)} [WARNING] 잠금 해제 실패(blocked): user=1 channel=5`,
+    `${at(3)} [WARNING] 잠긴 상태에서 요청 거부: user=1 channel=5`,
+    `${at(4)} [WARNING] 승인 버튼 거부: user=666 channel=5`,
+    `${at(4)} [WARNING] 승인 코드 실패(invalid): user=1 channel=5`,
+    `${at(30)} [WARNING] 거부: user=666 channel=5`, // 24시간이 지난 것
+    `${at(1)} [INFO] 승인 요청: channel=5 tool=Bash → 거부(denied) by=1 rm x`, // 사용자가 직접 거부한 것은 수상한 일이 아님
+    `${at(1)} [INFO] 요청: user=1 channel=5 text="거부: user=1 이라는 글"`,
+    "깨진 줄",
+    "",
+  ];
+  assert.deepEqual(countAlerts(lines, now - 24 * 3600_000), { stranger: 1, unlockFail: 2, lockedRequest: 1, approvalFail: 2 });
+  assert.deepEqual(countAlerts([], now), { stranger: 0, unlockFail: 0, lockedRequest: 0, approvalFail: 0 });
+});
