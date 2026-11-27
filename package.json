@@ -7,6 +7,7 @@
   "main": "bot.js",
   "scripts": {
     "start": "node bot.js",
+    "setup": "node scripts/setup.js",
     "test": "node --test",
     "totp-setup": "node scripts/totp-setup.js"
   },

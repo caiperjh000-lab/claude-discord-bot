@@ -1,7 +1,10 @@
 .env
+.env.bak
+.env.tmp
 node_modules/
 sessions.json
 schedules.json
+hosts.json
 usage.json
 audit.log
 *.tmp

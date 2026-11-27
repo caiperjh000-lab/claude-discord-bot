@@ -334,7 +334,7 @@ const HOSTS_FILE = path.join(STATE_DIR, "hosts.json");
 const USAGE_FILE = path.join(STATE_DIR, "usage.json");
 const LOG_FILE = path.join(STATE_DIR, "audit.log");
 
-if (!TOKEN) fail("DISCORD_BOT_TOKEN이 비어 있습니다. .env에 봇 토큰을 넣으세요.");
+if (!TOKEN) fail("DISCORD_BOT_TOKEN이 비어 있습니다. `npm run setup`을 실행하면 물음에 답하면서 설정할 수 있습니다 (또는 .env에 봇 토큰을 직접 넣으세요).");
 
 const MODES = new Set(["acceptEdits", "auto", "manual", "dontAsk", "plan", "default"]);
 if (!MODES.has(PERMISSION_MODE)) {
@@ -351,7 +351,7 @@ if (!["acceptEdits", "auto"].includes(PERMISSION_MODE)) {
   );
 }
 if (ALLOWED_USER_IDS.size === 0) {
-  fail("ALLOWED_USER_IDS가 비어 있습니다. 본인 디스코드 사용자 ID를 넣으세요.");
+  fail("ALLOWED_USER_IDS가 비어 있습니다. `npm run setup`을 실행하거나, .env에 본인 디스코드 사용자 ID를 넣으세요.");
 }
 if (REVIEW_ROUNDS < 1) fail("REVIEW_ROUNDS는 1 이상이어야 합니다.");
 if (FINAL_FIX_ROUNDS < 1) fail("FINAL_FIX_ROUNDS는 1 이상이어야 합니다.");
@@ -2453,6 +2453,23 @@ function statusText(cid) {
   );
 }
 
+/** 봇을 켰을 때 터미널에 보여주는 설정 요약. 비밀값은 넣지 않는다. */
+export function settingsSummary() {
+  const onOff = (v) => (v ? "켬" : "끔");
+  return [
+    "── 현재 설정 ─────────────────────────",
+    `  작업 폴더        ${WORKING_DIR}`,
+    `  쓸 수 있는 사람  ${ALLOWED_USER_IDS.size}명 · 멘션 없이 답할 채널 ${ALLOWED_CHANNEL_IDS.size ? `${ALLOWED_CHANNEL_IDS.size}개` : "없음 (DM과 멘션만)"}`,
+    `  알림             상태 표시 ${onOff(PROGRESS)} · 작업 진행 상황 ${PROGRESS && PROGRESS_REPORT_SEC ? `${PROGRESS_REPORT_SEC}초마다` : "끔"} · 역할별 이름 ${onOff(PERSONAS)}`,
+    `  검토             ${REVIEW_MODE} (중재자 ${ARBITER_MODE})`,
+    `  보안             코드 잠금 ${onOff(!!TOTP_SECRET)} · 채팅 승인 ${onOff(APPROVALS)} · 다른 기기 관리 ${onOff(REMOTE)} · 샌드박스 ${onOff(SANDBOX)}`,
+    ...(TOTP_SECRET ? [] : ["  ⚠ 코드 잠금이 꺼져 있어요. 디스코드 계정이 도용되면 그 사람이 봇을 쓸 수 있습니다."]),
+    "  설정 바꾸기: npm run setup    설명과 함께 보기: npm run setup -- --show",
+    "  끄려면 Ctrl+C",
+    "──────────────────────────────────────",
+  ].join("\n");
+}
+
 /** 지금 켜져 있는 보호 장치와 최근 수상한 일을 점검해서 보여준다 (!security). */
 export function securityReport(now = Date.now()) {
   const ok = (v, good, bad) => `${v ? "✅" : "⚠️"} ${v ? good : bad}`;
@@ -2982,6 +2999,7 @@ async function start() {
         `진행 표시 ${PROGRESS ? "on" : "off"}, 채팅 승인 ${APPROVALS ? "on" : "off"})`,
     );
     log.info(`스케줄러 시작 (${TIMEZONE})`);
+    console.log(settingsSummary());
     setInterval(() => {
       const batch = Symbol("batch"); // 같은 시각에 걸린 예약들은 한 묶음으로 차례로 실행
       for (const s of dueSchedules()) {
