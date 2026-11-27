@@ -310,7 +310,7 @@ const SANDBOX_ALLOWED_DOMAINS = str("SANDBOX_ALLOWED_DOMAINS").split(",").map((s
 const SANDBOX_DENY_READ = str("SANDBOX_DENY_READ").split(",").map((s) => s.trim()).filter(Boolean);
 // 작업 폴더가 위험한 곳이어도 시작하려면 true (권장하지 않음)
 const ALLOW_RISKY_WORKING_DIR = bool("ALLOW_RISKY_WORKING_DIR", false);
-// 원격 기기 관리: 등록한 다른 기기(우분투 등)에 ssh로 접속해 작업 (on | off, 기본 off)
+// 원격 기기 관리: 등록한 다른 기기(우분투 데스크탑 등)에 ssh로 접속해 작업 (on | off, 기본 off)
 // 켜면 디스코드 계정 하나로 등록한 모든 기기를 조작할 수 있게 되므로,
 // 인증 앱 코드 잠금과 채팅 승인이 함께 켜져 있어야만 켤 수 있다.
 const REMOTE = bool("REMOTE", false);
