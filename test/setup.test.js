@@ -93,7 +93,6 @@ test("처음 설정: 물음에 답하면 .env가 만들어진다", async () => {
     (screen) => totpAt(/키: ([A-Z2-7]+)/.exec(screen)[1], totpCounter(now)), // 화면에 나온 키로 만든 맞는 코드
     "y", // 채팅 승인
     "y", // 다른 기기
-    "y", // 웹 대시보드
     "", // 저장
   ]);
   const updates = await runWizard(s.io, {}, readEnv(fs.readFileSync(path.join(botDir, ".env.example"), "utf8")), { botDir, home, platform: "linux", now: () => now });
@@ -107,7 +106,6 @@ test("처음 설정: 물음에 답하면 .env가 만들어진다", async () => {
   assert.match(updates.TOTP_SECRET, /^[A-Z2-7]{32}$/);
   assert.equal(updates.APPROVALS, "true");
   assert.equal(updates.REMOTE, "true");
-  assert.equal(updates.WEB, "true");
   const screen = s.out.join("\n");
   assert.equal(screen.includes(TOKEN), false, "토큰을 화면에 다시 보여주지 않음");
   assert.match(screen, /토큰 꼴이 아니에요/);
@@ -133,7 +131,7 @@ test("다시 설정: 지금 값을 기본으로 보여주고, 엔터만 치면 �
   const work = path.join(home, "proj");
   const before = `DISCORD_BOT_TOKEN=${TOKEN}\nALLOWED_USER_IDS=123456789012345678\nWORKING_DIR=${work}\nMODEL=sonnet\nTOTP_SECRET=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP\nAPPROVALS=true\nREMOTE=true\nREVIEW_MODE=always\n`;
   fs.writeFileSync(path.join(botDir, ".env"), before);
-  const s = script(["", "", "", "", "", "", "", "", "", "", "", ""]);
+  const s = script(["", "", "", "", "", "", "", "", "", "", ""]);
   const updates = await runWizard(s.io, readEnv(before), { PROGRESS_REPORT_SEC: "120" }, { botDir, home, platform: "linux" });
   assert.equal("DISCORD_BOT_TOKEN" in updates, false, "토큰은 그대로 두면 건드리지 않음");
   assert.equal("TOTP_SECRET" in updates, false, "잠금 비밀값도 그대로");
@@ -158,8 +156,6 @@ test("코드 잠금과 채팅 승인이 없으면 다른 기기 관리는 묻지
   const s = script([TOKEN, "123456789012345678", "", "", "", "", "", "n", "n", ""]);
   const updates = await runWizard(s.io, { REMOTE: "true" }, {}, { botDir: tmp(), home, platform: "linux" });
   assert.equal(updates.REMOTE, "false");
-  assert.equal(updates.WEB, "false", "코드 잠금이 없으면 웹도 켜지 않음");
-  assert.equal(s.asked.some(([q]) => q.includes("웹 대시보드를 켤까요")), false);
   assert.equal(updates.APPROVALS, "false");
   assert.equal("TOTP_SECRET" in updates, false);
   assert.match(s.out.join("\n"), /둘 다 켜져 있어야/);

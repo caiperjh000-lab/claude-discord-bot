@@ -197,6 +197,6 @@ test("보안 점검: 감사 로그에서 최근의 수상한 일만 센다", asy
     "깨진 줄",
     "",
   ];
-  assert.deepEqual(countAlerts(lines, now - 24 * 3600_000), { stranger: 1, unlockFail: 2, lockedRequest: 1, approvalFail: 2, webFail: 0 });
-  assert.deepEqual(countAlerts([], now), { stranger: 0, unlockFail: 0, lockedRequest: 0, approvalFail: 0, webFail: 0 });
+  assert.deepEqual(countAlerts(lines, now - 24 * 3600_000), { stranger: 1, unlockFail: 2, lockedRequest: 1, approvalFail: 2 });
+  assert.deepEqual(countAlerts([], now), { stranger: 0, unlockFail: 0, lockedRequest: 0, approvalFail: 0 });
 });
