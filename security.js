@@ -307,8 +307,9 @@ export function countAlerts(lines, sinceMs) {
     ["unlockFail", /잠금 해제 실패\(/],
     ["lockedRequest", /잠긴 상태에서 요청 거부/],
     ["approvalFail", /승인 버튼 거부|승인 코드 실패\(/],
+    ["webFail", /웹 로그인 실패\(|웹: (?:다른 출처의|확인 값이 맞지 않는) 요청 거부/],
   ];
-  const out = { stranger: 0, unlockFail: 0, lockedRequest: 0, approvalFail: 0 };
+  const out = { stranger: 0, unlockFail: 0, lockedRequest: 0, approvalFail: 0, webFail: 0 };
   for (const line of lines) {
     const t = Date.parse(line.slice(0, 24));
     if (!Number.isFinite(t) || t < sinceMs) continue;

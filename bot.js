@@ -33,6 +33,7 @@
  *   !usage                          → 오늘·이번 주 사용량
  *   !system                         → PC의 CPU·메모리·디스크 상태
  *   !security                       → 켜져 있는 보호 장치와 최근 수상한 시도 점검
+ *   !audit [이름|all]               → 이 PC나 등록한 기기의 보안 점검 (읽기만 함)
  *   !hosts                          → 내가 돌아가는 곳과 등록한 기기들의 상태 (REMOTE=on일 때)
  *   !host add 이름 사용자@주소      → 관리할 기기 등록 · !host del 이름 → 삭제
  *
@@ -61,6 +62,8 @@ import {
   STATUS_COMMAND, checkSsh, hostNameProblem, mentionsRemote, parseTarget, remoteGuide, remoteRisks, selfInfo, summarizeStatus,
   targetOf,
 } from "./remote.js";
+import { AUDIT_COMMAND, auditFindings, formatAudit, parseAudit } from "./audit.js";
+import { createWeb, webHostProblem } from "./web.js";
 
 // .env 읽기 (이미 설정된 환경변수는 덮어쓰지 않음)
 try {
@@ -314,9 +317,19 @@ const ALLOW_RISKY_WORKING_DIR = bool("ALLOW_RISKY_WORKING_DIR", false);
 // 켜면 디스코드 계정 하나로 등록한 모든 기기를 조작할 수 있게 되므로,
 // 인증 앱 코드 잠금과 채팅 승인이 함께 켜져 있어야만 켤 수 있다.
 const REMOTE = bool("REMOTE", false);
+// 웹 대시보드: 기기 상태와 보안 점검 결과를 브라우저로 본다 (on | off, 기본 off)
+// 보기와 '봇 잠그기'만 되고, 명령 실행은 없다. 인증 앱 코드로 로그인한다.
+const WEB = bool("WEB", false);
+const WEB_HOST = str("WEB_HOST", "127.0.0.1"); // 127.0.0.1(이 PC에서만) 또는 이 PC의 Tailscale 주소(100.x.x.x)
+const WEB_PORT = int("WEB_PORT", 8787);
 const REMOTE_MAX_HOSTS = 20;
 
 const BOT_DIR = path.dirname(fileURLToPath(import.meta.url));
+if (WEB) {
+  if (!TOTP_SECRET) fail("WEB=on은 TOTP_SECRET(인증 앱 코드 잠금)이 있어야 합니다. 웹에 로그인할 때 그 코드를 씁니다. `npm run setup`으로 켜세요.");
+  if (webHostProblem(WEB_HOST)) fail(`WEB_HOST: ${webHostProblem(WEB_HOST)}`);
+  if (!(WEB_PORT >= 1024 && WEB_PORT <= 65535)) fail("WEB_PORT는 1024~65535 사이여야 합니다.");
+}
 export const unlockGate = new UnlockGate({ secret: TOTP_SECRET, unlockMs: UNLOCK_HOURS * 3600_000 });
 // 봇 자신의 토큰과 TOTP 비밀값은 모양과 상관없이 그대로 찾아 가린다
 const OWN_SECRETS = [TOKEN, TOTP_SECRET].filter((v) => v && v.length >= 12);
@@ -2110,6 +2123,129 @@ export function handleHostCmd(authorId, arg) {
   return usage;
 }
 
+// 기기별로 마지막에 확인한 상태와 보안 점검 결과 (웹 대시보드가 이것을 보여준다)
+export const hostCache = new Map(); // 기기 이름 → { status: { ok, text, at }, audit: { at, os, findings } | { at, error } }
+export const selfCache = { audit: null };
+const START_AT = Date.now();
+
+const sshArgs = (h, timeoutSec, remote) => [
+  "-o", "BatchMode=yes", "-o", `ConnectTimeout=${timeoutSec}`, ...(h.port !== 22 ? ["-p", String(h.port)] : []), targetOf(h), remote,
+];
+const sshWhy = (r) => oneLine((r.stderr || "").split("\n").filter(Boolean).at(-1) || "응답 없음", 160);
+const cacheOf = (name) => {
+  if (!hostCache.has(name)) hostCache.set(name, { status: null, audit: null });
+  return hostCache.get(name);
+};
+
+/** 기기 한 대의 상태를 조회한다 (조회만 하는 정해진 명령을 봇이 직접 실행. 셸을 거치지 않음). */
+async function hostStatus(h) {
+  const t0 = Date.now();
+  const r = await spawnCollect("ssh", sshArgs(h, 6, STATUS_COMMAND), { cwd: WORKING_DIR, env: process.env, timeoutMs: 20_000 });
+  const status = r.code === 0 ? { ok: true, text: oneLine(summarizeStatus(r.stdout), 200), at: Date.now(), ms: Date.now() - t0 } : { ok: false, text: sshWhy(r), at: Date.now() };
+  cacheOf(h.name).status = status;
+  return status;
+}
+
+/**
+ * 보안 점검을 한다. h가 없으면 이 봇이 돌아가는 PC를 점검한다.
+ * 읽기만 하는 정해진 명령(AUDIT_COMMAND)을 돌리고, 아무것도 바꾸지 않는다.
+ */
+export async function runAudit(h = null) {
+  let audit;
+  if (!h && IS_WIN) {
+    audit = { at: Date.now(), error: "윈도우에서는 이 PC의 보안 점검을 지원하지 않아요 (우분투·데비안 계열만)." };
+  } else {
+    const r = h
+      ? await spawnCollect("ssh", sshArgs(h, 8, AUDIT_COMMAND), { cwd: WORKING_DIR, env: process.env, timeoutMs: 45_000 })
+      : await spawnCollect("sh", ["-c", AUDIT_COMMAND], { cwd: WORKING_DIR, env: process.env, timeoutMs: 45_000 });
+    const a = parseAudit(r.stdout);
+    audit = "end" in a || r.code === 0 ? { at: Date.now(), os: (a.os || [])[0] || "", findings: auditFindings(a) } : { at: Date.now(), error: h ? `접속 실패: ${sshWhy(r)}` : "점검 명령을 실행하지 못했어요." };
+  }
+  if (h) cacheOf(h.name).audit = audit;
+  else selfCache.audit = audit;
+  return audit;
+}
+
+/** !audit [이름|all]: 이 PC나 등록한 기기의 보안 점검 결과를 보여준다. */
+export async function auditReport(arg = "") {
+  const name = arg.trim();
+  const show = (title, a, brief) => (a.error ? `🔴 **${title}**\n${a.error}` : formatAudit(title, a.os, a.findings, { brief }));
+  const foot = "-# 읽기만 하는 점검이에요. 아무것도 바꾸지 않았고, 관리자 권한 없이 볼 수 있는 것만 봤어요. 고치는 일은 봇에게 시키거나 직접 하세요.";
+  if (!name) return `${show(`이 PC · ${SELF.hostname}`, await runAudit(null), false)}\n${foot}${REMOTE && hosts.length ? "\n-# 등록한 기기는 `!audit 이름`, 전부는 `!audit all`" : ""}`;
+  if (!REMOTE) return REMOTE_OFF_TEXT;
+  if (name === "all") {
+    const [me, ...rest] = await Promise.all([runAudit(null), ...hosts.map((h) => runAudit(h))]);
+    return [show(`이 PC · ${SELF.hostname}`, me, true), ...hosts.map((h, i) => show(h.name, rest[i], true))].join("\n\n") + `\n${foot}\n-# 문제 있는 항목만 보여줬어요. 전체는 \`!audit 이름\``;
+  }
+  const h = hosts.find((x) => x.name.toLowerCase() === name.toLowerCase());
+  if (!h) return `\`${oneLine(name, 40)}\`(이)라는 기기가 없어요. \`!hosts\`로 확인하세요.`;
+  return `${show(h.name, await runAudit(h), false)}\n${foot}`;
+}
+
+let refreshing = null;
+let refreshedAt = 0;
+/** 모든 기기의 상태와 보안 점검을 다시 돌린다. 방금(30초 안에) 했으면 하지 않고 false를 돌려준다. */
+export async function refreshAll({ force = false } = {}) {
+  if (refreshing) return refreshing;
+  if (!force && Date.now() - refreshedAt < 30_000) return false;
+  refreshing = (async () => {
+    try {
+      const list = REMOTE ? [...hosts] : [];
+      await Promise.all([
+        runAudit(null),
+        ...list.map(async (h) => {
+          const st = await hostStatus(h);
+          if (st.ok) await runAudit(h);
+        }),
+      ]);
+      for (const k of hostCache.keys()) if (!hosts.some((h) => h.name === k)) hostCache.delete(k); // 지운 기기
+      refreshedAt = Date.now();
+      return true;
+    } finally {
+      refreshing = null;
+    }
+  })();
+  return refreshing;
+}
+
+/** 봇을 바로 잠그고 하던 작업을 모두 멈춘다 (웹의 '지금 봇 잠그기'). */
+export function lockNow(by = "") {
+  unlockGate.lockAll();
+  for (const [cid, child] of running) {
+    cancelled.add(cid);
+    stopProc(child);
+  }
+  log.warn(`봇 잠금: ${by || "-"} (하던 작업 ${running.size}개 중단)`);
+}
+
+/** 웹 대시보드에 보여줄 상태. 비밀값은 넣지 않는다. */
+export function webState(now = Date.now()) {
+  const level = { "✅": "ok", "⚠️": "warn", "➖": "info" };
+  const security = securityReport(now)
+    .split("\n")
+    .map((l) => /^(✅|⚠️|➖)\s*(.*)$/u.exec(l))
+    .filter(Boolean)
+    .map((m) => ({ level: level[m[1]], text: m[2].replace(/[`*]/g, "") }));
+  let alerts = null;
+  let lines = [];
+  try {
+    const all = fs.readFileSync(LOG_FILE, "utf8").split("\n");
+    alerts = countAlerts(all, now - 24 * 3600_000);
+    lines = all.filter((l) => /\[(WARNING|ERROR)\]/.test(l)).slice(-15).map((l) => oneLine(R(l), 220));
+  } catch {
+    /* 로그가 아직 없음 */
+  }
+  return {
+    bot: { name: "Claude Code 디스코드 에이전트", locked: ![...ALLOWED_USER_IDS].some((u) => unlockGate.isUnlocked(u)), running: running.size, schedules: schedules.length, startedAt: START_AT },
+    remote: REMOTE,
+    self: { hostname: SELF.hostname, addrs: SELF.addrs, audit: selfCache.audit },
+    hosts: (REMOTE ? hosts : []).map((h) => ({ name: h.name, target: `${targetOf(h)}${h.port !== 22 ? `:${h.port}` : ""}`, note: h.note || "", ...cacheOf(h.name) })),
+    security,
+    alerts,
+    log: lines,
+  };
+}
+
 /** !hosts: 이 봇이 돌아가는 곳과, 등록한 기기들의 상태를 보여준다 (조회만 하는 정해진 명령을 봇이 직접 실행). */
 export async function hostsReport() {
   const me = `🏠 **내가 돌아가는 곳** · ${SELF.hostname} (사용자 ${SELF.user}${SELF.addrs.length ? ` · ${SELF.addrs.join(", ")}` : ""})`;
@@ -2118,18 +2254,11 @@ export async function hostsReport() {
   const rows = await Promise.all(
     hosts.map(async (h) => {
       // 셸을 거치지 않고 ssh를 직접 실행한다. 처음 보는 기기(호스트 키를 모르는 기기)에는 접속하지 않는다.
-      const args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", ...(h.port !== 22 ? ["-p", String(h.port)] : []), targetOf(h), STATUS_COMMAND];
-      const t0 = Date.now();
-      const r = await spawnCollect("ssh", args, {
-        cwd: WORKING_DIR,
-        env: process.env,
-        timeoutMs: 20_000,
-      });
+      const st = await hostStatus(h);
       const where = `\`${targetOf(h)}${h.port !== 22 ? `:${h.port}` : ""}\``;
       const note = h.note ? ` · ${h.note}` : "";
-      if (r.code === 0) return `🟢 **${h.name}** ${where}${note}\n-# ${oneLine(summarizeStatus(r.stdout), 200)} · 응답 ${Date.now() - t0}ms`;
-      const why = oneLine((r.stderr || "").split("\n").filter(Boolean).at(-1) || "응답 없음", 160);
-      return `🔴 **${h.name}** ${where}${note}\n-# 접속 실패: ${why}`;
+      if (st.ok) return `🟢 **${h.name}** ${where}${note}\n-# ${st.text} · 응답 ${st.ms}ms`;
+      return `🔴 **${h.name}** ${where}${note}\n-# 접속 실패: ${st.text}`;
     }),
   );
   return `${me}\n\n${rows.join("\n")}\n-# 기기에 일을 시키려면 그냥 말로 하세요. 예: \`${hosts[0].name}에 htop 설치해줘\``;
@@ -2413,7 +2542,7 @@ const HELP_TEXT = `**명령어**
 \`!review 작업\` 오너 작업 → 리뷰어 검토 → (필요 시) 중재자 판정
 \`!schedule [매일|평일|주말|월,수,금] HH:MM 작업\` 예약 · \`!schedule list\` · \`!schedule del 번호\`
 \`!context\` 컨텍스트 상태 · \`!compact [남길 내용] [--show]\` 요약 후 새 세션
-\`!usage\` 사용량 · \`!status\` 상태 · \`!system\` PC 상태 · \`!security\` 보안 점검 · \`!cancel\` 중단
+\`!usage\` 사용량 · \`!status\` 상태 · \`!system\` PC 상태 · \`!security\` 봇 보안 점검 · \`!audit\` 기기 보안 점검 · \`!cancel\` 중단
 \`!reset\` 세션 초기화 · \`!reset all\` 중재 내용까지 초기화
 **첨부** 이미지를 보내면 Claude가 열어 봐요${REMOTE ? "\n**다른 기기** `!hosts` 목록과 상태 · `!host add 이름 사용자@주소` 등록 · `!host del 이름` 삭제 · 일은 말로 시키면 돼요 (명령마다 승인)" : ""}${TOTP_SECRET ? `\n**잠금** \`!unlock 인증앱코드\` 풀기 (${UNLOCK_HOURS}시간) · \`!lock\` 바로 잠그기` : ""}
 **작업 중** 지금 하는 일을 상태 메시지로 보여주고, 끝나면 지워요${PROGRESS && PROGRESS_REPORT_SEC ? ` · 길어지면 ${fmtElapsed(PROGRESS_REPORT_SEC * 1000)}마다 작업 진행 상황을 올려요` : ""}${APPROVALS ? "\n**승인** 허용 목록에 없는 명령은 [허용] [거부] 버튼으로 물어봐요" : ""}`;
@@ -2453,6 +2582,25 @@ function statusText(cid) {
   );
 }
 
+/** 웹 대시보드를 연다. 열지 못해도 봇은 계속 돌아간다. */
+export function startWeb({ host = WEB_HOST, port = WEB_PORT } = {}) {
+  const web = createWeb({
+    gate: unlockGate,
+    getState: () => webState(),
+    lock: (ip) => lockNow(`웹 ip=${ip}`),
+    refresh: () => refreshAll(),
+    host,
+    port,
+    log,
+  });
+  web.server.on("error", (e) => log.error(`웹 대시보드를 열지 못했습니다 (${host}:${port}): ${e?.message}`));
+  web.server.listen(port, host, () => {
+    log.info(`웹 대시보드: http://${host}:${web.server.address().port}  (인증 앱 코드로 로그인, 보기 전용)`);
+    refreshAll({ force: true }).catch((e) => log.warn(`첫 점검 실패: ${e?.message}`));
+  });
+  return web;
+}
+
 /** 봇을 켰을 때 터미널에 보여주는 설정 요약. 비밀값은 넣지 않는다. */
 export function settingsSummary() {
   const onOff = (v) => (v ? "켬" : "끔");
@@ -2463,6 +2611,7 @@ export function settingsSummary() {
     `  알림             상태 표시 ${onOff(PROGRESS)} · 작업 진행 상황 ${PROGRESS && PROGRESS_REPORT_SEC ? `${PROGRESS_REPORT_SEC}초마다` : "끔"} · 역할별 이름 ${onOff(PERSONAS)}`,
     `  검토             ${REVIEW_MODE} (중재자 ${ARBITER_MODE})`,
     `  보안             코드 잠금 ${onOff(!!TOTP_SECRET)} · 채팅 승인 ${onOff(APPROVALS)} · 다른 기기 관리 ${onOff(REMOTE)} · 샌드박스 ${onOff(SANDBOX)}`,
+    `  웹 대시보드      ${WEB ? `http://${WEB_HOST}:${WEB_PORT}` : "끔"}`,
     ...(TOTP_SECRET ? [] : ["  ⚠ 코드 잠금이 꺼져 있어요. 디스코드 계정이 도용되면 그 사람이 봇을 쓸 수 있습니다."]),
     "  설정 바꾸기: npm run setup    설명과 함께 보기: npm run setup -- --show",
     "  끄려면 Ctrl+C",
@@ -2512,6 +2661,7 @@ export function securityReport(now = Date.now()) {
       [alerts.unlockFail, "잠금 해제 실패"],
       [alerts.lockedRequest, "잠긴 상태에서 온 요청"],
       [alerts.approvalFail, "승인 버튼·코드 거부"],
+      [alerts.webFail, "웹 로그인 실패"],
     ];
     const hit = items.filter(([n]) => n > 0);
     lines.push(
@@ -2597,6 +2747,14 @@ export async function handleMessage(msg) {
   if (text === "!status") return msg.reply(statusText(cid));
   if (text === "!system") return msg.reply(await systemReport());
   if (text === "!security") return msg.reply(securityReport());
+  if (text === "!audit" || text.startsWith("!audit ")) {
+    const stop = msg.typing();
+    try {
+      return await msg.reply(await auditReport(text.slice("!audit".length)));
+    } finally {
+      stop();
+    }
+  }
   if (text === "!hosts" || text === "!host" || text.startsWith("!host ")) {
     const arg = text === "!hosts" ? "" : text.slice("!host".length).trim();
     if (arg && arg !== "list") return msg.reply(handleHostCmd(msg.authorId, arg));
@@ -3000,6 +3158,7 @@ async function start() {
     );
     log.info(`스케줄러 시작 (${TIMEZONE})`);
     console.log(settingsSummary());
+    if (WEB) startWeb();
     setInterval(() => {
       const batch = Symbol("batch"); // 같은 시각에 걸린 예약들은 한 묶음으로 차례로 실행
       for (const s of dueSchedules()) {

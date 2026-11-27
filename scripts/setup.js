@@ -111,6 +111,8 @@ export const ITEMS = [
   ["보안", "UNLOCK_HOURS", "코드를 한 번 넣으면 풀려 있는 시간"],
   ["보안", "APPROVALS", "허용 목록에 없는 명령을 디스코드 버튼으로 허용·거부 (켜면 '허용' 한 번에 작업 폴더 밖 명령도 실행됨)"],
   ["보안", "REMOTE", "등록한 다른 기기(우분투 데스크탑 등)에 ssh로 접속해 작업. 코드 잠금과 채팅 승인이 함께 필요"],
+  ["보안", "WEB", "웹 대시보드. 기기 상태와 보안 점검 결과를 브라우저로 봄 (보기 전용, 인증 앱 코드로 로그인)"],
+  ["보안", "WEB_HOST", "웹을 여는 주소. 127.0.0.1(이 PC에서만) 또는 이 PC의 Tailscale 주소(100.x.x.x)"],
   ["보안", "SANDBOX", "셸 명령을 가둬서 ssh 키·브라우저 프로필을 못 읽게 함 (macOS·Linux·WSL2)"],
 ];
 
@@ -316,6 +318,15 @@ export async function runWizard(io, current, defaults, { botDir = BOT_DIR, home 
       updates.REMOTE = "false";
     }
 
+    say("\n  웹 대시보드: 기기 상태와 보안 점검 결과를 브라우저로 봐요. 보기와 '봇 잠그기'만 되고, 명령은 내릴 수 없어요.");
+    if (totpOn) {
+      say("  인증 앱 코드로 로그인하고, 이 PC(http://127.0.0.1:8787)에서만 열려요. 휴대폰에서 보려면 나중에 WEB_HOST를 이 PC의 Tailscale 주소로 바꾸세요.");
+      updates.WEB = String(await askYesNo("  웹 대시보드를 켤까요?", onOff("WEB", false)));
+    } else {
+      say("  로그인에 인증 앱 코드를 쓰기 때문에, 코드 잠금이 꺼져 있으면 켤 수 없어요. 지금은 꺼 둡니다.");
+      updates.WEB = "false";
+    }
+
     // 요약
     say("\n─────────────────────────────────────");
     say("이렇게 저장할게요:");
@@ -330,6 +341,7 @@ export async function runWizard(io, current, defaults, { botDir = BOT_DIR, home 
     row("인증 앱 코드 잠금", totpOn ? "켬" : "끔  ← 켜길 권해요");
     row("채팅 승인", yes(val("APPROVALS")) ? "켬" : "끔");
     row("다른 기기 관리", yes(val("REMOTE")) ? "켬" : "끔");
+    row("웹 대시보드", yes(val("WEB")) ? `켬 (http://${val("WEB_HOST") || "127.0.0.1"}:${val("WEB_PORT") || "8787"})` : "끔");
     if (platform === "win32") say("  (윈도우에서는 .env 파일 권한을 자동으로 좁히지 못해요. 이 PC의 계정을 다른 사람과 같이 쓰지 마세요.)");
     if (!(await askYesNo("\n저장할까요?", true))) {
       say("저장하지 않았어요. 아무것도 바뀌지 않았습니다.");
@@ -386,6 +398,7 @@ async function main() {
     io.say("  1) npm start        봇 실행. '로그인: 봇이름'이 보이면 성공이에요.");
     io.say("  2) 디스코드에서 봇에게 DM으로 !help");
     if (updates.TOTP_SECRET || current.TOTP_SECRET) io.say("  3) !unlock 123456    인증 앱 코드로 잠금 풀기");
+    if (yes(updates.WEB)) io.say(`  ·  웹 대시보드: 봇을 켠 뒤 브라우저에서 http://${current.WEB_HOST || "127.0.0.1"}:${current.WEB_PORT || "8787"}`);
     if (yes(updates.REMOTE)) io.say("  4) !host add 이름 사용자@주소    관리할 기기 등록 (먼저 docs/remote-access.md의 ssh 키 등록을 하세요)");
     io.say("\n지금 설정 보기: npm run setup -- --show    다시 바꾸기: npm run setup");
   } finally {
