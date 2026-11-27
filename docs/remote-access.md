@@ -151,6 +151,77 @@ Set-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -RemoteAddress 100.64.0.0/10
 
 ---
 
+## 봇이 다른 기기에 접속하게 하기 (`REMOTE=on`)
+
+봇의 "다른 기기 관리하기" 기능을 쓰려면, **봇이 돌아가는 PC**에서 **관리할 기기**로 비밀번호 없이 ssh 접속이 되어야 합니다. 아래는 두 기기 모두 우분투 데스크탑일 때의 순서입니다.
+
+### 관리할 기기에서 (한 번)
+
+```bash
+sudo apt update
+sudo apt install -y openssh-server
+sudo systemctl enable --now ssh
+```
+
+Tailscale도 설치해 로그인해 두고, 그 기기의 Tailscale 주소(`100.x.x.x`)를 확인합니다 (`tailscale ip -4`). 공유기에서 22번 포트를 밖으로 열지 마세요.
+
+### 봇이 돌아가는 PC에서 (기기마다 한 번)
+
+봇을 실행하는 사용자 계정으로 진행합니다.
+
+```bash
+# 1. 키가 없으면 만들기 (암호는 비워 둠. 봇은 암호를 입력할 수 없습니다)
+ssh-keygen -t ed25519
+
+# 2. 관리할 기기에 내 공개 키 등록 (이때 그 기기의 비밀번호를 한 번 입력)
+ssh-copy-id 사용자@100.x.x.x
+
+# 3. 한 번 직접 접속해서 기기 확인 질문에 yes (봇은 처음 보는 기기에 접속하지 않습니다)
+ssh 사용자@100.x.x.x 'hostname'
+```
+
+3번이 비밀번호를 묻지 않고 기기 이름을 보여주면 준비가 끝난 것입니다. 디스코드에서 등록하고 확인합니다.
+
+```
+!host add 작업PC 사용자@100.x.x.x 우분투 작업용
+!hosts
+```
+
+### 관리자 권한(sudo)이 필요한 일
+
+봇은 비밀번호를 입력할 수 없어서 `sudo -n`으로 실행합니다. 프로그램 설치처럼 관리자 권한이 필요한 일을 시키려면, 관리할 기기에서 그 사용자가 비밀번호 없이 sudo를 쓸 수 있어야 합니다.
+
+```bash
+# 관리할 기기에서. 사용자 이름을 본인 것으로 바꾸세요.
+echo '사용자 ALL=(ALL) NOPASSWD: /usr/bin/apt-get, /usr/bin/systemctl' | sudo tee /etc/sudoers.d/claude-bot
+sudo chmod 440 /etc/sudoers.d/claude-bot
+sudo visudo -c    # 문법 검사. 'parsed OK'가 나와야 합니다
+```
+
+**이 설정의 위험을 알고 하세요.** `apt-get`과 `systemctl`을 비밀번호 없이 쓸 수 있다는 것은 사실상 그 기기의 관리자 권한을 주는 것입니다. 봇에서 명령마다 승인을 받기는 하지만, 그 기기에 다른 경로로 들어온 사람도 같은 권한을 쓰게 됩니다. 꼭 필요한 명령만 적고, 필요 없어지면 `/etc/sudoers.d/claude-bot` 파일을 지우세요. 이 설정을 하지 않으면 봇은 관리자 권한이 필요한 일에서 "비밀번호가 필요해 실패했다"고 보고하고 멈춥니다.
+
+### 더 안전하게: 봇 전용 계정
+
+관리할 기기에 봇만 쓰는 계정을 따로 만들면, 봇이 뚫려도 내 개인 파일에는 닿지 못합니다.
+
+```bash
+# 관리할 기기에서
+sudo adduser --disabled-password --gecos "" claudebot
+```
+
+그다음 봇이 돌아가는 PC의 공개 키(`~/.ssh/id_ed25519.pub`의 내용)를 그 기기의 `/home/claudebot/.ssh/authorized_keys`에 넣고, `!host add 작업PC claudebot@100.x.x.x`로 등록합니다. 위의 sudoers 줄도 `claudebot`으로 적습니다.
+
+봇이 돌아가는 PC에서도 같은 방식으로 봇 전용 계정을 만들어 그 계정으로 봇을 실행할 수 있습니다. 이때는 그 계정에서 Claude Code 로그인과 `ssh-keygen`을 다시 해야 합니다.
+
+### 접속이 안 될 때
+
+| `!hosts`에 나오는 말 | 원인과 해결 |
+|---|---|
+| `Permission denied (publickey,password)` | 키가 등록되지 않음. 위 2번(`ssh-copy-id`)을 다시 하세요. |
+| `Host key verification failed` | 한 번도 직접 접속한 적이 없음. 위 3번을 하세요. |
+| `Connection timed out` | 기기가 꺼져 있거나 Tailscale이 끊김. 그 기기에서 `tailscale status`를 확인하세요. |
+| `Connection refused` | ssh 서버가 꺼져 있음. 그 기기에서 `sudo systemctl enable --now ssh` |
+
 ## 3. RustDesk (화면 원격 조작)
 
 <details>

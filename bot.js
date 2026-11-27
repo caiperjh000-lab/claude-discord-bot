@@ -33,6 +33,8 @@
  *   !usage                          → 오늘·이번 주 사용량
  *   !system                         → PC의 CPU·메모리·디스크 상태
  *   !security                       → 켜져 있는 보호 장치와 최근 수상한 시도 점검
+ *   !hosts                          → 내가 돌아가는 곳과 등록한 기기들의 상태 (REMOTE=on일 때)
+ *   !host add 이름 사용자@주소      → 관리할 기기 등록 · !host del 이름 → 삭제
  *
  * 작업 중
  *   상태 메시지                     → 지금 쓰는 도구를 보여줌 (PROGRESS)
@@ -55,6 +57,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   UnlockGate, base32Decode, countAlerts, isLooseFile, redactSecrets, sandboxSettings, tightenFiles, workingDirProblems,
 } from "./security.js";
+import {
+  STATUS_COMMAND, checkSsh, hostNameProblem, mentionsRemote, parseTarget, remoteGuide, remoteRisks, selfInfo, summarizeStatus,
+  targetOf,
+} from "./remote.js";
 
 // .env 읽기 (이미 설정된 환경변수는 덮어쓰지 않음)
 try {
@@ -304,6 +310,11 @@ const SANDBOX_ALLOWED_DOMAINS = str("SANDBOX_ALLOWED_DOMAINS").split(",").map((s
 const SANDBOX_DENY_READ = str("SANDBOX_DENY_READ").split(",").map((s) => s.trim()).filter(Boolean);
 // 작업 폴더가 위험한 곳이어도 시작하려면 true (권장하지 않음)
 const ALLOW_RISKY_WORKING_DIR = bool("ALLOW_RISKY_WORKING_DIR", false);
+// 원격 기기 관리: 등록한 다른 기기(우분투 등)에 ssh로 접속해 작업 (on | off, 기본 off)
+// 켜면 디스코드 계정 하나로 등록한 모든 기기를 조작할 수 있게 되므로,
+// 인증 앱 코드 잠금과 채팅 승인이 함께 켜져 있어야만 켤 수 있다.
+const REMOTE = bool("REMOTE", false);
+const REMOTE_MAX_HOSTS = 20;
 
 const BOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const unlockGate = new UnlockGate({ secret: TOTP_SECRET, unlockMs: UNLOCK_HOURS * 3600_000 });
@@ -319,6 +330,7 @@ const R = (t) => {
 const STATE_DIR = path.resolve(expandHome(str("STATE_DIR", ".")));
 const SESSIONS_FILE = path.join(STATE_DIR, "sessions.json");
 const SCHEDULES_FILE = path.join(STATE_DIR, "schedules.json");
+const HOSTS_FILE = path.join(STATE_DIR, "hosts.json");
 const USAGE_FILE = path.join(STATE_DIR, "usage.json");
 const LOG_FILE = path.join(STATE_DIR, "audit.log");
 
@@ -355,6 +367,18 @@ if (PERSONAS) {
 if (PROGRESS_REPORT_SEC !== 0 && PROGRESS_REPORT_SEC < 30) fail("PROGRESS_REPORT_SEC는 0(끔) 또는 30 이상이어야 합니다.");
 if (!["skip", "queue"].includes(SCHEDULE_OVERLAP)) {
   fail(`SCHEDULE_OVERLAP '${SCHEDULE_OVERLAP}'는 쓸 수 없습니다. skip 또는 queue를 쓰세요.`);
+}
+if (REMOTE) {
+  if (!TOTP_SECRET) {
+    fail("REMOTE=on은 인증 앱 코드 잠금(TOTP_SECRET)이 있어야 켤 수 있습니다. 디스코드 계정이 도용됐을 때 등록한 기기 전부가 위험해지기 때문입니다. npm run totp-setup 으로 먼저 만드세요.");
+  }
+  if (!APPROVALS) fail("REMOTE=on은 채팅 승인(APPROVALS=on)이 있어야 켤 수 있습니다. 다른 기기에서 실행하는 명령은 하나하나 승인을 받습니다.");
+  if (SANDBOX) fail("REMOTE=on과 SANDBOX=true는 함께 쓸 수 없습니다. 샌드박스가 ssh 키와 네트워크를 막기 때문입니다.");
+  const open = splitTools(ALLOWED_TOOLS).filter((t) => t === "Bash" || /^Bash\(\s*(ssh|scp|sftp|rsync|mosh|telnet)\b/.test(t));
+  if (open.length) {
+    fail(`REMOTE=on일 때는 ALLOWED_TOOLS에 ${open.join(", ")}을(를) 둘 수 없습니다. 다른 기기에 접속하는 명령은 승인을 거쳐야 하는데, 허용 목록에 있으면 묻지 않고 실행됩니다.`);
+  }
+  console.warn("[주의] REMOTE=on: 등록한 기기에서 실행하는 명령도 디스코드에서 '허용'을 누르면 실행됩니다. 꼭 필요한 기기만 등록하세요.");
 }
 if (APPROVALS) {
   if (APPROVAL_TIMEOUT_SEC < 10) fail("APPROVAL_TIMEOUT_SEC는 10 이상이어야 합니다.");
@@ -458,7 +482,7 @@ const ENV_FILE = path.join(BOT_DIR, ".env");
 {
   const fixed = tightenFiles([
     ENV_FILE,
-    ...["sessions.json", "schedules.json", "usage.json", "audit.log"].map((f) => path.join(STATE_DIR, f)),
+    ...["sessions.json", "schedules.json", "hosts.json", "usage.json", "audit.log"].map((f) => path.join(STATE_DIR, f)),
   ]);
   if (fixed.length) {
     console.warn(`[보안] 다른 사용자가 읽을 수 있던 파일의 권한을 '나만 읽기'로 좁혔습니다: ${fixed.map((f) => path.basename(f)).join(", ")}`);
@@ -503,6 +527,17 @@ for (const [k, v] of Object.entries(sessions)) {
   if (typeof v === "string") sessions[k] = { id: v, runs: 0 };
 }
 export const schedules = loadJson(SCHEDULES_FILE, []);
+// hosts = [{ name, user, addr, port, note, added_by }] 사용자가 등록한 다른 기기.
+// 파일을 손으로 고쳤을 수 있으니, 읽을 때도 등록할 때와 같은 검사를 거친 것만 쓴다.
+export const hosts = (Array.isArray(loadJson(HOSTS_FILE, [])) ? loadJson(HOSTS_FILE, []) : []).filter((h) => {
+  const t = parseTarget(`${h?.user}@${h?.addr}:${h?.port}`);
+  const good = h && !hostNameProblem(h.name) && !t.error;
+  if (!good) console.warn(`[경고] hosts.json의 잘못된 항목을 건너뜁니다: ${JSON.stringify(h).slice(0, 100)}`);
+  return good;
+});
+const SELF = selfInfo();
+/** 오너의 시스템 프롬프트 끝에 붙이는 지침 (보고 방식 + 원격 기기). 기기를 등록·삭제하면 달라진다. */
+const guideText = () => REPORT_GUIDE_TEXT + (REMOTE ? remoteGuide(hosts, SELF) : "");
 export const usage = loadJson(USAGE_FILE, {}); // 날짜 → 합계
 export const running = new Map(); // 채널 ID → 실행 중인 프로세스
 export const cancelled = new Set();
@@ -910,8 +945,26 @@ export function approvalText(tool, input = {}, timeoutSec = APPROVAL_TIMEOUT_SEC
  * 물어볼 수 없거나, 응답이 없거나, 오류가 나면 항상 거부한다.
  */
 async function askApproval(cid, ui, tool, input, outer) {
-  const text = approvalText(tool, input);
+  let text = approvalText(tool, input);
   const brief = oneLine(tool === "Bash" ? input?.command : JSON.stringify(input ?? {}), 300);
+  // 다른 기기에 접속하는 명령은 '등록한 기기에, 정해진 꼴로' 가는 것만 사용자에게 묻는다.
+  // 그렇지 않으면 묻지 않고 거부한다 (사용자가 복잡한 명령을 읽고 잘못 허용하는 일을 막는다).
+  // ssh를 다른 명령 뒤에 숨긴 꼴(sudo ssh, cd x && ssh, bash -c 'ssh …')도 원격 명령으로 보고 같은 검사를 한다.
+  if (REMOTE && tool === "Bash" && mentionsRemote(input?.command)) {
+    const r = checkSsh(input.command, hosts);
+    if (!r.ok) {
+      log.warn(`원격 명령 자동 거부: channel=${cid} ${r.reason} | ${brief}`);
+      return { allow: false, message: `거부되었습니다: ${r.reason}. 우회하지 말고, 필요하면 사용자에게 알리세요.` };
+    }
+    if (text) {
+      text = text
+        .replace(/^.*\n/, `🖥️ **원격 명령 승인 요청** · ${r.host.name} (\`${targetOf(r.host)}\`)\n`)
+        .replace("허용하면 이 PC에서 위 내용이 그대로 실행돼요.", `허용하면 '${r.host.name}'에서 위 명령이 그대로 실행돼요.`);
+      const risks = remoteRisks(r.remote);
+      if (SELF.addrs.includes(r.host.addr)) risks.unshift("이 봇이 돌아가는 기기 자신이에요");
+      if (risks.length) text += `\n⚠️ **주의**: ${risks.join(" · ")}`;
+    }
+  }
   if (!text) {
     log.warn(`승인 요청 자동 거부(너무 김): channel=${cid} tool=${tool} ${brief}`);
     return {
@@ -1021,13 +1074,18 @@ export async function runClaude(cid, prompt, opts = {}) {
   if (allow.length) args.push("--allowedTools", allow.join(","));
   if (minimal) {
     // 적힌 도구만 불러오고, MCP 서버와 브라우저(Chrome) 도구는 불러오지 않음
-    args.push("--tools", baseTools(tools), "--strict-mcp-config", "--no-chrome");
+    // 채팅 승인을 켰으면 오너에게는 셸 도구도 불러온다. 허용 목록에 셸 명령이 하나도 없어도
+    // 명령을 시도할 수 있어야 승인 요청이 가기 때문이다 (승인 없이는 실행되지 않는다).
+    // 요약 실행도 오너와 같은 도구 목록을 써야 캐시가 유지된다.
+    const ownerLike = role === "work" || role === "schedule" || role === "summary";
+    const load = baseTools(APPROVALS && ownerLike ? `${tools},Bash` : tools);
+    args.push("--tools", load, "--strict-mcp-config", "--no-chrome");
   }
   const deny = [disallowed, DENY_RULES].filter(Boolean).join(",");
   if (deny) args.push("--disallowedTools", deny);
   // 보고 지침은 시스템 프롬프트 끝에 붙인다. 같은 세션의 모든 호출(요약 포함)에 똑같이 붙여야
   // 프롬프트 캐시가 유지된다. 리뷰어·중재자는 정해진 답변 형식이 있으므로 붙이지 않는다.
-  if (guide) args.push("--append-system-prompt", REPORT_GUIDE_TEXT);
+  if (guide) args.push("--append-system-prompt", guideText());
   if (model) args.push("--model", model);
   if (sess.id) args.push("--resume", sess.id);
   // 셸 명령을 샌드박스 안에서만 실행 (봇 폴더·로그인 정보는 읽기 금지, 네트워크는 허용한 곳만)
@@ -2013,6 +2071,70 @@ export function dueSchedules(date = new Date()) {
   return due;
 }
 
+const REMOTE_OFF_TEXT =
+  "원격 기기 관리가 꺼져 있어요. 켜려면 `.env`에 `REMOTE=on`을 넣으세요. 인증 앱 코드 잠금(`TOTP_SECRET`)과 채팅 승인(`APPROVALS=on`)이 함께 켜져 있어야 해요. 자세한 내용은 README의 \"다른 기기 관리하기\"를 보세요.";
+
+/** !host add|del 처리. 답장할 문자열을 돌려준다. */
+export function handleHostCmd(authorId, arg) {
+  if (!REMOTE) return REMOTE_OFF_TEXT;
+  const [sub, name, target, ...noteWords] = arg.split(/\s+/);
+  const usage =
+    "사용법\n`!host add 이름 사용자@주소[:포트] [설명]` 등록 (예: `!host add 작업PC me@100.101.102.103 우분투 작업용`)\n`!host del 이름` 삭제\n`!hosts` 목록과 상태";
+  if (sub === "add") {
+    if (!name || !target) return usage;
+    const bad = hostNameProblem(name);
+    if (bad) return bad;
+    const t = parseTarget(target);
+    if (t.error) return t.error;
+    if (hosts.some((h) => h.name === name)) return `\`${name}\`은(는) 이미 있어요. 바꾸려면 먼저 \`!host del ${name}\` 하세요.`;
+    if (hosts.some((h) => h.user === t.user && h.addr === t.addr)) return "같은 사용자와 주소의 기기가 이미 등록돼 있어요.";
+    if (hosts.length >= REMOTE_MAX_HOSTS) return `기기는 ${REMOTE_MAX_HOSTS}대까지 등록할 수 있어요.`;
+    const note = noteWords.join(" ").replace(/[\`\n]/g, " ").slice(0, 60);
+    hosts.push({ name, ...t, note, added_by: authorId });
+    saveJson(HOSTS_FILE, hosts);
+    log.info(`기기 등록: ${name} ${t.user}@${t.addr}:${t.port} by=${authorId}`);
+    return (
+      `🖥️ \`${name}\` (\`${t.user}@${t.addr}${t.port !== 22 ? `:${t.port}` : ""}\`)을(를) 등록했어요.\n` +
+      "봇이 접속하려면 이 봇이 돌아가는 PC의 ssh 키가 그 기기에 등록돼 있어야 해요. `!hosts`로 접속이 되는지 확인해 보세요.\n" +
+      "-# 기기를 등록·삭제하면 Claude에게 알려주는 내용이 바뀌어서, 이어지던 대화는 다음 요청 때 한 번 처음부터 다시 읽어요."
+    );
+  }
+  if (sub === "del" || sub === "delete" || sub === "rm") {
+    const i = hosts.findIndex((h) => h.name === name);
+    if (i < 0) return `\`${name || ""}\`(이)라는 기기가 없어요. \`!hosts\`로 확인하세요.`;
+    const [h] = hosts.splice(i, 1);
+    saveJson(HOSTS_FILE, hosts);
+    log.info(`기기 삭제: ${h.name} by=${authorId}`);
+    return `🗑️ \`${h.name}\`을(를) 지웠어요. 이제 봇은 그 기기에 접속하지 않아요.`;
+  }
+  return usage;
+}
+
+/** !hosts: 이 봇이 돌아가는 곳과, 등록한 기기들의 상태를 보여준다 (조회만 하는 정해진 명령을 봇이 직접 실행). */
+export async function hostsReport() {
+  const me = `🏠 **내가 돌아가는 곳** · ${SELF.hostname} (사용자 ${SELF.user}${SELF.addrs.length ? ` · ${SELF.addrs.join(", ")}` : ""})`;
+  if (!REMOTE) return `${me}\n${REMOTE_OFF_TEXT}`;
+  if (!hosts.length) return `${me}\n등록한 기기가 없어요. \`!host add 이름 사용자@주소\`로 등록하세요.`;
+  const rows = await Promise.all(
+    hosts.map(async (h) => {
+      // 셸을 거치지 않고 ssh를 직접 실행한다. 처음 보는 기기(호스트 키를 모르는 기기)에는 접속하지 않는다.
+      const args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", ...(h.port !== 22 ? ["-p", String(h.port)] : []), targetOf(h), STATUS_COMMAND];
+      const t0 = Date.now();
+      const r = await spawnCollect("ssh", args, {
+        cwd: WORKING_DIR,
+        env: process.env,
+        timeoutMs: 20_000,
+      });
+      const where = `\`${targetOf(h)}${h.port !== 22 ? `:${h.port}` : ""}\``;
+      const note = h.note ? ` · ${h.note}` : "";
+      if (r.code === 0) return `🟢 **${h.name}** ${where}${note}\n-# ${oneLine(summarizeStatus(r.stdout), 200)} · 응답 ${Date.now() - t0}ms`;
+      const why = oneLine((r.stderr || "").split("\n").filter(Boolean).at(-1) || "응답 없음", 160);
+      return `🔴 **${h.name}** ${where}${note}\n-# 접속 실패: ${why}`;
+    }),
+  );
+  return `${me}\n\n${rows.join("\n")}\n-# 기기에 일을 시키려면 그냥 말로 하세요. 예: \`${hosts[0].name}에 htop 설치해줘\``;
+}
+
 /** !schedule 명령 처리. 답장할 문자열을 돌려준다. */
 export function handleScheduleCmd(cid, authorId, arg) {
   if (arg === "" || arg === "list") {
@@ -2293,7 +2415,7 @@ const HELP_TEXT = `**명령어**
 \`!context\` 컨텍스트 상태 · \`!compact [남길 내용] [--show]\` 요약 후 새 세션
 \`!usage\` 사용량 · \`!status\` 상태 · \`!system\` PC 상태 · \`!security\` 보안 점검 · \`!cancel\` 중단
 \`!reset\` 세션 초기화 · \`!reset all\` 중재 내용까지 초기화
-**첨부** 이미지를 보내면 Claude가 열어 봐요${TOTP_SECRET ? `\n**잠금** \`!unlock 인증앱코드\` 풀기 (${UNLOCK_HOURS}시간) · \`!lock\` 바로 잠그기` : ""}
+**첨부** 이미지를 보내면 Claude가 열어 봐요${REMOTE ? "\n**다른 기기** `!hosts` 목록과 상태 · `!host add 이름 사용자@주소` 등록 · `!host del 이름` 삭제 · 일은 말로 시키면 돼요 (명령마다 승인)" : ""}${TOTP_SECRET ? `\n**잠금** \`!unlock 인증앱코드\` 풀기 (${UNLOCK_HOURS}시간) · \`!lock\` 바로 잠그기` : ""}
 **작업 중** 지금 하는 일을 상태 메시지로 보여주고, 끝나면 지워요${PROGRESS && PROGRESS_REPORT_SEC ? ` · 길어지면 ${fmtElapsed(PROGRESS_REPORT_SEC * 1000)}마다 작업 진행 상황을 올려요` : ""}${APPROVALS ? "\n**승인** 허용 목록에 없는 명령은 [허용] [거부] 버튼으로 물어봐요" : ""}`;
 
 /** 디스코드 글자 수 제한에 맞게 나눈다. 이모지 같은 2칸짜리 문자는 쪼개지 않는다. */
@@ -2356,6 +2478,9 @@ export function securityReport(now = Date.now()) {
       : loose === null
         ? "➖ .env 파일 권한: 윈도우에서는 확인하지 않음. 이 PC의 계정을 다른 사람과 같이 쓰지 마세요."
         : ok(!loose, ".env 파일 권한: 나만 읽을 수 있음", ".env 파일 권한: 다른 사용자도 읽을 수 있음. `chmod 600 .env`를 실행하세요."),
+    REMOTE
+      ? `⚠️ 원격 기기 관리: 켜짐 (${hosts.length}대 등록). 명령마다 승인을 받지만, '허용'을 누르면 그 기기에서 실행돼요. 꼭 필요한 기기만 등록하세요.`
+      : "✅ 원격 기기 관리: 꺼짐",
     ok(ALLOWED_USER_IDS.size === 1, "허용된 사용자: 1명", `허용된 사용자: ${ALLOWED_USER_IDS.size}명. 그중 한 계정만 도용돼도 봇을 쓸 수 있어요.`),
   ];
   let alerts = null;
@@ -2455,6 +2580,16 @@ export async function handleMessage(msg) {
   if (text === "!status") return msg.reply(statusText(cid));
   if (text === "!system") return msg.reply(await systemReport());
   if (text === "!security") return msg.reply(securityReport());
+  if (text === "!hosts" || text === "!host" || text.startsWith("!host ")) {
+    const arg = text === "!hosts" ? "" : text.slice("!host".length).trim();
+    if (arg && arg !== "list") return msg.reply(handleHostCmd(msg.authorId, arg));
+    const stop = msg.typing();
+    try {
+      return await msg.reply(await hostsReport());
+    } finally {
+      stop();
+    }
+  }
   if (text === "!schedule" || text.startsWith("!schedule ")) {
     return msg.reply(handleScheduleCmd(cid, msg.authorId, text.slice("!schedule".length).trim()));
   }
