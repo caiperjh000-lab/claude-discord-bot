@@ -18,6 +18,7 @@ fs.writeFileSync(
   `#!/usr/bin/env node
 const fs = require("fs");
 fs.writeFileSync(${JSON.stringify(path.join(tmp, "child-env.json"))}, JSON.stringify(process.env));
+fs.writeFileSync(${JSON.stringify(path.join(tmp, "child-args.json"))}, JSON.stringify(process.argv.slice(2)));
 const p = fs.readFileSync(0, "utf8");
 if (p.includes("HANG")) setTimeout(() => {}, 60000);
 else console.log(JSON.stringify({ result: "ok", session_id: "s", num_turns: 1, usage: {} }));
@@ -33,11 +34,13 @@ Object.assign(process.env, {
   WORKING_DIR: WS,
   TOTP_SECRET: SECRET,
   ATTACH_KEEP_HOURS: "1",
+  DENY_RULES: "Read(./secrets/**)",
 });
 const bot = await import("../bot.js");
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32)]);
 let step = 0;
-const code = () => totpAt(SECRET, totpCounter() + (step++ % 2 ? 1 : 0)); // 같은 코드를 두 번 쓰지 않게
+const base = totpCounter();
+const code = () => totpAt(SECRET, base - 1 + step++); // 쓸 수 있는 코드는 앞뒤 30초까지 세 개. 한 번 쓴 것과 그 이전 것은 다시 못 쓴다
 
 async function say(text, { attachments = [], cid = "c1" } = {}) {
   const out = [];
@@ -127,4 +130,41 @@ test("사용자가 보낸 글로는 '수상한 시도' 숫자를 부풀릴 수 �
   ];
   assert.deepEqual(countAlerts(lines, now - 3600_000).stranger, 1);
   assert.deepEqual(countAlerts(lines, now - 3600_000).unlockFail, 0);
+});
+
+test("기본 금지 규칙은 설정과 상관없이 항상 적용된다", async () => {
+  await say("!unlock " + code());
+  await say("안녕");
+  const args = JSON.parse(fs.readFileSync(path.join(tmp, "child-args.json"), "utf8"));
+  const deny = args[args.indexOf("--disallowedTools") + 1];
+  for (const rule of ["Read(./.env)", "Read(./**/.env)", "Edit(./**/.env)", "Read(./**/.env.local)", "Read(./**/*.pem)", "Read(./**/id_ed25519)", "Read(./.git-credentials)", "Read(./**/.npmrc)"]) {
+    assert.ok(deny.split(",").includes(rule), rule);
+  }
+  assert.ok(deny.split(",").includes("Read(./secrets/**)"), "직접 적은 규칙은 더해짐");
+});
+
+test("!lock으로 잠그면 예약 작업도 멈추고, 풀면 다시 돈다 (껐다 켜도 유지되게 파일에 남김)", async () => {
+  assert.match(await say("!schedule 매일 09:00 테스트 돌려줘"), /예약했어요/);
+  const sent = [];
+  const sched = { id: 99, channel_id: "c9", prompt: "예약 작업" };
+  assert.equal(await bot.runScheduled(sched, async (t) => sent.push(t)), true, "잠그기 전에는 실행");
+  assert.match(await say("!lock"), /예약 작업도 다시 풀 때까지 실행하지 않아요/);
+  assert.equal(bot.areSchedulesPaused(), true);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(tmp, "state", "lock.json"), "utf8")).schedules_paused, true);
+  const n = sent.length;
+  assert.equal(await bot.runScheduled(sched, async (t) => sent.push(t)), false, "잠근 뒤에는 실행하지 않음");
+  assert.equal(sent.length, n, "채널에 아무것도 올리지 않음");
+  const r = await say("!unlock " + code());
+  assert.match(r, /풀었어요/);
+  assert.match(r, /멈춰 있던 예약 작업 1개가 다시 실행돼요.*!schedule list/s);
+  assert.equal(bot.areSchedulesPaused(), false);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(tmp, "state", "lock.json"), "utf8")).schedules_paused, false);
+  assert.equal(await bot.runScheduled(sched, async (t) => sent.push(t)), true);
+});
+
+test("예약은 정해진 개수까지만 만들 수 있다", () => {
+  let last = "";
+  for (let i = 0; i < 60; i++) last = bot.handleScheduleCmd("c1", "1", `매일 0${i % 10}:00 작업 ${i}`);
+  assert.match(last, /50개까지만/);
+  assert.equal(bot.schedules.length, 50);
 });

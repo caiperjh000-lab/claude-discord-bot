@@ -5,6 +5,8 @@ node_modules/
 sessions.json
 schedules.json
 hosts.json
+lock.json
+audit.log.1
 usage.json
 audit.log
 *.tmp

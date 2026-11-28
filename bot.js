@@ -178,7 +178,12 @@ const READONLY_DENY = WRITE_TOOLS.join(",");
 const FILE_TOOLS = new Set(["Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "Glob", "Grep"]);
 
 // 모든 역할에 적용되는 금지 규칙 (비밀 파일 보호)
-const DENY_RULES = str("DENY_RULES", "Read(./.env),Read(./**/.env),Edit(./.env),Edit(./**/.env)");
+// 작업 폴더 안에 있더라도 읽거나 고치지 못하게 할 파일: 설정 파일의 비밀값, 개인 키, 저장된 로그인 정보
+export const DEFAULT_DENY_RULES = [".env", ".env.local", ".env.production", ".env.development", "*.pem", "id_rsa", "id_ed25519", ".git-credentials", ".npmrc", ".netrc"]
+  .flatMap((f) => [`Read(./${f})`, `Read(./**/${f})`, `Edit(./${f})`, `Edit(./**/${f})`])
+  .join(",");
+// DENY_RULES에 적은 것은 기본 규칙에 '더해서' 적용한다. 설정을 비우거나 잘못 적어도 기본 보호가 꺼지지 않게.
+const DENY_RULES = [...new Set([...splitTools(DEFAULT_DENY_RULES), ...splitTools(str("DENY_RULES"))])].join(",");
 
 /** 쉼표로 나누되 괄호 안의 쉼표는 건드리지 않는다. */
 export function splitTools(tools) {
@@ -491,7 +496,7 @@ const ENV_FILE = path.join(BOT_DIR, ".env");
 {
   const fixed = tightenFiles([
     ENV_FILE,
-    ...["sessions.json", "schedules.json", "hosts.json", "usage.json", "audit.log"].map((f) => path.join(STATE_DIR, f)),
+    ...["sessions.json", "schedules.json", "hosts.json", "usage.json", "lock.json", "audit.log", "audit.log.1"].map((f) => path.join(STATE_DIR, f)),
   ]);
   if (fixed.length) {
     console.warn(`[보안] 다른 사용자가 읽을 수 있던 파일의 권한을 '나만 읽기'로 좁혔습니다: ${fixed.map((f) => path.basename(f)).join(", ")}`);
@@ -499,10 +504,28 @@ const ENV_FILE = path.join(BOT_DIR, ".env");
 }
 
 // ── 로그 ──────────────────────────────────────────────
+const LOG_MAX_BYTES = 5 * 1024 * 1024;
+let logBytes = (() => {
+  try {
+    return fs.statSync(LOG_FILE).size;
+  } catch {
+    return 0;
+  }
+})();
 function writeLog(level, msg) {
   const line = `${new Date().toISOString()} [${level}] ${msg}`;
   (level === "INFO" ? console.log : console.error)(line);
   try {
+    // 로그가 끝없이 커져 디스크를 채우지 않게, 5MB를 넘으면 이전 것을 audit.log.1로 넘긴다 (하나만 보관)
+    logBytes += Buffer.byteLength(line) + 1;
+    if (logBytes > LOG_MAX_BYTES) {
+      try {
+        fs.renameSync(LOG_FILE, `${LOG_FILE}.1`);
+      } catch {
+        /* 넘기지 못하면 그냥 이어서 쓴다 */
+      }
+      logBytes = Buffer.byteLength(line) + 1;
+    }
     fs.appendFileSync(LOG_FILE, line + "\n", { encoding: "utf8", mode: 0o600 });
   } catch {
     /* 로그 기록 실패는 무시 */
@@ -538,6 +561,16 @@ for (const [k, v] of Object.entries(sessions)) {
 export const schedules = loadJson(SCHEDULES_FILE, []);
 // hosts = [{ name, user, addr, port, note, added_by }] 사용자가 등록한 다른 기기.
 // 파일을 손으로 고쳤을 수 있으니, 읽을 때도 등록할 때와 같은 검사를 거친 것만 쓴다.
+// !lock으로 직접 잠그면 예약 작업도 멈춘다. 다시 !unlock 할 때까지 유지하고, 봇을 껐다 켜도 유지한다.
+// (봇을 켰을 때 잠겨 있는 것은 평소 상태이므로 예약 작업은 돈다. '직접 잠갔을 때'만 멈춘다.)
+const LOCK_FILE = path.join(STATE_DIR, "lock.json");
+let schedulesPaused = loadJson(LOCK_FILE, {})?.schedules_paused === true;
+export const areSchedulesPaused = () => schedulesPaused;
+function setSchedulesPaused(v, by = "") {
+  if (schedulesPaused === v) return;
+  schedulesPaused = v;
+  saveJson(LOCK_FILE, { schedules_paused: v, at: new Date().toISOString(), by });
+}
 export const hosts = (Array.isArray(loadJson(HOSTS_FILE, [])) ? loadJson(HOSTS_FILE, []) : []).filter((h) => {
   const t = parseTarget(`${h?.user}@${h?.addr}:${h?.port}`);
   const good = h && !hostNameProblem(h.name) && !t.error;
@@ -2190,6 +2223,7 @@ export async function hostsReport() {
 }
 
 /** !schedule 명령 처리. 답장할 문자열을 돌려준다. */
+const MAX_SCHEDULES = 50; // 예약이 끝없이 쌓여 사용량을 다 쓰지 않게
 export function handleScheduleCmd(cid, authorId, arg) {
   if (arg === "" || arg === "list") {
     const mine = schedules.filter((s) => String(s.channel_id) === cid);
@@ -2212,6 +2246,7 @@ export function handleScheduleCmd(cid, authorId, arg) {
       "예: `!schedule 평일 09:00 테스트 돌리고 실패한 것만 알려줘`"
     );
   }
+  if (schedules.length >= MAX_SCHEDULES) return `예약은 ${MAX_SCHEDULES}개까지만 만들 수 있어요. \`!schedule list\`로 보고 안 쓰는 것을 지워 주세요.`;
   const id = schedules.reduce((m, s) => Math.max(m, s.id), 0) + 1;
   const s = { id, channel_id: cid, days: parsed.days, time: parsed.time, prompt: parsed.prompt, created_by: authorId };
   schedules.push(s);
@@ -2653,8 +2688,11 @@ export async function handleMessage(msg) {
         cancelled.add(c);
         stopProc(child);
       }
-      log.info(`잠금: user=${msg.authorId} (하던 작업 ${stopped}개 중단)`);
-      return msg.reply(`🔒 잠갔어요.${stopped ? ` 하던 작업 ${stopped}개도 멈췄어요.` : ""} 다시 쓰려면 \`!unlock 인증앱코드\`를 보내세요. (이미 등록된 예약 작업은 계속 실행돼요. \`!schedule list\`로 확인하세요)`);
+      setSchedulesPaused(true, msg.authorId); // 예약 작업도 다시 풀 때까지 멈춘다
+      log.info(`잠금: user=${msg.authorId} (하던 작업 ${stopped}개 중단, 예약 작업 멈춤)`);
+      return msg.reply(
+        `🔒 잠갔어요.${stopped ? ` 하던 작업 ${stopped}개도 멈췄어요.` : ""} 예약 작업도 다시 풀 때까지 실행하지 않아요. 다시 쓰려면 \`!unlock 인증앱코드\`를 보내세요.`,
+      );
     }
     if (text === "!unlock" || text.startsWith("!unlock ")) {
       // 코드가 채팅에 남지 않게 지운다 (서버 채널에서만 가능, DM은 디스코드가 허용하지 않음)
@@ -2663,7 +2701,14 @@ export async function handleMessage(msg) {
       const r = unlockGate.unlock(msg.authorId, code);
       if (r.ok) {
         log.info(`잠금 해제: user=${msg.authorId} (${UNLOCK_HOURS}시간)`);
-        return msg.reply(`🔓 ${UNLOCK_HOURS}시간 동안 풀었어요. 다 쓰면 \`!lock\`으로 바로 잠글 수 있어요.`);
+        const wasPaused = schedulesPaused;
+        setSchedulesPaused(false, msg.authorId);
+        return msg.reply(
+          `🔓 ${UNLOCK_HOURS}시간 동안 풀었어요. 다 쓰면 \`!lock\`으로 바로 잠글 수 있어요.` +
+            (wasPaused && schedules.length
+              ? `\n-# 멈춰 있던 예약 작업 ${schedules.length}개가 다시 실행돼요. 본인이 만든 것이 맞는지 \`!schedule list\`로 확인하세요.`
+              : ""),
+        );
       }
       log.warn(`잠금 해제 실패(${r.reason}): user=${msg.authorId} channel=${cid}`);
       if (r.reason === "blocked") {
@@ -2828,6 +2873,11 @@ const schedActive = new Map();
  */
 export async function runScheduled(s, send, typing, { status, sendAs, batch = Symbol("batch") } = {}) {
   const cid = String(s.channel_id);
+  if (schedulesPaused) {
+    // 사용자가 !lock으로 잠가 둔 동안에는 예약 작업을 실행하지 않는다 (채널에 글도 올리지 않음)
+    log.warn(`예약 건너뜀: #${s.id} channel=${cid} (잠금으로 예약 작업이 멈춰 있음)`);
+    return false;
+  }
   const active = schedActive.get(cid);
   if (SCHEDULE_OVERLAP === "skip" && active && active.batch !== batch) {
     log.warn(`예약 건너뜀: #${s.id} channel=${cid} (앞선 예약 #${active.id} 실행 중)`);
