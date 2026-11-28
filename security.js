@@ -312,7 +312,84 @@ export function countAlerts(lines, sinceMs) {
   for (const line of lines) {
     const t = Date.parse(line.slice(0, 24));
     if (!Number.isFinite(t) || t < sinceMs) continue;
+    // 사용자가 보낸 글이 그대로 실린 줄(요청 기록)은 세지 않는다. 글 내용으로 숫자를 부풀릴 수 없게.
+    if (/^\S+ \[INFO\] (요청|예약 실행|완료):/.test(line)) continue;
     for (const [k, re] of kinds) if (re.test(line)) out[k] += 1;
   }
   return out;
+}
+
+// ── 하위 프로세스에 넘기는 환경변수 ──────────────────
+// 봇의 비밀값. 봇이 실행하는 어떤 프로그램(Claude Code, git, ssh 등)에도 넘기지 않는다.
+const SECRET_ENV = ["DISCORD_BOT_TOKEN", "TOTP_SECRET"];
+// 있으면 구독 대신 API로 과금되므로 Claude Code에는 넘기지 않는다.
+const API_ENV = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+
+/** 하위 프로세스에 넘길 환경변수. 비밀값을 뺀 복사본을 돌려준다. */
+export function childEnv(base = process.env, { forClaude = false, extra = {} } = {}) {
+  const env = { ...base };
+  for (const k of Object.keys(env)) {
+    const up = k.toUpperCase(); // 윈도우는 환경변수 이름의 대소문자를 가리지 않는다
+    if (SECRET_ENV.includes(up) || (forClaude && API_ENV.includes(up))) delete env[k];
+  }
+  return { ...env, ...extra };
+}
+
+// ── git을 안전하게 실행하기 ──────────────────────────
+// 작업 폴더의 .git/config에 이런 항목이 있으면, git status·diff만 해도 거기 적힌 프로그램이 실행된다.
+// 작업 폴더는 Claude가 고칠 수 있는 곳이므로, 봇은 이런 설정이 있는 저장소에서는 git을 돌리지 않는다.
+const GIT_EXEC_KEY =
+  /^(core\.(fsmonitor|hookspath|sshcommand|gitproxy|pager|editor|askpass|alternaterefscommand|worktree)|diff\.external|diff\..+\.(command|textconv)|filter\..+\.(clean|smudge|process)|merge\..+\.driver|include\.path|includeif\..+\.path|alias\..+|pager\..+|credential\..*helper|gpg\..*program|uploadpack\.packobjectshook|extensions\.worktreeconfig)$/;
+
+/**
+ * `git config --local --list -z`의 출력에서, 프로그램을 실행시킬 수 있는 항목의 이름들을 돌려준다.
+ * (core.fsmonitor는 true/false면 git에 내장된 기능이라 괜찮다.)
+ */
+export function unsafeGitConfig(listOutput) {
+  const bad = [];
+  for (const entry of String(listOutput ?? "").split("\0")) {
+    if (!entry) continue;
+    const nl = entry.indexOf("\n");
+    const key = (nl < 0 ? entry : entry.slice(0, nl)).toLowerCase();
+    const value = nl < 0 ? "" : entry.slice(nl + 1).trim().toLowerCase();
+    if (!GIT_EXEC_KEY.test(key)) continue;
+    if (key === "core.fsmonitor" && ["true", "false", "0", "1", "yes", "no", "on", "off", ""].includes(value)) continue;
+    bad.push(key);
+  }
+  return [...new Set(bad)];
+}
+
+/** 봇이 git을 돌릴 때 붙이는 옵션과 환경변수: 내 전역 설정·훅·외부 프로그램을 쓰지 않게 한다. */
+export function gitSafety(devNull = os.devNull) {
+  return {
+    args: ["-c", "core.fsmonitor=false", "-c", `core.hooksPath=${devNull}`, "-c", "core.pager=cat", "-c", "protocol.ext.allow=never"],
+    env: {
+      GIT_CONFIG_GLOBAL: devNull, // 내 전역 설정(~/.gitconfig)을 읽지 않음
+      GIT_CONFIG_SYSTEM: devNull,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_OPTIONAL_LOCKS: "0", // 조회만 하므로 인덱스를 고쳐 쓰지 않음 (훅이 돌 계기를 없앰)
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_PAGER: "cat",
+      GIT_EXTERNAL_DIFF: "",
+    },
+  };
+}
+
+// ── CLAUDE_EXTRA_ARGS 검사 ───────────────────────────
+// 봇이 걸어 둔 권한 제한을 풀어 버리는 옵션은 추가 인자로 넣을 수 없다.
+const FORBIDDEN_ARGS = [
+  "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--permission-mode", "--permission-prompts",
+  "--permission-prompt-tool", "--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools", "--tools",
+  "--add-dir", "--settings", "--setting-sources", "--resume", "--continue", "-c", "-r", "--input-format", "--output-format",
+  "--append-system-prompt", "--system-prompt", "--max-turns", "--model", "-p", "--print",
+];
+
+/** CLAUDE_EXTRA_ARGS에 넣을 수 없는 옵션들을 돌려준다. */
+export function forbiddenExtraArgs(args) {
+  const bad = [];
+  for (const a of args || []) {
+    const name = String(a).split("=")[0];
+    if (FORBIDDEN_ARGS.includes(name)) bad.push(name);
+  }
+  return [...new Set(bad)];
 }

@@ -200,3 +200,31 @@ test("보안 점검: 감사 로그에서 최근의 수상한 일만 센다", asy
   assert.deepEqual(countAlerts(lines, now - 24 * 3600_000), { stranger: 1, unlockFail: 2, lockedRequest: 1, approvalFail: 2 });
   assert.deepEqual(countAlerts([], now), { stranger: 0, unlockFail: 0, lockedRequest: 0, approvalFail: 0 });
 });
+
+test("git 설정에서 프로그램을 실행시키는 항목 가려내기", async () => {
+  const { unsafeGitConfig, gitSafety } = await import("../security.js");
+  const list = (o) => Object.entries(o).map(([k, v]) => `${k}\n${v}`).join("\0") + "\0";
+  assert.deepEqual(unsafeGitConfig(list({ "core.repositoryformatversion": "0", "core.bare": "false", "user.name": "me", "remote.origin.url": "git@github.com:me/x.git", "branch.main.merge": "refs/heads/main", "core.fsmonitor": "true" })), []);
+  assert.deepEqual(unsafeGitConfig(list({ "core.fsmonitor": "/tmp/x.sh" })), ["core.fsmonitor"]);
+  assert.deepEqual(unsafeGitConfig(list({ "Core.FSMonitor": "/tmp/x.sh" })), ["core.fsmonitor"], "대소문자를 가리지 않음");
+  for (const k of ["filter.lfs.clean", "filter.lfs.smudge", "filter.lfs.process", "diff.external", "diff.pdf.textconv", "diff.x.command", "core.hookspath", "core.sshcommand", "core.pager", "core.editor", "core.worktree", "alias.co", "include.path", "includeif.gitdir:/x/.path", "merge.x.driver", "credential.helper", "credential.https://x.helper", "gpg.program", "gpg.ssh.program", "pager.diff"]) {
+    assert.deepEqual(unsafeGitConfig(list({ [k]: "anything" })), [k], k);
+  }
+  assert.deepEqual(unsafeGitConfig(""), []);
+  assert.deepEqual(unsafeGitConfig(undefined), []);
+  const s = gitSafety("/dev/null");
+  assert.ok(s.args.join(" ").includes("core.fsmonitor=false"));
+  assert.ok(s.args.join(" ").includes("core.hooksPath=/dev/null"));
+  assert.equal(s.env.GIT_CONFIG_GLOBAL, "/dev/null");
+  assert.equal(s.env.GIT_OPTIONAL_LOCKS, "0");
+});
+
+test("CLAUDE_EXTRA_ARGS로 권한 제한을 풀 수 없다", async () => {
+  const { forbiddenExtraArgs } = await import("../security.js");
+  assert.deepEqual(forbiddenExtraArgs(["--dangerously-skip-permissions"]), ["--dangerously-skip-permissions"]);
+  assert.deepEqual(forbiddenExtraArgs(["--permission-mode", "bypassPermissions"]), ["--permission-mode"]);
+  assert.deepEqual(forbiddenExtraArgs(["--permission-mode=bypassPermissions"]), ["--permission-mode"]);
+  assert.deepEqual(forbiddenExtraArgs(["--add-dir", "/", "--allowedTools", "Bash", "--settings", "x.json"]), ["--add-dir", "--allowedTools", "--settings"]);
+  assert.deepEqual(forbiddenExtraArgs(["--fallback-model", "sonnet", "--verbose"]), []);
+  assert.deepEqual(forbiddenExtraArgs([]), []);
+});

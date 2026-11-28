@@ -55,7 +55,8 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
-  UnlockGate, base32Decode, countAlerts, isLooseFile, redactSecrets, sandboxSettings, tightenFiles, workingDirProblems,
+  UnlockGate, base32Decode, childEnv, countAlerts, forbiddenExtraArgs, gitSafety, isLooseFile, redactSecrets, sandboxSettings,
+  tightenFiles, unsafeGitConfig, workingDirProblems,
 } from "./security.js";
 import {
   STATUS_COMMAND, checkSsh, hostNameProblem, mentionsRemote, parseTarget, remoteGuide, remoteRisks, selfInfo, summarizeStatus,
@@ -110,6 +111,14 @@ const ALLOWED_CHANNEL_IDS = ids("ALLOWED_CHANNEL_IDS");
 export const WORKING_DIR = path.resolve(expandHome(str("WORKING_DIR", "~/claude-workspace")));
 const CLAUDE_BIN = str("CLAUDE_BIN", "claude");
 const CLAUDE_EXTRA_ARGS = shellSplit(str("CLAUDE_EXTRA_ARGS"));
+{
+  // 봇이 걸어 둔 권한 제한을 풀거나 봇이 정하는 옵션을 뒤집는 인자는 받지 않는다
+  const bad = forbiddenExtraArgs(CLAUDE_EXTRA_ARGS);
+  if (bad.length) {
+    console.error(`[오류] CLAUDE_EXTRA_ARGS에 쓸 수 없는 옵션이 있습니다: ${bad.join(", ")}\n권한·도구·모델은 PERMISSION_MODE, ALLOWED_TOOLS, DENY_RULES, MODEL 같은 봇 설정으로 정하세요.`);
+    process.exit(1);
+  }
+}
 const PERMISSION_MODE = str("PERMISSION_MODE", "acceptEdits");
 const ALLOWED_TOOLS = str("ALLOWED_TOOLS", "Read,Edit,Write,Glob,Grep");
 const MAX_TURNS = str("MAX_TURNS", "30");
@@ -972,6 +981,15 @@ async function askApproval(cid, ui, tool, input, outer) {
       message: "요청 내용이 너무 길어 사용자에게 다 보여줄 수 없어서 거부되었습니다. 더 짧고 단순한 명령으로 나눠서 다시 요청하세요.",
     };
   }
+  // 승인 화면은 비밀값을 가려서 올린다. 가려지는 부분이 있으면 사용자는 실제로 실행될 명령을 다 볼 수 없으므로,
+  // 묻지 않고 거부한다 (보이는 것과 실행되는 것이 달라지는 일을 막고, 비밀값을 밖으로 보내는 명령도 막는다).
+  if (R(text) !== text) {
+    log.warn(`승인 요청 자동 거부(비밀값 포함): channel=${cid} tool=${tool} ${R(brief)}`);
+    return {
+      allow: false,
+      message: "요청에 토큰·키로 보이는 문자열이 들어 있어서 사용자에게 그대로 보여줄 수 없으므로 거부되었습니다. 비밀값을 명령에 직접 넣지 마세요.",
+    };
+  }
   const ac = new AbortController();
   const onOuter = () => ac.abort("cancelled");
   if (outer.aborted) onOuter();
@@ -1092,9 +1110,9 @@ export async function runClaude(cid, prompt, opts = {}) {
   if (SANDBOX_SETTINGS) args.push("--settings", SANDBOX_SETTINGS);
   args.push(...CLAUDE_EXTRA_ARGS);
 
-  // API 키가 있으면 구독 대신 API로 과금되므로 제거, 봇 토큰도 넘기지 않음
-  const env = { ...process.env };
-  for (const k of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "DISCORD_BOT_TOKEN"]) delete env[k];
+  // API 키가 있으면 구독 대신 API로 과금되므로 제거. 봇 토큰과 잠금 비밀값도 넘기지 않는다
+  // (넘기면 Claude가 실행하는 명령이 환경변수에서 읽어 갈 수 있다).
+  const env = childEnv(process.env, { forClaude: true });
 
   let child;
   let timedOut = false;
@@ -1611,20 +1629,49 @@ export const progressOf = (text) => lastMatch(text, /PROGRESS:\s*(YES|NO)/g);
 
 const clip = (text, n = REPORT_MAX_CHARS) => (text.length <= n ? text : text.slice(0, n) + "\n…(생략)");
 
-/** git 실행. git이 없으면 code -1 */
+const GIT_SAFE = gitSafety();
+/**
+ * git 실행. git이 없으면 code -1.
+ * 작업 폴더는 Claude가 고칠 수 있는 곳이라, 거기 있는 설정이나 파일이 봇 권한으로 실행되지 않게 한다:
+ *   - 봇 폴더에서 실행하고 작업 폴더는 -C로 가리킨다 (윈도우는 실행 폴더에 있는 같은 이름의 프로그램을 먼저 실행한다)
+ *   - 내 전역 설정, 훅, fsmonitor, 외부 diff 프로그램을 쓰지 않는다
+ *   - 봇의 비밀값을 환경변수로 넘기지 않는다
+ */
 async function git(...args) {
-  const { code, stdout } = await spawnCollect("git", args, { cwd: WORKING_DIR, env: process.env });
+  const { code, stdout } = await spawnCollect("git", [...GIT_SAFE.args, "-C", WORKING_DIR, ...args], {
+    cwd: BOT_DIR,
+    env: childEnv(process.env, { extra: GIT_SAFE.env }),
+  });
   return { code, out: stdout };
 }
+
+let gitUnsafeLogged = "";
+/**
+ * 작업 폴더의 git 설정에 '프로그램을 실행하는 항목'이 있으면 그 이름들을 돌려준다.
+ * 그런 저장소에서는 git status·diff만 해도 그 프로그램이 봇 권한으로 실행되므로, 봇은 git을 돌리지 않는다.
+ */
+export async function gitUnsafeKeys() {
+  const r = await git("config", "--local", "--list", "-z");
+  if (r.code !== 0) return [];
+  const bad = unsafeGitConfig(r.out);
+  const sig = bad.join(",");
+  if (sig && sig !== gitUnsafeLogged) log.warn(`작업 폴더의 git 설정에 프로그램을 실행하는 항목이 있어 git을 돌리지 않음: ${sig}`);
+  gitUnsafeLogged = sig;
+  return bad;
+}
+const GIT_UNSAFE_TEXT = (keys) =>
+  `작업 폴더의 git 설정(.git/config)에 프로그램을 실행하는 항목이 있어서(${keys.slice(0, 5).join(", ")}) 봇이 git을 실행하지 않았어요. ` +
+  "본인이 넣은 설정이 아니라면 누군가 심어 둔 것일 수 있으니 확인하세요.";
 
 /**
  * 작업 폴더의 변경 상태 지문. git 저장소가 아니면 null.
  * 추적 파일은 diff로, 새로 만든(미추적) 파일은 크기·수정시각으로 비교한다.
  */
 export async function gitSnapshot() {
+  if ((await gitUnsafeKeys()).length) return null; // 안전하지 않은 설정이 있으면 git 저장소가 아닌 것처럼 다룬다
   const status = await git("status", "--porcelain");
   if (status.code !== 0) return null;
-  const diff = await git("diff", "HEAD");
+  const diff = await git("diff", "--no-ext-diff", "--no-textconv", "HEAD");
   const others = await git("ls-files", "--others", "--exclude-standard", "-z");
   const untracked = [];
   for (const name of others.out.split("\0")) {
@@ -1641,11 +1688,13 @@ export async function gitSnapshot() {
 
 /** 리뷰어·중재자에게 넘길 변경 내역 (git status + diff). 길면 자른다. */
 async function gitChangesText() {
+  const unsafe = await gitUnsafeKeys();
+  if (unsafe.length) return `(${GIT_UNSAFE_TEXT(unsafe)} 관련 파일을 직접 열어 확인해라.)`;
   const status = await git("status", "--porcelain");
   if (status.code !== 0) {
     return "(git 저장소가 아니라 변경 내역을 줄 수 없다. 관련 파일을 직접 열어 확인해라.)";
   }
-  const diff = await git("diff", "HEAD");
+  const diff = await git("diff", "--no-ext-diff", "--no-textconv", "HEAD");
   let text =
     "$ git status --porcelain\n" + (status.out || "(변경 없음)\n") +
     "\n$ git diff HEAD\n" + (diff.out || "(추적 중인 파일의 변경 없음)\n");
@@ -1873,6 +1922,10 @@ async function runWithReview(cid, task, post, opts) {
 
 /** 검토 흐름 본체. 어떻게 끝났는지를 돌려준다 (outcomeLine 참고, 검토를 생략했으면 ""). */
 async function reviewLoop(cid, task, post, { resume, model, explicit = false }) {
+  {
+    const unsafe = await gitUnsafeKeys();
+    if (unsafe.length) await post(`⚠️ ${GIT_UNSAFE_TEXT(unsafe)}\n-# 그래서 이번 검토는 변경 내역 없이 진행하고, 반박·되돌아감 감지는 동작하지 않아요.`);
+  }
   const before = await gitSnapshot();
   let owner = await ownerRun(cid, task, { resume, model });
   await post(`🛠️ **오너 작업 결과**\n${owner.text}${usageLine(owner.rec)}`, "owner");
@@ -2120,9 +2173,10 @@ export async function hostsReport() {
       // 셸을 거치지 않고 ssh를 직접 실행한다. 처음 보는 기기(호스트 키를 모르는 기기)에는 접속하지 않는다.
       const args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", ...(h.port !== 22 ? ["-p", String(h.port)] : []), targetOf(h), STATUS_COMMAND];
       const t0 = Date.now();
+      // 작업 폴더가 아니라 봇 폴더에서 실행하고(윈도우는 실행 폴더의 같은 이름 프로그램을 먼저 실행한다), 비밀값은 넘기지 않는다
       const r = await spawnCollect("ssh", args, {
-        cwd: WORKING_DIR,
-        env: process.env,
+        cwd: BOT_DIR,
+        env: childEnv(),
         timeoutMs: 20_000,
       });
       const where = `\`${targetOf(h)}${h.port !== 22 ? `:${h.port}` : ""}\``;
@@ -2237,12 +2291,22 @@ export function isDiscordAttachmentUrl(url) {
 async function downloadAttachment(url) {
   if (!isDiscordAttachmentUrl(url)) throw new Error("디스코드 첨부 주소가 아닙니다");
   const max = ATTACH_MAX_MB * 1024 * 1024;
-  const res = await fetch(url, { signal: AbortSignal.timeout(60_000) });
+  // 다른 주소로 넘기는 응답은 따라가지 않는다 (디스코드 첨부 주소만 받기로 했으므로)
+  const res = await fetch(url, { signal: AbortSignal.timeout(60_000), redirect: "error" });
   if (!res.ok) throw new Error(`내려받기 실패 (HTTP ${res.status})`);
   if (Number(res.headers.get("content-length") || 0) > max) throw new Error("파일이 너무 큽니다");
-  const buf = Buffer.from(await res.arrayBuffer());
-  if (buf.length > max) throw new Error("파일이 너무 큽니다");
-  return buf;
+  // 크기를 속이거나 알려주지 않는 응답에 대비해, 받으면서 세다가 한도를 넘으면 끊는다
+  const parts = [];
+  let size = 0;
+  for await (const part of res.body) {
+    size += part.length;
+    if (size > max) {
+      await res.body.cancel?.().catch(() => {});
+      throw new Error("파일이 너무 큽니다");
+    }
+    parts.push(part);
+  }
+  return Buffer.concat(parts);
 }
 
 /** 첨부 폴더가 git 변경 내역에 잡히지 않게 한다 (검토·변경 감지에 섞이지 않도록). */
@@ -2250,10 +2314,17 @@ let excludeChecked = false;
 async function ensureGitExclude() {
   if (excludeChecked) return;
   excludeChecked = true;
+  if ((await gitUnsafeKeys()).length) return;
   const r = await git("rev-parse", "--git-path", "info/exclude");
   if (r.code !== 0) return;
   const file = path.resolve(WORKING_DIR, r.out.trim());
+  // git 폴더가 작업 폴더 밖을 가리키면(.git이 다른 곳을 가리키는 파일인 경우 등) 건드리지 않는다
+  const rel = path.relative(WORKING_DIR, file);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return;
   try {
+    // 그 파일이나 폴더가 다른 곳을 가리키는 링크면 건드리지 않는다
+    if (fs.existsSync(path.dirname(file)) && !isRealDirInside(path.dirname(file))) return;
+    if (fs.existsSync(file) && fs.lstatSync(file).isSymbolicLink()) return;
     const cur = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
     if (!cur.split(/\r?\n/).includes(`${ATTACH_DIR_NAME}/`)) {
       fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -2264,18 +2335,42 @@ async function ensureGitExclude() {
   }
 }
 
+/**
+ * 첨부 폴더(또는 그 안의 채널 폴더)가 정말 작업 폴더 안의 '진짜 폴더'인지 확인한다.
+ * 작업 폴더는 Claude가 고칠 수 있는 곳이라, 이 이름이 다른 곳을 가리키는 링크로 바뀌어 있을 수 있다.
+ * 그런 링크를 따라가면 봇이 작업 폴더 밖의 파일을 지우거나 쓰게 되므로, 링크면 쓰지 않는다.
+ */
+export function isRealDirInside(dir, root = WORKING_DIR) {
+  try {
+    if (!fs.lstatSync(dir).isDirectory()) return false; // 링크나 파일이면 안 됨
+    const real = fs.realpathSync(dir);
+    const rel = path.relative(fs.realpathSync(root), real);
+    return !!rel && !rel.startsWith("..") && !path.isAbsolute(rel);
+  } catch {
+    return false;
+  }
+}
+
 /** 오래된 첨부 이미지를 지운다. */
 function cleanupAttachments() {
   if (!ATTACH_KEEP_HOURS) return;
   const root = path.join(WORKING_DIR, ATTACH_DIR_NAME);
+  if (!fs.existsSync(root)) return;
+  if (!isRealDirInside(root)) {
+    log.warn("첨부 폴더가 링크이거나 작업 폴더 밖을 가리켜서 정리하지 않음");
+    return;
+  }
   const cutoff = Date.now() - ATTACH_KEEP_HOURS * 3600_000;
   try {
     for (const dir of fs.readdirSync(root)) {
       const d = path.join(root, dir);
-      if (!fs.statSync(d).isDirectory()) continue;
+      if (!isRealDirInside(d)) continue;
       for (const f of fs.readdirSync(d)) {
         const fp = path.join(d, f);
-        if (fs.statSync(fp).mtimeMs < cutoff) fs.rmSync(fp, { force: true });
+        const st = fs.lstatSync(fp);
+        // 봇이 저장한 보통 파일만 지운다. 링크는 가리키는 곳을 건드리지 않고 링크 자체만 지운다.
+        if (st.isDirectory()) continue;
+        if (st.isSymbolicLink() || st.mtimeMs < cutoff) fs.unlinkSync(fp);
       }
       if (!fs.readdirSync(d).length) fs.rmdirSync(d);
     }
@@ -2288,11 +2383,16 @@ function cleanupAttachments() {
 async function saveImage(cid, buf, name, kind) {
   await ensureGitExclude();
   cleanupAttachments();
-  const dir = path.join(WORKING_DIR, ATTACH_DIR_NAME, safeName(cid));
-  fs.mkdirSync(dir, { recursive: true });
+  const root = path.join(WORKING_DIR, ATTACH_DIR_NAME);
+  const dir = path.join(root, safeName(cid));
+  if (!fs.existsSync(root)) fs.mkdirSync(root);
+  if (!isRealDirInside(root)) throw new Error("첨부 폴더가 링크이거나 작업 폴더 밖을 가리킵니다");
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir);
+  if (!isRealDirInside(dir)) throw new Error("첨부 폴더가 링크이거나 작업 폴더 밖을 가리킵니다");
   const stem = safeName(name).replace(/\.[A-Za-z0-9]+$/, "");
   const file = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${stem}.${kind}`;
-  fs.writeFileSync(path.join(dir, file), buf);
+  // wx: 같은 이름이 이미 있으면(미리 만들어 둔 링크 포함) 덮어쓰지 않고 실패한다
+  fs.writeFileSync(path.join(dir, file), buf, { flag: "wx", mode: 0o600 });
   return [ATTACH_DIR_NAME, safeName(cid), file].join("/");
 }
 
@@ -2391,7 +2491,7 @@ export async function systemReport() {
   const smi = await spawnCollect(
     "nvidia-smi",
     ["--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"],
-    { cwd: WORKING_DIR, env: process.env, timeoutMs: 5000 },
+    { cwd: BOT_DIR, env: childEnv(), timeoutMs: 5000 },
   );
   if (smi.code === 0) {
     for (const row of smi.stdout.trim().split("\n").filter(Boolean)) {
@@ -2547,8 +2647,14 @@ export async function handleMessage(msg) {
   if (unlockGate.enabled) {
     if (text === "!lock") {
       unlockGate.lockAll(); // 계정 도용이 의심될 때 바로 쓰는 명령이라, 허용된 모든 사용자를 잠근다
-      log.info(`잠금: user=${msg.authorId}`);
-      return msg.reply("🔒 잠갔어요. 다시 쓰려면 `!unlock 인증앱코드`를 보내세요. (이미 등록된 예약 작업은 계속 실행돼요. `!schedule list`로 확인하세요)");
+      // 하던 작업도 모두 멈춘다 (도용한 사람이 시켜 둔 작업이 잠근 뒤에도 계속 돌지 않게)
+      const stopped = running.size;
+      for (const [c, child] of running) {
+        cancelled.add(c);
+        stopProc(child);
+      }
+      log.info(`잠금: user=${msg.authorId} (하던 작업 ${stopped}개 중단)`);
+      return msg.reply(`🔒 잠갔어요.${stopped ? ` 하던 작업 ${stopped}개도 멈췄어요.` : ""} 다시 쓰려면 \`!unlock 인증앱코드\`를 보내세요. (이미 등록된 예약 작업은 계속 실행돼요. \`!schedule list\`로 확인하세요)`);
     }
     if (text === "!unlock" || text.startsWith("!unlock ")) {
       // 코드가 채팅에 남지 않게 지운다 (서버 채널에서만 가능, DM은 디스코드가 허용하지 않음)
@@ -2872,10 +2978,18 @@ async function start() {
       const collector = m.createMessageComponentCollector({
         componentType: ComponentType.Button,
         filter: async (i) => {
-          if (ALLOWED_USER_IDS.has(i.user.id)) return true;
-          log.warn(`승인 버튼 거부: user=${i.user.id} channel=${channel.id}`);
-          await i.reply({ content: "이 버튼은 봇 사용이 허용된 사람만 누를 수 있어요.", flags: MessageFlags.Ephemeral }).catch(() => {});
-          return false;
+          if (!ALLOWED_USER_IDS.has(i.user.id)) {
+            log.warn(`승인 버튼 거부: user=${i.user.id} channel=${channel.id}`);
+            await i.reply({ content: "이 버튼은 봇 사용이 허용된 사람만 누를 수 있어요.", flags: MessageFlags.Ephemeral }).catch(() => {});
+            return false;
+          }
+          // 작업 도중에 !lock으로 잠갔으면, 그 뒤에는 '거부'만 누를 수 있다
+          if (i.customId === "approve" && unlockGate.enabled && !unlockGate.isUnlocked(i.user.id)) {
+            log.warn(`승인 버튼 거부(잠김): user=${i.user.id} channel=${channel.id}`);
+            await i.reply({ content: "봇이 잠겨 있어서 허용할 수 없어요. `!unlock 코드`로 푼 뒤 다시 누르세요.", flags: MessageFlags.Ephemeral }).catch(() => {});
+            return false;
+          }
+          return true;
         },
       });
       const finish = async (res, label, interaction) => {

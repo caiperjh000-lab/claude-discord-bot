@@ -109,7 +109,7 @@ export function looksRemote(command) {
 
 // 명령이 시작되는 자리: 맨 앞, 명령을 잇는 기호 뒤, 다른 명령을 대신 실행해 주는 낱말 뒤, 셸의 -c 뒤
 const REMOTE_ANYWHERE = new RegExp(
-  "(?:^|[;&|(){}\\n`]|\\$\\(" + // 맨 앞이거나 명령을 잇는 기호 뒤
+  "(?:(?:^|[;&|(){}\\n`]|\\$\\()\\s*(?:\\w+=\\S*\\s+)*" + // 맨 앞이거나 명령을 잇는 기호 뒤 (앞에 붙인 환경변수 지정 포함)
     "|\\b(?:sudo|env|exec|nohup|command|xargs|time|setsid|stdbuf|nice|timeout)(?:\\s+(?:-\\S+|\\d\\S*|\\w+=\\S*))*\\s" + // 대신 실행해 주는 낱말(과 그 옵션) 뒤
     "|\\s-l?c\\s+['\"]?)" + // 셸의 -c 뒤
     "\\s*(?:[\\w./~-]*/)?(?:ssh|scp|sftp|rsync|ssh-copy-id|sshpass|mosh|telnet)(?=\\s|$)",
@@ -171,6 +171,11 @@ export function checkSsh(command, hosts) {
   const rest = w.slice(i + 1);
   if (rest.length !== 1 || !rest[0].trim()) {
     return { ok: false, reason: "원격에서 실행할 명령을 작은따옴표로 감싼 한 덩어리로 주세요. 명령 없이 접속만 하는 것은 할 수 없습니다" };
+  }
+  // ssh는 기기 이름 뒤에 오는 '-'로 시작하는 인자도 자기 옵션으로 읽는다.
+  // 그러면 '원격 명령'처럼 보이는 것이 이 PC에서 실행될 수 있으므로(-oProxyCommand=… 등) 받지 않는다.
+  if (rest[0].startsWith("-")) {
+    return { ok: false, reason: "원격 명령이 `-`로 시작하면 ssh가 자기 옵션으로 읽습니다. 명령 이름으로 시작하게 쓰세요" };
   }
   return { ok: true, host, remote: rest[0] };
 }

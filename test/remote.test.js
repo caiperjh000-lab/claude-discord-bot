@@ -168,3 +168,23 @@ test("위험해 보이는 원격 명령에는 이유를 붙인다", async () => 
   assert.equal(remoteRisks("sudo reboot; rm -rf /tmp/x").length, 2, "여러 이유를 모두 알림");
   assert.deepEqual(remoteRisks("systemctl status ssh"), [], "조회는 위험으로 보지 않음");
 });
+
+test("원격 명령이 '-'로 시작하면 받지 않는다 (ssh가 자기 옵션으로 읽어 이 PC에서 실행될 수 있음)", async () => {
+  const { checkSsh, mentionsRemote } = await import("../remote.js");
+  const hosts = [{ name: "작업PC", user: "me", addr: "100.101.102.103", port: 22 }];
+  for (const c of [
+    "ssh me@100.101.102.103 '-oProxyCommand=touch /tmp/pwn'",
+    "ssh me@100.101.102.103 -oProxyCommand=x",
+    "ssh -o BatchMode=yes me@100.101.102.103 '-L8080:localhost:80'",
+    "ssh me@100.101.102.103 '-v'",
+    "ssh me@100.101.102.103 \"-oLocalCommand=x\"",
+  ]) {
+    const r = checkSsh(c, hosts);
+    assert.equal(r.ok, false, c);
+    assert.match(r.reason, /옵션/, c);
+  }
+  assert.equal(checkSsh("ssh me@100.101.102.103 'ls -la'", hosts).ok, true, "명령 안의 옵션은 괜찮음");
+  // 앞에 환경변수를 붙여 숨긴 원격 접속도 알아본다
+  for (const c of ["LD_PRELOAD=/tmp/x.so ssh me@100.101.102.103 'uptime'", "A=1 B=2 scp a me@h:b", "cd x && FOO=1 ssh h y"]) assert.equal(mentionsRemote(c), true, c);
+  assert.equal(mentionsRemote("FOO=ssh echo hi"), false);
+});
