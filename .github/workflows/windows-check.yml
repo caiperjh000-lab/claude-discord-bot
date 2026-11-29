@@ -76,17 +76,18 @@ jobs:
       - name: 받은 실행기가 스크립트의 등록 옵션을 받아들이는지 (가짜 토큰이라 등록은 거절돼야 정상)
         if: always() && runner.os == 'Windows'
         shell: powershell
+        # 이 칸의 글은 영어로만 적는다 (윈도우 PowerShell 5.1이 한글이 든 임시 스크립트를 잘못 읽음)
         run: |
           $ErrorActionPreference = "Continue"
           $help = & C:\ar-test\config.cmd --help 2>&1 | Out-String
           foreach ($f in "--unattended", "--url", "--token", "--name", "--labels", "--work", "--replace", "--runasservice") {
-            if ($help -notmatch [regex]::Escape($f)) { Write-Host "도움말에 없는 옵션: $f"; exit 1 }
+            if ($help -notmatch [regex]::Escape($f)) { Write-Host "missing option in help: $f"; exit 1 }
           }
-          Write-Host "도움말에 옵션이 모두 있음"
+          Write-Host "all options are in help"
           $out = & C:\ar-test\config.cmd --unattended --url https://github.com/${{ github.repository }} --token AAAAAAAAAAAAAAAAAAAAAAAAAAAAA --name ci-check --work _work --replace --runasservice --labels windows-pc 2>&1 | Out-String
           Write-Host $out
           if ($out -match "Unrecognized|unknown (option|command)") { exit 1 }
-          if (Test-Path C:\ar-test\.runner) { Write-Host "가짜 토큰인데 등록됐습니다?"; exit 1 }
+          if (Test-Path C:\ar-test\.runner) { Write-Host "registered with a fake token?"; exit 1 }
           exit 0
       - name: 진짜 Claude Code 설치 (윈도우)
         if: always() && runner.os == 'Windows'
