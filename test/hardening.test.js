@@ -146,6 +146,8 @@ test("기본 금지 규칙은 설정과 상관없이 항상 적용된다", needs
 });
 
 test("!lock으로 잠그면 예약 작업도 멈추고, 풀면 다시 돈다 (껐다 켜도 유지되게 파일에 남김)", async () => {
+  // 윈도우에서는 앞의 시험(잠금 풀기 포함)을 건너뛰므로 여기서 푼다
+  if (process.platform === "win32") await say("!unlock " + code());
   assert.match(await say("!schedule 매일 09:00 테스트 돌려줘"), /예약했어요/);
   const sent = [];
   const sched = { id: 99, channel_id: "c9", prompt: "예약 작업" };

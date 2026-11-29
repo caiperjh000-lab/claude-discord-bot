@@ -1,7 +1,7 @@
-# 깃허브가 빌려주는 윈도우 PC(windows-latest)에서 이 저장소가 실제로 도는지 확인한다.
-# 직접 실행할 때만 돈다 (Actions 탭 → 윈도우 확인 → Run workflow).
+# 깃허브가 빌려주는 윈도우 PC와 우분투 PC에서 이 저장소가 실제로 도는지 확인한다.
+# 직접 실행할 때만 돈다 (Actions 탭 → 윈도우·우분투 확인 → Run workflow).
 # 비공개 저장소에서는 무료 사용 시간을 쓰므로(윈도우는 2배로 계산) 자동으로는 돌리지 않는다.
-name: 윈도우 확인
+name: 윈도우·우분투 확인
 
 on:
   workflow_dispatch:
@@ -11,7 +11,11 @@ permissions:
 
 jobs:
   check:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -21,10 +25,9 @@ jobs:
         with:
           node-version: 22
       - name: 의존 패키지 설치
-        shell: cmd
-        run: call npm install --no-audit --no-fund
+        run: npm install --no-audit --no-fund
       - name: 봇 코드 문법 확인
-        shell: cmd
+        shell: bash
         run: |
           node --check bot.js
           node --check security.js
@@ -32,10 +35,12 @@ jobs:
           node --check scripts/setup.js
       - name: 시험
         if: always()
-        shell: cmd
-        run: call npm test
-      - name: 실행기 설치 스크립트 문법 확인 (윈도우 PowerShell 5.1)
+        run: npm test
+      - name: 설정 도우미가 켜지는지 (설정 보기)
         if: always()
+        run: npm run setup -- --show
+      - name: 실행기 설치 스크립트 문법 확인 (윈도우 PowerShell 5.1)
+        if: always() && runner.os == 'Windows'
         shell: powershell
         run: |
           $errs = $null; $tokens = $null
@@ -43,10 +48,10 @@ jobs:
           if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Host "$($_.Extent.StartLineNumber): $($_.Message)" }; exit 1 }
           Write-Host "문법 오류 없음 (PowerShell $($PSVersionTable.PSVersion))"
       - name: 실행기 설치 스크립트 미리보기 (드라이버 제외)
-        if: always()
+        if: always() && runner.os == 'Windows'
         shell: cmd
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-runner-setup.ps1 -Repo ${{ github.repository }} -Tools git,node -NoDrivers -DryRun
       - name: 실행기 설치 스크립트 미리보기 (드라이버 찾기 포함)
-        if: always()
+        if: always() && runner.os == 'Windows'
         shell: cmd
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-runner-setup.ps1 -Repo ${{ github.repository }} -DryRun
