@@ -1,22 +1,44 @@
 # 윈도우 PC를 깃허브 액션 실행기로 쓰기
 
-내 윈도우 PC를 이 저장소의 **실행기(self-hosted runner)** 로 등록하면, 코드를 올릴 때마다 그 PC에서 시험이 자동으로 돕니다. 이 봇은 지금까지 리눅스에서만 시험했으므로, 윈도우에서도 제대로 도는지 확인하는 데 씁니다.
+> 봇을 쓰기만 한다면 필요 없는 기능입니다. 이 저장소의 코드를 직접 고치면서, 고칠 때마다 윈도우에서도 문제없이 도는지 확인하고 싶은 분을 위한 안내서입니다.
+
+## 먼저 알아둘 말
+
+| 말 | 뜻 |
+|---|---|
+| 액션 (GitHub Actions) | 코드를 올릴 때마다 정해 둔 작업(시험 등)을 자동으로 돌려 주는 깃허브의 기능 |
+| 워크플로 | "언제, 어떤 작업을 돌릴지" 적어 둔 파일. 이 저장소에서는 `.github/workflows/` 폴더에 있습니다 |
+| 실행기 (runner) | 그 작업을 실제로 돌리는 컴퓨터. 깃허브가 빌려주는 것도 있고, 내 PC를 등록해 쓸 수도 있습니다 (self-hosted runner) |
+| 등록 토큰 | 내 PC를 실행기로 등록할 때 한 번 쓰는 비밀 값. 1시간 뒤 저절로 못 쓰게 됩니다 |
+| 해시 | 파일의 지문 같은 값. 내려받은 파일이 원본과 같은지 확인하는 데 씁니다 |
+
+내 윈도우 PC를 실행기로 등록하면, 코드를 올릴 때마다 그 PC에서 시험(`npm test`)이 자동으로 돌고 결과가 저장소의 **Actions** 탭에 나옵니다.
+
+## 준비물
+
+- 윈도우 10 또는 11 PC (켜져 있는 동안에만 시험이 돕니다)
+- 내 깃허브 계정에 있는 **비공개** 저장소 (이 저장소를 내 계정으로 복사한 것)와 그 저장소의 관리 권한
+- 봇 폴더 (저장소를 내려받은 폴더)
+
+아래 명령의 `소유자/저장소` 자리에는 내 저장소 주소에서 `https://github.com/` 뒤의 부분을 넣습니다. 예를 들어 주소가 `https://github.com/hong/my-bot`이면 `hong/my-bot`입니다.
 
 > 확인 범위: 깃허브가 빌려주는 윈도우 PC에서 미리보기(`-DryRun`), 실행기 내려받기·해시 확인·풀기, 등록 옵션이 실행기에 실제로 있는지까지 확인했습니다. 프로그램 설치(`winget`), 드라이버 설치, 실제 등록과 서비스 실행은 확인하지 못했습니다. 처음에는 `-DryRun`으로 무엇을 할지 먼저 확인하세요.
 
 ## 한 번에 설치하기
 
-**관리자 권한 PowerShell**을 열고(시작 메뉴 → PowerShell 오른쪽 클릭 → 관리자 권한으로 실행), 저장소 폴더에서 실행합니다.
+1. 시작 메뉴에서 PowerShell을 찾아 오른쪽 클릭 → **관리자 권한으로 실행**을 누릅니다. (프로그램 설치와 서비스 등록에 관리자 권한이 필요합니다.)
+2. `cd 봇폴더경로`로 봇 폴더에 들어갑니다. 예: `cd C:\Users\내이름\claude-discord-bot`
+3. 아래에서 먼저 첫 번째 명령(미리보기)을 실행해 무엇을 할지 확인합니다. 아무것도 바꾸지 않습니다. 괜찮으면 두 번째 명령으로 설치합니다. 드라이버 설치를 원하지 않으면 두 번째 대신 세 번째를 씁니다.
 
 ```powershell
 # 무엇을 할지 미리 보기 (아무것도 바꾸지 않음)
-powershell -ExecutionPolicy Bypass -File .\scripts\windows-runner-setup.ps1 -Repo caiperjh000-lab/claude-discord-bot -DryRun
+powershell -ExecutionPolicy Bypass -File .\scripts\windows-runner-setup.ps1 -Repo 소유자/저장소 -DryRun
 
 # 설치 (필요한 프로그램 + 장치 드라이버 + 실행기 등록)
-powershell -ExecutionPolicy Bypass -File .\scripts\windows-runner-setup.ps1 -Repo caiperjh000-lab/claude-discord-bot
+powershell -ExecutionPolicy Bypass -File .\scripts\windows-runner-setup.ps1 -Repo 소유자/저장소
 
 # 장치 드라이버는 건너뛰고 설치
-powershell -ExecutionPolicy Bypass -File .\scripts\windows-runner-setup.ps1 -Repo caiperjh000-lab/claude-discord-bot -NoDrivers
+powershell -ExecutionPolicy Bypass -File .\scripts\windows-runner-setup.ps1 -Repo 소유자/저장소 -NoDrivers
 ```
 
 스크립트가 하는 일
@@ -29,7 +51,16 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows-runner-setup.ps1 -Rep
 | 4. 실행기 받기 | 깃허브 공식 배포본의 최신 버전을 받아, 파일 해시가 공지된 값과 같은지 확인하고 `C:\actions-runner`에 풉니다 |
 | 5. 등록 | 저장소에 등록하고 윈도우 서비스로 실행합니다 (PC를 켜면 자동으로 시작) |
 
-등록에는 **등록 토큰**이 필요합니다. GitHub CLI(`gh`)에 로그인돼 있으면 스크립트가 알아서 받고, 아니면 받는 방법을 알려주고 입력을 기다립니다. 토큰은 1시간 뒤 만료되고 파일에 저장하지 않습니다.
+### 등록 토큰 넣기
+
+5단계에서 스크립트가 등록 토큰을 물어봅니다. 이렇게 받습니다.
+
+1. 브라우저에서 내 저장소의 **Settings → Actions → Runners → New self-hosted runner**를 엽니다.
+2. 운영체제로 **Windows**를 고릅니다.
+3. 화면의 "Configure" 칸에 `--token` 뒤에 적힌 긴 값을 복사합니다.
+4. PowerShell 창에 붙여 넣고 Enter를 누릅니다. 입력한 값은 화면에 보이지 않는 것이 정상입니다.
+
+토큰은 1시간 뒤 못 쓰게 되고, 스크립트는 이 값을 파일에 저장하지 않습니다. 토큰을 다른 사람에게 보여주거나 화면 캡처에 담지 마세요. (GitHub CLI `gh`에 로그인돼 있으면 스크립트가 알아서 받아 오므로 이 과정이 필요 없습니다.)
 
 옵션
 
@@ -78,7 +109,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows-runner-setup.ps1 -Rep
 ## 등록 해제
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\windows-runner-setup.ps1 -Repo caiperjh000-lab/claude-discord-bot -Remove
+powershell -ExecutionPolicy Bypass -File .\scripts\windows-runner-setup.ps1 -Repo 소유자/저장소 -Remove
 ```
 
 서비스를 내리고 저장소에서 실행기를 지웁니다. `C:\actions-runner` 폴더는 남으니 필요 없으면 직접 지우세요.
