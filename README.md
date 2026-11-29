@@ -581,6 +581,16 @@ ssh -o BatchMode=yes -o ConnectTimeout=10 me@100.101.102.103 'sudo -n reboot'
 
 밖에서 PC에 접속하고(Tailscale, SSH, RustDesk) 자원 사용 기록을 보는(Beszel) 방법, 부팅할 때 봇을 자동으로 켜는 방법은 [docs/remote-access.md](docs/remote-access.md)에 정리했습니다.
 
+### 윈도우 PC에서 자동으로 시험 돌리기
+
+내 윈도우 PC를 이 저장소의 깃허브 액션 실행기(self-hosted runner)로 등록하면, 코드를 올릴 때마다 그 PC에서 시험이 자동으로 돕니다. 관리자 권한 PowerShell에서 아래 한 줄이면 필요한 프로그램(Git, Node.js) 설치부터 실행기 등록까지 합니다. `-Drivers`를 붙이면 윈도우 업데이트로 장치 드라이버도 설치합니다.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\windows-runner-setup.ps1 -Repo 소유자/저장소 -Drivers
+```
+
+비공개 저장소에만 등록하고, 받은 파일의 해시를 확인하며, 권한이 낮은 서비스 계정으로 돕니다. 처음에는 `-DryRun`을 붙여 무엇을 할지 먼저 확인하세요. 자세한 내용은 [docs/windows-runner.md](docs/windows-runner.md)에 있습니다.
+
 ### 오너 · 리뷰어 · 중재자
 
 ```
@@ -804,4 +814,5 @@ Claude Code는 오래 쓰면 대화, 연 파일, 지침이 계속 쌓여서 둔�
 - **진행 상황 표시와 채팅 승인**은 Claude Code의 스트림 출력(`--output-format stream-json`)과 권한 요청 전달 기능을 씁니다. Claude Code 2.1.331에서 확인했습니다. Claude Code를 업데이트한 뒤 이 기능들이 이상하게 동작하면 `PROGRESS=off`, `APPROVALS=off`로 끄면 예전 방식으로 실행됩니다.
 - **다른 기기 관리**는 가짜 ssh로만 확인했습니다. 실제 우분투 데스크탑에 접속해서는 아직 돌려 보지 못했습니다.
 - 봇이 디스코드에서 상태 메시지를 고치고 지우는 것, 버튼을 누르는 것, 웹후크로 역할 이름을 바꿔 올리는 것은 실제 디스코드 서버에서 아직 확인하지 못했습니다 (디스코드를 흉내 낸 대역으로만 확인). 처음 켤 때 한 번 직접 확인해 보세요.
+- **윈도우 실행기 설치 스크립트**(`scripts/windows-runner-setup.ps1`)는 실제 윈도우 PC에서 아직 돌려 보지 못했습니다. `-DryRun`으로 먼저 확인하세요.
 - **승인할 때의 코드 입력창**과 **샌드박스(`SANDBOX`)**도 실제 디스코드와 Claude Code에서는 아직 확인하지 못했습니다. 샌드박스는 `-p` 실행에서의 동작이 문서에 자세히 나와 있지 않으니, 켠 뒤 `!status`와 간단한 셸 명령으로 먼저 확인해 보세요.
