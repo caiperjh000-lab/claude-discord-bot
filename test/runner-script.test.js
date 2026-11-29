@@ -53,3 +53,19 @@ test("워크플로는 내 PC에서 남의 코드를 돌리지 않는다", () => 
   assert.match(workflow, /persist-credentials: false/);
   assert.match(workflow, /timeout-minutes: \d+/);
 });
+
+test("해시를 공지 글의 두 가지 표기에서 모두 읽는다", () => {
+  const m = text.match(/\[regex\]::Escape\(\$zipName\) \+ '([^']+)'/);
+  assert.ok(m, "해시 찾는 식");
+  const zip = "actions-runner-win-x64-2.338.0.zip";
+  const re = new RegExp(zip.replace(/\./g, "\\.") + m[1]);
+  const hash = "f48e0750a21812bca5f82de5f7f5aeae71abee647fab5a582f1742d07eba455f";
+  assert.equal(re.exec(`- ${zip} <!-- BEGIN SHA win-x64 -->${hash}<!-- END SHA win-x64 -->`)[1], hash);
+  assert.equal(re.exec(`${zip} ${hash}`)[1], hash);
+  assert.equal(re.exec(`actions-runner-win-arm64-2.338.0.zip ${hash}`), null, "다른 파일의 해시는 쓰지 않음");
+});
+
+test("powershell -File 로 실행해도 -Tools 목록과 gh 오류 출력에 걸리지 않는다", () => {
+  assert.match(text, /\$Tools = @\(\$Tools \| ForEach-Object \{ "\$_"\.Split\(","\) \}/);
+  assert.doesNotMatch(text, /2>\$null/, "PowerShell 5.1에서 멈추는 쓰기");
+});

@@ -71,6 +71,8 @@ if ($Name -notmatch '^[A-Za-z0-9._-]{1,64}$') { Fail "-Name은 영문, 숫자, �
 if ($Labels -and $Labels -notmatch '^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$') { Fail "-Labels는 쉼표로 나눈 영문 라벨이어야 합니다. 예: windows-pc,gpu" }
 if ($Token -and $Token -notmatch '^[A-Za-z0-9_-]{20,}$') { Fail "-Token 값이 등록 토큰 꼴이 아닙니다." }
 $known = @("git", "node", "python", "gh")
+# "powershell -File"로 실행하면 git,node 가 한 덩어리로 들어오므로 쉼표로 다시 나눈다
+$Tools = @($Tools | ForEach-Object { "$_".Split(",") } | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ })
 foreach ($t in $Tools) { if ($known -notcontains $t) { Fail "-Tools에 쓸 수 있는 것: $($known -join ', ')  (받은 값: $t)" } }
 $Dir = [IO.Path]::GetFullPath($Dir)
 if ($Dir.Length -gt 40) { Warn "설치 폴더 경로가 깁니다. 윈도우의 경로 길이 제한에 걸리지 않게 C:\actions-runner 같은 짧은 경로를 권합니다." }
@@ -87,11 +89,22 @@ $apiHeaders = @{ "User-Agent" = "windows-runner-setup"; "Accept" = "application/
 function Get-RunnerToken([string]$Kind) {
     if ($Token) { return $Token }
     if (Test-Command "gh") {
-        & gh auth status 2>$null | Out-Null
-        if ($LASTEXITCODE -eq 0) {
-            Say "gh로 토큰을 받는 중..."
-            $t = (& gh api -X POST "repos/$Repo/actions/runners/$Kind" --jq ".token" 2>$null)
-            if ($LASTEXITCODE -eq 0 -and $t -match '^[A-Za-z0-9_-]{20,}$') { return $t }
+        # 윈도우 PowerShell 5.1은 "Stop" 상태에서 외부 프로그램의 오류 출력을 만나면 멈추므로 잠깐 풀어 둔다
+        $t = ""
+        $loggedIn = $false
+        $oldEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & gh auth status 2>&1 | Out-Null
+            $loggedIn = ($LASTEXITCODE -eq 0)
+            if ($loggedIn) {
+                Say "gh로 토큰을 받는 중..."
+                $out = & gh api -X POST "repos/$Repo/actions/runners/$Kind" --jq ".token" 2>&1
+                if ($LASTEXITCODE -eq 0) { $t = ("$($out | Select-Object -Last 1)").Trim() }
+            }
+        } catch { } finally { $ErrorActionPreference = $oldEap }
+        if ($t -match '^[A-Za-z0-9_-]{20,}$') { return $t }
+        if ($loggedIn) {
             Warn "gh로 토큰을 받지 못했습니다 (저장소 관리 권한이 필요합니다). 직접 입력을 받습니다."
         }
     }
@@ -240,8 +253,15 @@ if ($configured) {
     if ($url -notmatch '^https://github\.com/actions/runner/releases/download/') { Fail "받을 주소가 깃허브 공식 배포 주소가 아닙니다: $url" }
     # 배포 공지에 적힌 해시
     $expected = ""
-    $m = [regex]::Match("$($rel.body)", "BEGIN SHA win-$arch -->\s*([0-9a-fA-F]{64})\s*<!-- END SHA win-$arch")
+    $m = [regex]::Match("$($rel.body)", [regex]::Escape($zipName) + '\s*(?:<!--[^>]*-->)?\s*([0-9a-fA-F]{64})')
     if ($m.Success) { $expected = $m.Groups[1].Value.ToLower() }
+    # 깃허브가 파일마다 따로 알려주는 해시 (있으면 이것도 본다)
+    $digestProp = $asset.PSObject.Properties["digest"]
+    if ($digestProp -and "$($digestProp.Value)" -match '^sha256:([0-9a-fA-F]{64})$') {
+        $digest = $Matches[1].ToLower()
+        if ($expected -and $expected -ne $digest) { Fail "공지된 해시와 깃허브가 알려준 파일 해시가 서로 다릅니다. 중단합니다." }
+        $expected = $digest
+    }
     if (-not $expected -and -not $SkipHashCheck) {
         Fail "배포 공지에서 파일 해시를 찾지 못해 받은 파일을 확인할 수 없습니다. 그래도 진행하려면 -SkipHashCheck 를 붙이세요 (권하지 않음)."
     }
