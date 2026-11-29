@@ -18,8 +18,6 @@
 
 Claude Code **2.1.331**에서 실제로 실행해 확인했습니다. 2.1.259 이상이 필요합니다 (`claude --version`, 업데이트는 `claude update`).
 
-> 이전 Python 버전은 [`python` 브랜치](https://github.com/caiperjh000-lab/claude-discord-bot/tree/python)에 남아 있습니다.
-
 ## 목차
 
 - [설치](#설치): 디스코드 봇 만들기, OS별 설치, 설정, 실행
