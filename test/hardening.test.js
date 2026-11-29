@@ -53,7 +53,9 @@ async function say(text, { attachments = [], cid = "c1" } = {}) {
 const image = (name = "shot.png") => ({ name, size: PNG.length, contentType: "image/png", download: async () => PNG });
 const old = (file) => fs.utimesSync(file, new Date(Date.now() - 5 * 3600_000), new Date(Date.now() - 5 * 3600_000));
 
-test("Claude에게 봇의 비밀값을 환경변수로 넘기지 않는다", async () => {
+// 가짜 Claude는 스크립트 파일이라 윈도우에서는 바로 실행할 수 없다. 가짜 Claude를 실행하는 시험은 윈도우에서 건너뛴다.
+const needsFake = { skip: process.platform === "win32" };
+test("Claude에게 봇의 비밀값을 환경변수로 넘기지 않는다", needsFake, async () => {
   await say("!unlock " + code());
   assert.match(await say("안녕"), /^ok/);
   const env = JSON.parse(fs.readFileSync(path.join(tmp, "child-env.json"), "utf8"));
@@ -109,7 +111,7 @@ test("첨부 폴더가 링크로 바뀌어 있으면 따라가지 않는다 (작
   assert.equal(fs.readdirSync(dir).length, 1, "새 그림은 정상 저장");
 });
 
-test("!lock은 하던 작업도 멈춘다", async () => {
+test("!lock은 하던 작업도 멈춘다", needsFake, async () => {
   const busy = say("HANG", { cid: "c2" });
   for (let i = 0; i < 100 && bot.running.size === 0; i++) await new Promise((r) => setTimeout(r, 30));
   assert.equal(bot.running.size, 1);
@@ -132,7 +134,7 @@ test("사용자가 보낸 글로는 '수상한 시도' 숫자를 부풀릴 수 �
   assert.deepEqual(countAlerts(lines, now - 3600_000).unlockFail, 0);
 });
 
-test("기본 금지 규칙은 설정과 상관없이 항상 적용된다", async () => {
+test("기본 금지 규칙은 설정과 상관없이 항상 적용된다", needsFake, async () => {
   await say("!unlock " + code());
   await say("안녕");
   const args = JSON.parse(fs.readFileSync(path.join(tmp, "child-args.json"), "utf8"));

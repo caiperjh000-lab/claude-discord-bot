@@ -110,7 +110,13 @@ test("봇이 실행하는 프로그램에 비밀값을 넘기지 않는다", asy
   const forGit = childEnv(process.env);
   assert.equal("DISCORD_BOT_TOKEN" in forGit, false);
   assert.equal("TOTP_SECRET" in forGit, false);
-  assert.equal(forGit.PATH, process.env.PATH, "나머지는 그대로");
+  // 윈도우는 이름이 Path라서 대소문자를 가리지 않고 찾는다
+  const pathKey = Object.keys(forGit).find((k) => k.toUpperCase() === "PATH");
+  assert.equal(forGit[pathKey], process.env.PATH, "나머지는 그대로");
+  const { gitDevNull, gitSafety } = await import("../security.js");
+  assert.equal(gitDevNull("win32"), "NUL", "윈도우의 git은 NUL만 읽는다");
+  assert.equal(gitDevNull("linux"), os.devNull);
+  assert.equal(gitSafety().env.GIT_CONFIG_GLOBAL, gitDevNull());
   const forClaude = childEnv({ ...process.env, ANTHROPIC_API_KEY: "k", anthropic_auth_token: "t", discord_bot_token: "x" }, { forClaude: true });
   for (const k of Object.keys(forClaude)) assert.doesNotMatch(k, /^(DISCORD_BOT_TOKEN|TOTP_SECRET|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)$/i, k);
   assert.equal(childEnv({ A: "1" }, { extra: { B: "2" } }).B, "2");

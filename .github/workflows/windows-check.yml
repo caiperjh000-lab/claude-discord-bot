@@ -30,10 +30,6 @@ jobs:
           node --check security.js
           node --check remote.js
           node --check scripts/setup.js
-      - name: 진단
-        if: always()
-        shell: cmd
-        run: node scripts/_wincheck.mjs
       - name: 시험
         if: always()
         shell: cmd

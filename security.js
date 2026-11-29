@@ -359,8 +359,12 @@ export function unsafeGitConfig(listOutput) {
   return [...new Set(bad)];
 }
 
+// 윈도우의 git은 node가 알려주는 빈 장치 이름(\\\\.\\nul)을 읽지 못하고("Invalid argument") NUL만 받는다.
+// (깃허브의 윈도우 PC, git 2.56에서 확인)
+export const gitDevNull = (platform = process.platform) => (platform === "win32" ? "NUL" : os.devNull);
+
 /** 봇이 git을 돌릴 때 붙이는 옵션과 환경변수: 내 전역 설정·훅·외부 프로그램을 쓰지 않게 한다. */
-export function gitSafety(devNull = os.devNull) {
+export function gitSafety(devNull = gitDevNull()) {
   return {
     args: ["-c", "core.fsmonitor=false", "-c", `core.hooksPath=${devNull}`, "-c", "core.pager=cat", "-c", "protocol.ext.allow=never"],
     env: {
