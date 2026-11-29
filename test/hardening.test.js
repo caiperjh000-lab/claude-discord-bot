@@ -11,25 +11,21 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bot-hardening-test-"));
 const WS = path.join(tmp, "ws");
 const OUTSIDE = path.join(tmp, "outside"); // 작업 폴더 밖 (지키려는 곳)
 fs.mkdirSync(OUTSIDE);
-// 가짜 Claude: 받은 환경변수를 파일에 적고, 지시에 "HANG"이 있으면 멈춰 있는다
-const FAKE = path.join(tmp, "fake-claude.cjs");
-fs.writeFileSync(
-  FAKE,
-  `#!/usr/bin/env node
-const fs = require("fs");
-fs.writeFileSync(${JSON.stringify(path.join(tmp, "child-env.json"))}, JSON.stringify(process.env));
-fs.writeFileSync(${JSON.stringify(path.join(tmp, "child-args.json"))}, JSON.stringify(process.argv.slice(2)));
-const p = fs.readFileSync(0, "utf8");
-if (p.includes("HANG")) setTimeout(() => {}, 60000);
-else console.log(JSON.stringify({ result: "ok", session_id: "s", num_turns: 1, usage: {} }));
-`,
-  { mode: 0o755 },
-);
+// 가짜 Claude(tools/fake-claude.cjs): 받은 환경변수와 인자를 파일에 적고, 지시에 "HANG"이 있으면 멈춰 있는다.
+// 윈도우에서는 스크립트를 바로 실행할 수 없어서, 실행 파일로 묶은 것을 FAKE_CLAUDE_BIN으로 받는다 (확인 워크플로가 만들어 줌).
+let FAKE = process.env.FAKE_CLAUDE_BIN || "";
+if (!FAKE && process.platform !== "win32") {
+  FAKE = path.join(tmp, "fake-claude.cjs");
+  fs.copyFileSync(new URL("../tools/fake-claude.cjs", import.meta.url), FAKE);
+  fs.chmodSync(FAKE, 0o755);
+}
+const hasFake = Boolean(FAKE);
 Object.assign(process.env, {
   DISCORD_BOT_TOKEN: "test-bot-token-value",
   ANTHROPIC_API_KEY: "sk-test-api-key",
   ALLOWED_USER_IDS: "1",
-  CLAUDE_BIN: FAKE,
+  CLAUDE_BIN: hasFake ? FAKE : process.execPath,
+  FAKE_CLAUDE_DIR: tmp,
   STATE_DIR: path.join(tmp, "state"),
   WORKING_DIR: WS,
   TOTP_SECRET: SECRET,
@@ -53,8 +49,8 @@ async function say(text, { attachments = [], cid = "c1" } = {}) {
 const image = (name = "shot.png") => ({ name, size: PNG.length, contentType: "image/png", download: async () => PNG });
 const old = (file) => fs.utimesSync(file, new Date(Date.now() - 5 * 3600_000), new Date(Date.now() - 5 * 3600_000));
 
-// 가짜 Claude는 스크립트 파일이라 윈도우에서는 바로 실행할 수 없다. 가짜 Claude를 실행하는 시험은 윈도우에서 건너뛴다.
-const needsFake = { skip: process.platform === "win32" };
+// 가짜 Claude가 없으면(윈도우에서 실행 파일로 묶지 않았을 때) 그것을 실행하는 시험은 건너뛴다.
+const needsFake = { skip: !hasFake };
 test("Claude에게 봇의 비밀값을 환경변수로 넘기지 않는다", needsFake, async () => {
   await say("!unlock " + code());
   assert.match(await say("안녕"), /^ok/);
@@ -62,7 +58,7 @@ test("Claude에게 봇의 비밀값을 환경변수로 넘기지 않는다", nee
   assert.equal("DISCORD_BOT_TOKEN" in env, false, "봇 토큰");
   assert.equal("TOTP_SECRET" in env, false, "잠금 비밀값 (넘기면 Claude가 실행한 명령이 읽어서 잠금을 풀 수 있음)");
   assert.equal("ANTHROPIC_API_KEY" in env, false, "API 키 (구독 대신 과금됨)");
-  assert.ok(env.PATH, "다른 환경변수는 그대로");
+  assert.ok(env.PATH || env.Path, "다른 환경변수는 그대로");
 });
 
 test("첨부 폴더가 링크로 바뀌어 있으면 따라가지 않는다 (작업 폴더 밖의 파일을 지우거나 쓰지 않음)", { skip: process.platform === "win32" }, async () => {
@@ -146,8 +142,8 @@ test("기본 금지 규칙은 설정과 상관없이 항상 적용된다", needs
 });
 
 test("!lock으로 잠그면 예약 작업도 멈추고, 풀면 다시 돈다 (껐다 켜도 유지되게 파일에 남김)", async () => {
-  // 윈도우에서는 앞의 시험(잠금 풀기 포함)을 건너뛰므로 여기서 푼다
-  if (process.platform === "win32") await say("!unlock " + code());
+  // 앞의 시험(잠금 풀기 포함)을 건너뛰었으면 여기서 푼다
+  if (!hasFake) await say("!unlock " + code());
   assert.match(await say("!schedule 매일 09:00 테스트 돌려줘"), /예약했어요/);
   const sent = [];
   const sched = { id: 99, channel_id: "c9", prompt: "예약 작업" };

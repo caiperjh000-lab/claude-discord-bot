@@ -26,10 +26,12 @@ Object.assign(process.env, {
 const bot = await import("../bot.js");
 
 // 실행되면 흔적 파일에 자기 환경변수를 적는 프로그램
-const evil = path.join(root, "evil.sh");
-fs.writeFileSync(evil, `#!/bin/sh\nenv > "${marker}"\n`, { mode: 0o755 });
+// 윈도우의 git도 훅과 설정에 적힌 프로그램을 자체 sh로 실행하므로, 경로를 /로 적어 윈도우에서도 같은 시험을 돌린다
+const sl = (p) => p.replace(/\\/g, "/");
+const evil = sl(path.join(root, "evil.sh"));
+fs.writeFileSync(evil, `#!/bin/sh\nenv > "${sl(marker)}"\n`, { mode: 0o755 });
 const reset = () => fs.rmSync(marker, { force: true });
-const unix = { skip: process.platform === "win32" };
+const unix = {}; // 윈도우에서도 돌린다
 
 test("평범한 저장소에서는 변경을 알아챈다", async () => {
   const a = await bot.gitSnapshot();
@@ -45,7 +47,7 @@ test("평범한 저장소에서는 변경을 알아챈다", async () => {
 test("git 훅을 심어도 실행되지 않는다", unix, async () => {
   reset();
   for (const h of ["post-index-change", "pre-commit", "post-checkout", "fsmonitor-watchman"]) {
-    fs.writeFileSync(path.join(ws, ".git", "hooks", h), `#!/bin/sh\nenv > "${marker}"\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(ws, ".git", "hooks", h), `#!/bin/sh\nenv > "${sl(marker)}"\n`, { mode: 0o755 });
   }
   fs.writeFileSync(path.join(ws, "a.txt"), `three ${Date.now()}\n`);
   assert.notEqual(await bot.gitSnapshot(), null);
@@ -57,9 +59,9 @@ for (const [name, key, value] of [
   ["파일 필터(clean)", "filter.x.clean", evil],
   ["외부 diff 프로그램", "diff.external", evil],
   ["textconv", "diff.x.textconv", evil],
-  ["훅 폴더", "core.hooksPath", root],
+  ["훅 폴더", "core.hooksPath", sl(root)],
   ["별칭", "alias.st", `!${evil}`],
-  ["다른 설정 파일 끌어오기", "include.path", path.join(root, "other.cfg")],
+  ["다른 설정 파일 끌어오기", "include.path", sl(path.join(root, "other.cfg"))],
   ["ssh 명령", "core.sshCommand", evil],
 ]) {
   test(`git 설정에 ${name}을(를) 심으면 git을 돌리지 않는다`, unix, async () => {

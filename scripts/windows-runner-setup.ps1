@@ -24,6 +24,7 @@ param(
     [string[]]$Tools = @("git", "node"),             # 설치할 프로그램: git, node, python, gh
     [switch]$NoDrivers,                              # 장치 드라이버 설치를 건너뜀 (기본: 윈도우 업데이트로 자동 설치)
     [switch]$Drivers,                                # (예전 옵션. 이제 기본으로 설치하므로 붙여도 달라지지 않음)
+    [switch]$NoRegister,                             # 받아서 풀기까지만 하고 등록은 하지 않음
     [switch]$Remove,                                 # 등록 해제
     [switch]$AllowPublic,                            # 공개 저장소에도 등록 (권하지 않음)
     [switch]$SkipHashCheck,                          # 해시 확인을 건너뜀 (권하지 않음)
@@ -246,6 +247,9 @@ $configured = Test-Path (Join-Path $Dir ".runner")
 if ($configured) {
     Say "$Dir 에 이미 등록된 실행기가 있습니다. 받지 않고 그대로 씁니다."
     Say "다시 등록하려면 먼저 -Remove 로 해제하세요."
+} elseif (Test-Path (Join-Path $Dir "config.cmd")) {
+    # 지난번에 받기까지만 했거나 등록에서 멈춘 경우: 다시 받지 않는다
+    Say "$Dir 에 받아 둔 실행기 파일이 있습니다. 다시 받지 않고 그대로 씁니다."
 } else {
     Say "최신 버전을 확인하는 중..."
     $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/actions/runner/releases/latest" -Headers $apiHeaders -TimeoutSec 30
@@ -306,6 +310,10 @@ if ($DryRun) {
     Say "(미리보기) $Repo 에 '$Name' 이름으로 등록하고(라벨: self-hosted, Windows, $arch, $allLabels), 윈도우 서비스로 실행합니다."
     Say ""
     Say "미리보기라서 아무것도 바꾸지 않았습니다."
+    exit 0
+}
+if ($NoRegister) {
+    Say "받기까지만 했습니다 (-NoRegister). 등록하려면 -NoRegister 를 빼고 다시 실행하세요."
     exit 0
 }
 if (-not $configured) {
