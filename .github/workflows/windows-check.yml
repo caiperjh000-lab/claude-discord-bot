@@ -1,0 +1,52 @@
+# 깃허브가 빌려주는 윈도우 PC(windows-latest)에서 이 저장소가 실제로 도는지 확인한다.
+# 직접 실행할 때만 돈다 (Actions 탭 → 윈도우 확인 → Run workflow).
+# 비공개 저장소에서는 무료 사용 시간을 쓰므로(윈도우는 2배로 계산) 자동으로는 돌리지 않는다.
+name: 윈도우 확인
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 의존 패키지 설치
+        shell: cmd
+        run: call npm install --no-audit --no-fund
+      - name: 봇 코드 문법 확인
+        shell: cmd
+        run: |
+          node --check bot.js
+          node --check security.js
+          node --check remote.js
+          node --check scripts/setup.js
+      - name: 시험
+        if: always()
+        shell: cmd
+        run: call npm test
+      - name: 실행기 설치 스크립트 문법 확인 (윈도우 PowerShell 5.1)
+        if: always()
+        shell: powershell
+        run: |
+          $errs = $null; $tokens = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD\scripts\windows-runner-setup.ps1", [ref]$tokens, [ref]$errs) | Out-Null
+          if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Host "$($_.Extent.StartLineNumber): $($_.Message)" }; exit 1 }
+          Write-Host "문법 오류 없음 (PowerShell $($PSVersionTable.PSVersion))"
+      - name: 실행기 설치 스크립트 미리보기 (드라이버 제외)
+        if: always()
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-runner-setup.ps1 -Repo ${{ github.repository }} -Tools git,node -NoDrivers -DryRun
+      - name: 실행기 설치 스크립트 미리보기 (드라이버 찾기 포함)
+        if: always()
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-runner-setup.ps1 -Repo ${{ github.repository }} -DryRun
