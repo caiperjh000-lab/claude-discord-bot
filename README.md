@@ -583,10 +583,10 @@ ssh -o BatchMode=yes -o ConnectTimeout=10 me@100.101.102.103 'sudo -n reboot'
 
 ### 윈도우 PC에서 자동으로 시험 돌리기
 
-내 윈도우 PC를 이 저장소의 깃허브 액션 실행기(self-hosted runner)로 등록하면, 코드를 올릴 때마다 그 PC에서 시험이 자동으로 돕니다. 관리자 권한 PowerShell에서 아래 한 줄이면 필요한 프로그램(Git, Node.js) 설치부터 실행기 등록까지 합니다. `-Drivers`를 붙이면 윈도우 업데이트로 장치 드라이버도 설치합니다.
+내 윈도우 PC를 이 저장소의 깃허브 액션 실행기(self-hosted runner)로 등록하면, 코드를 올릴 때마다 그 PC에서 시험이 자동으로 돕니다. 관리자 권한 PowerShell에서 아래 한 줄이면 필요한 프로그램(Git, Node.js)과 장치 드라이버(윈도우 업데이트) 설치부터 실행기 등록까지 자동으로 합니다. 드라이버를 건너뛰려면 `-NoDrivers`를 붙이세요.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\windows-runner-setup.ps1 -Repo 소유자/저장소 -Drivers
+powershell -ExecutionPolicy Bypass -File .\scripts\windows-runner-setup.ps1 -Repo 소유자/저장소
 ```
 
 비공개 저장소에만 등록하고, 받은 파일의 해시를 확인하며, 권한이 낮은 서비스 계정으로 돕니다. 처음에는 `-DryRun`을 붙여 무엇을 할지 먼저 확인하세요. 자세한 내용은 [docs/windows-runner.md](docs/windows-runner.md)에 있습니다.

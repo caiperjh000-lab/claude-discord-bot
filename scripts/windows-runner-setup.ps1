@@ -3,7 +3,7 @@
 #
 # 쓰는 법 (관리자 권한 PowerShell에서):
 #   .\scripts\windows-runner-setup.ps1 -Repo 소유자/저장소
-#   .\scripts\windows-runner-setup.ps1 -Repo 소유자/저장소 -Drivers      # 장치 드라이버도 설치
+#   .\scripts\windows-runner-setup.ps1 -Repo 소유자/저장소 -NoDrivers    # 장치 드라이버 설치는 건너뜀
 #   .\scripts\windows-runner-setup.ps1 -Repo 소유자/저장소 -DryRun       # 무엇을 할지만 보여줌
 #   .\scripts\windows-runner-setup.ps1 -Repo 소유자/저장소 -Remove       # 등록 해제
 #
@@ -22,7 +22,8 @@ param(
     [string]$Labels = "windows-pc",                  # 덧붙일 라벨 (self-hosted, Windows, X64는 자동으로 붙음)
     [string]$Dir = "C:\actions-runner",              # 설치 폴더
     [string[]]$Tools = @("git", "node"),             # 설치할 프로그램: git, node, python, gh
-    [switch]$Drivers,                                # 윈도우 업데이트로 장치 드라이버 설치
+    [switch]$NoDrivers,                              # 장치 드라이버 설치를 건너뜀 (기본: 윈도우 업데이트로 자동 설치)
+    [switch]$Drivers,                                # (예전 옵션. 이제 기본으로 설치하므로 붙여도 달라지지 않음)
     [switch]$Remove,                                 # 등록 해제
     [switch]$AllowPublic,                            # 공개 저장소에도 등록 (권하지 않음)
     [switch]$SkipHashCheck,                          # 해시 확인을 건너뜀 (권하지 않음)
@@ -194,9 +195,9 @@ if ($need.Count -gt 0) {
 
 # ── 3. 장치 드라이버 (윈도우 업데이트) ────────────────
 Step "3/5 장치 드라이버"
-if (-not $Drivers) {
-    Say "건너뜁니다. 드라이버도 설치하려면 -Drivers 를 붙여 실행하세요."
-} else {
+if ($NoDrivers) {
+    Say "건너뜁니다 (-NoDrivers)."
+} else { try {
     Say "윈도우 업데이트에서 이 PC에 맞는 드라이버를 찾는 중... (몇 분 걸릴 수 있습니다)"
     $session = New-Object -ComObject Microsoft.Update.Session
     $searcher = $session.CreateUpdateSearcher()
@@ -208,7 +209,8 @@ if (-not $Drivers) {
         foreach ($u in $found.Updates) { Say "  - $($u.Title)" }
         if ($DryRun) {
             Say "(미리보기) 위 드라이버를 설치합니다."
-        } elseif (Confirm-Step "위 드라이버를 설치할까요? (그래픽 드라이버가 바뀌면 화면이 잠깐 깜빡일 수 있습니다)") {
+        } else {
+            Say "자동으로 설치합니다. (그래픽 드라이버가 바뀌면 화면이 잠깐 깜빡일 수 있습니다)"
             $coll = New-Object -ComObject Microsoft.Update.UpdateColl
             foreach ($u in $found.Updates) {
                 if (-not $u.EulaAccepted) { $u.AcceptEula() }
@@ -227,9 +229,12 @@ if (-not $Drivers) {
             elseif ($res.ResultCode -eq 3) { Warn "일부 드라이버만 설치됐습니다. 설정 → Windows 업데이트 → 업데이트 기록에서 확인하세요." }
             else { Warn "드라이버 설치가 끝나지 않았습니다 (결과 코드 $($res.ResultCode)). 설정 → Windows 업데이트에서 다시 시도하세요." }
             if ($res.RebootRequired) { Warn "드라이버를 적용하려면 PC를 다시 시작해야 합니다. 실행기 등록을 마친 뒤 다시 시작하세요." }
-        } else {
-            Say "드라이버 설치를 건너뜁니다."
         }
+    }
+    } catch {
+        # 드라이버 설치가 안 돼도 실행기 등록은 계속한다
+        Warn "드라이버를 설치하지 못했습니다: $($_.Exception.Message)"
+        Say "  설정 → Windows 업데이트 → 고급 옵션 → 선택적 업데이트에서 직접 설치할 수 있습니다. 실행기 등록은 계속합니다."
     }
     Say "참고: 최신 그래픽 드라이버(게임·AI용)는 윈도우 업데이트보다 제조사(NVIDIA 앱 등)가 더 빨리 내놓습니다."
 }

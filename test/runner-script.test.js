@@ -69,3 +69,9 @@ test("powershell -File 로 실행해도 -Tools 목록과 gh 오류 출력에 걸
   assert.match(text, /\$Tools = @\(\$Tools \| ForEach-Object \{ "\$_"\.Split\(","\) \}/);
   assert.doesNotMatch(text, /2>\$null/, "PowerShell 5.1에서 멈추는 쓰기");
 });
+
+test("드라이버는 기본으로 자동 설치하고, 실패해도 등록은 계속한다", () => {
+  assert.match(text, /if \(\$NoDrivers\)/);
+  assert.doesNotMatch(text, /if \(-not \$Drivers\)/);
+  assert.match(text, /드라이버를 설치하지 못했습니다/);
+});

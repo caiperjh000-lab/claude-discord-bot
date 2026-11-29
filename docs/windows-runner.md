@@ -12,11 +12,11 @@
 # 무엇을 할지 미리 보기 (아무것도 바꾸지 않음)
 powershell -ExecutionPolicy Bypass -File .\scripts\windows-runner-setup.ps1 -Repo caiperjh000-lab/claude-discord-bot -DryRun
 
-# 설치 (필요한 프로그램 + 실행기 등록)
+# 설치 (필요한 프로그램 + 장치 드라이버 + 실행기 등록)
 powershell -ExecutionPolicy Bypass -File .\scripts\windows-runner-setup.ps1 -Repo caiperjh000-lab/claude-discord-bot
 
-# 장치 드라이버까지 설치
-powershell -ExecutionPolicy Bypass -File .\scripts\windows-runner-setup.ps1 -Repo caiperjh000-lab/claude-discord-bot -Drivers
+# 장치 드라이버는 건너뛰고 설치
+powershell -ExecutionPolicy Bypass -File .\scripts\windows-runner-setup.ps1 -Repo caiperjh000-lab/claude-discord-bot -NoDrivers
 ```
 
 스크립트가 하는 일
@@ -25,7 +25,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows-runner-setup.ps1 -Rep
 |---|---|
 | 1. 저장소 확인 | 공개 저장소면 멈춥니다 (아래 "안전" 참고) |
 | 2. 필요한 프로그램 | Git과 Node.js가 없으면 `winget`으로 설치합니다. 이미 있으면 건너뜁니다 |
-| 3. 장치 드라이버 | `-Drivers`를 붙였을 때만, 윈도우 업데이트에서 이 PC에 맞는 드라이버를 찾아 목록을 보여주고 설치합니다 |
+| 3. 장치 드라이버 | 윈도우 업데이트에서 이 PC에 맞는 드라이버를 찾아 목록을 보여주고 자동으로 설치합니다. 설치하지 못해도 등록은 계속합니다 (`-NoDrivers`로 건너뜀) |
 | 4. 실행기 받기 | 깃허브 공식 배포본의 최신 버전을 받아, 파일 해시가 공지된 값과 같은지 확인하고 `C:\actions-runner`에 풉니다 |
 | 5. 등록 | 저장소에 등록하고 윈도우 서비스로 실행합니다 (PC를 켜면 자동으로 시작) |
 
@@ -36,7 +36,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows-runner-setup.ps1 -Rep
 | 옵션 | 뜻 |
 |---|---|
 | `-Repo 소유자/저장소` | 등록할 저장소 (필수) |
-| `-Drivers` | 윈도우 업데이트로 장치 드라이버 설치 |
+| `-NoDrivers` | 장치 드라이버 설치를 건너뜀 (기본은 자동 설치) |
 | `-Tools git,node,python,gh` | 설치할 프로그램 (기본: `git,node`) |
 | `-Name 이름` | 깃허브에 표시될 실행기 이름 (기본: PC 이름) |
 | `-Labels 라벨` | 덧붙일 라벨 (기본: `windows-pc`) |
@@ -58,9 +58,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows-runner-setup.ps1 -Rep
 
 ## 드라이버 설치에 대해
 
-`-Drivers`는 **윈도우 업데이트가 배포하는 드라이버**만 설치합니다. 마이크로소프트가 검증해 배포하는 것이라 출처가 분명하고, 칩셋·랜·오디오·블루투스 같은 대부분의 장치가 여기서 해결됩니다.
+스크립트는 **윈도우 업데이트가 배포하는 드라이버**만 자동으로 설치합니다. 마이크로소프트가 검증해 배포하는 것이라 출처가 분명하고, 칩셋·랜·오디오·블루투스 같은 대부분의 장치가 여기서 해결됩니다.
 
-- 설치하기 전에 찾은 드라이버 목록을 보여주고 확인을 받습니다.
+- 찾은 드라이버 목록을 보여준 뒤 묻지 않고 설치합니다. 미리 목록만 보려면 `-DryRun`을, 건너뛰려면 `-NoDrivers`를 붙이세요.
 - 그래픽 드라이버가 바뀌면 화면이 잠깐 깜빡일 수 있고, 다시 시작이 필요할 수 있습니다.
 - 최신 그래픽 드라이버(게임·로컬 AI용)는 제조사가 더 빨리 내놓습니다. NVIDIA는 NVIDIA 앱에서 받으세요. 이 스크립트는 제조사 사이트에서 드라이버를 받아 오지 않습니다 (출처를 확인할 방법이 없는 파일을 자동으로 설치하지 않기 위해서입니다).
 
