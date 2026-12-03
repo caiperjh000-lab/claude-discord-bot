@@ -88,7 +88,9 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/smoke/ws"
           set +e
+          # 이 단계에서는 Claude Code가 아직 없으므로, 실행 파일 자리에 node를 넣어 둔다 (접속 단계까지만 보므로 실행되지는 않는다)
           out=$(DISCORD_BOT_TOKEN=aaaaaaaaaaaaaaaaaaaaaaaa.bbbbbb.cccccccccccccccccccccccccccc ALLOWED_USER_IDS=123456789012345678 \
+            CLAUDE_BIN="$(node -p process.execPath)" \
             WORKING_DIR="$RUNNER_TEMP/smoke/ws" STATE_DIR="$RUNNER_TEMP/smoke/state" node bot.js 2>&1)
           code=$?
           set -e

@@ -115,13 +115,13 @@ function expandHome(p) {
   return p;
 }
 
-// .env에 윈도우 경로를 큰따옴표로 감싸 적으면 \n, \t 같은 글자가 줄바꿈·탭으로 바뀐다 ("C:\Users\nick\new-app"의 \n).
+// .env에 윈도우 경로를 큰따옴표로 감싸 적으면 경로 안의 \n 이 줄바꿈으로 바뀐다 ("C:\Users\nick\new-app"의 \n 두 군데).
 // 그대로 두면 엉뚱한 폴더 이름으로 알 수 없는 오류가 나므로, 여기서 이유를 알려준다.
 for (const name of ["WORKING_DIR", "STATE_DIR", "CLAUDE_BIN"]) {
   // eslint-disable-next-line no-control-regex
   if (/[\x00-\x1f]/.test((E[name] ?? "").trim())) {
     fail(
-      `[오류] .env의 ${name} 값에 줄바꿈이나 탭이 들어 있습니다. 윈도우 경로를 큰따옴표("...")로 감싸면 \\n, \\t 같은 글자가 줄바꿈·탭으로 바뀝니다.\n` +
+      `[오류] .env의 ${name} 값에 줄바꿈이나 탭이 들어 있습니다. 윈도우 경로를 큰따옴표("...")로 감싸면 경로 안의 \\n 이 줄바꿈으로 바뀝니다 (예: C:\\Users\\nick 의 \\n).\n` +
         `따옴표 없이 적거나 작은따옴표로 감싸세요. 예: ${name}='C:\\Users\\me\\new-project'`,
     );
   }

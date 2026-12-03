@@ -48,7 +48,8 @@ Claude Code **2.1.331**에서 실제로 실행해 확인했습니다. 2.1.259 �
 1. https://discord.com/developers/applications → **New Application** → 왼쪽 **Bot** 메뉴
 2. **Reset Token**으로 토큰을 발급하고 복사해 둡니다. (다시 볼 수 없으니 바로 저장)
 3. 같은 화면에서 **Message Content Intent**를 켭니다.
-4. **OAuth2 → URL Generator**에서 `bot`을 선택하고, 권한은 `Send Messages`, `Read Message History`만 고릅니다.
+4. **OAuth2 → URL Generator**에서 `bot`을 선택하고, 권한은 `Send Messages`, `Read Message History`, `Embed Links`만 고릅니다.
+   - `Embed Links`(링크 첨부)는 상태·도움말·검토 결과를 색 띠가 있는 카드로 보여주는 데 씁니다. 이 권한이 없으면 같은 내용이 글자로 올라옵니다.
    - 역할별 이름 표시(선택 기능)를 쓸 계획이면 `Manage Webhooks`도 함께 고릅니다. 나중에 서버 설정에서 켜도 됩니다.
 5. 생성된 URL로 본인 서버에 봇을 초대합니다.
 6. 본인 사용자 ID 확인: 디스코드 **설정 → 고급 → 개발자 모드** 켜기 → 내 프로필 우클릭 → **ID 복사**
@@ -65,7 +66,7 @@ PowerShell에서 실행합니다. 관리자 권한은 필요 없습니다. Claud
 ```powershell
 # 1. Node.js, Git 설치 (이미 있으면 건너뛰기). 설치 후 PowerShell을 새로 여세요.
 #    첫 줄은 npm 같은 스크립트가 실행 정책에 막히지 않게 하는 설정입니다 (내 계정에만 적용, 한 번만)
-Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned -Force
 winget install OpenJS.NodeJS.LTS
 winget install Git.Git
 
@@ -105,11 +106,13 @@ npm run setup
 
 - 명령으로도 됩니다: `.\manage.bat start`, `stop`, `restart`, `status`, `log`.
 - 봇이 이미 켜져 있으면 하나 더 켜지 않습니다. 두 개가 켜지면 같은 메시지에 두 번 답하기 때문입니다.
-- 봇이 오류로 꺼지면 다시 켜지지는 않습니다. 디스코드에서 답이 없으면 `manage.bat` → 4번으로 로그를 보고 1번으로 켜세요.
+- PC를 켠 직후라 인터넷이 아직 안 잡혔으면, 봇은 꺼지지 않고 잡힐 때까지 다시 시도합니다 (5초, 10초… 최대 1분 간격).
+- 그 밖의 오류로 봇이 꺼지면 다시 켜지지는 않습니다. 디스코드에서 답이 없으면 `manage.bat` → 4번으로 로그를 보고 1번으로 켜세요.
+- 봇 폴더가 여러 개여도 됩니다. `manage.bat`은 자기 폴더의 봇만 켜고 끕니다. 자동 시작은 PC에 하나만 등록되므로, 마지막에 등록한 폴더의 봇이 켜집니다.
 - 창에서 직접 보며 켜고 싶으면 `start.bat`을 더블클릭하세요. 창을 닫으면 봇도 꺼집니다. PowerShell에서 `npm start`를 칠 때는 먼저 `cd 봇폴더`를 해야 합니다 (새 창은 `C:\WINDOWS\system32`에서 열려서 `Could not read package.json` 오류가 납니다).
-- `npm install -g`로 설치한 Claude Code는 `claude.cmd` 배치 파일이라 봇이 직접 실행하지 못합니다. 그 경우 `.env`의 `CLAUDE_BIN`에 `claude.exe`의 전체 경로를 넣으세요. (`where.exe claude`로 확인)
+- `npm install -g`로 설치한 Claude Code도 봇이 찾아 씁니다 (`%APPDATA%\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe`). 공식 설치 프로그램으로 설치한 것이 함께 있으면 그것을 먼저 씁니다. 그래도 "배치 파일이라 직접 실행할 수 없습니다"가 나오면 공식 설치 프로그램으로 설치하거나, `.env`의 `CLAUDE_BIN`에 `claude.exe`의 전체 경로를 넣으세요.
 - 봇은 `claude`를 PATH에서 먼저 찾고, 없으면 공식 설치 위치인 `%USERPROFILE%\.local\bin\claude.exe`도 찾습니다. 그래서 설치 직후 PATH가 아직 반영되지 않은 창에서 켜도 됩니다.
-- 1번의 `Set-ExecutionPolicy`를 건너뛰었다가 `npm`이 "스크립트를 실행할 수 없다"며 막히면, 그 줄을 한 번 실행한 뒤 다시 하세요.
+- 1번의 `Set-ExecutionPolicy`를 건너뛰었다가 `npm`이 "스크립트를 실행할 수 없다"며 막히면, 그 줄을 한 번 실행한 뒤 다시 하세요. (`-Force`를 빼고 실행하면 확인을 묻는데, 그때는 `Y`를 눌러야 적용됩니다.)
 - WSL을 쓴다면 아래 **Linux** 방법을 WSL 터미널 안에서 그대로 따르세요.
 
 </details>
@@ -138,8 +141,12 @@ npm install
 # 5. 작업 폴더를 만들고, 물음에 답하며 설정 (③ 설정 참고)
 git init ~/claude-workspace
 npm run setup
+
+# 6. 터미널을 닫아도 계속 돌도록 뒤에서 켜기
+./manage.sh start
 ```
 
+- 켜고 끄기는 `./manage.sh`로 합니다 (메뉴는 아래 **Linux**의 표와 같습니다). macOS에서는 자동 시작 등록이 되지 않으니, 재시동한 뒤에는 `./manage.sh start`로 다시 켜세요.
 - `claude`를 찾지 못한다고 나오면 터미널을 새로 여세요.
 
 </details>
@@ -171,8 +178,31 @@ npm install
 # 5. 작업 폴더를 만들고, 물음에 답하며 설정 (③ 설정 참고)
 git init ~/claude-workspace
 npm run setup
+
+# 6. 컴퓨터를 켜면 자동으로 켜지게 등록하고, 지금 켜기
+./manage.sh install
 ```
 
+`봇을 켰습니다`와 함께 로그에 `로그인: 봇이름`이 보이면 성공입니다. 디스코드에서 봇에게 DM으로 `!help`를 보내 보세요.
+
+**켜고 끄기는 봇 폴더의 `./manage.sh`**로 합니다. 그냥 실행하면 메뉴가 나오고, `./manage.sh start`처럼 바로 시킬 수도 있습니다. 관리자 권한(sudo)은 필요 없습니다.
+
+| 메뉴 | 명령 | 하는 일 |
+|---|---|---|
+| 1. 켜기 | `start` | 터미널을 닫아도 계속 돌도록 뒤에서 켭니다 |
+| 2. 끄기 | `stop` | 끕니다. 실행 중인 Claude 작업도 함께 멈춥니다 |
+| 3. 다시 켜기 | `restart` | `.env`를 바꾼 뒤 적용할 때 씁니다 |
+| 4. 로그 보기 | `log` | 봇이 남긴 기록(`logs/bot.log`, `logs/bot.err.log`)의 끝부분을 보여줍니다 |
+| 5. 자동 시작 등록 | `install` | 컴퓨터를 켜면 뒤에서 켜집니다 (systemd 사용자 서비스 `claude-discord-bot`). 오류로 꺼지면 30초 뒤 다시 켭니다 |
+| 6. 자동 시작 해제 | `uninstall` | 등록을 지우고 봇을 끕니다 |
+| 7. 기능 시험 | `test` | 설정 점검, 중재자를 포함한 흐름 시험, 실제 Claude 시험 ([docs/testing.md](docs/testing.md)) |
+
+- 상태만 보려면 `./manage.sh status`, 지금 터미널에서 보면서 켜려면 `./manage.sh foreground`(또는 `npm start`)를 씁니다. `Ctrl+C`로 끄면 하던 Claude 작업도 함께 멈춥니다.
+- "실행 권한이 없다"고 나오면 `bash manage.sh`로 부르세요.
+- 자동 시작을 등록하면 로그인하지 않아도(재부팅 직후, ssh를 끊은 뒤에도) 봇이 돕니다. 등록할 때 "로그인해 있는 동안에만 돕니다"라고 나오면 안내된 `sudo loginctl enable-linger 사용자이름`을 한 번 실행하세요.
+- 자동 시작은 내 터미널의 PATH를 그대로 적어 두므로, nvm으로 설치한 Node.js나 `~/.local/bin`의 `claude`도 찾습니다. Node.js를 다른 버전으로 바꿨으면 `./manage.sh install`을 다시 하세요.
+- systemd를 쓸 수 없는 곳(도커, WSL1 등)에서는 `./manage.sh start`로 켜고, 자동 시작은 안내되는 cron 한 줄로 등록합니다.
+- apt 기본 저장소의 nodejs(18)로는 봇이 켜지지 않습니다. 그 경우 봇이 "Node.js가 너무 오래됐습니다"라고 알려 줍니다. 위 1번처럼 새 버전을 설치하세요.
 - 화면이 없는 서버라서 브라우저 로그인이 안 되면, `claude setup-token`으로 구독 토큰을 만들어 `.env`에 `CLAUDE_CODE_OAUTH_TOKEN=토큰` 한 줄을 추가하세요. 이 토큰도 봇 토큰처럼 비밀입니다.
 - `claude`를 찾지 못한다고 나오면 터미널을 새로 열거나 `~/.local/bin`이 PATH에 있는지 확인하세요.
 
@@ -228,7 +258,8 @@ ALLOWED_USER_IDS=①에서 복사한 내 사용자 ID
 
 - `WORKING_DIR`: Claude가 작업할 폴더. 기본값은 홈 폴더의 `claude-workspace`입니다. 다른 프로젝트 폴더를 쓰려면 그 경로로 바꾸세요. **git 저장소여야** 검토 기능이 제대로 동작합니다.
 - 봇 폴더와 작업 폴더는 서로 다른 폴더로 두세요.
-- `.env`는 봇 폴더에서 실행할 때 자동으로 읽힙니다.
+- `.env`는 어느 폴더에서 켜든 봇 폴더의 것을 읽습니다. (켠 폴더에 `.env`가 따로 있으면 그것을 먼저 씁니다. 봇 코드 하나로 봇을 여러 개 돌릴 때 쓰는 방법입니다.)
+- `.env`에 윈도우 경로를 직접 적을 때는 따옴표 없이 적거나 작은따옴표로 감싸세요 (`WORKING_DIR='C:\Users\me\new-app'`). 큰따옴표로 감싸면 `\n` 같은 글자가 줄바꿈으로 바뀌어 경로가 깨집니다. `npm run setup`으로 넣으면 알아서 맞게 적습니다.
 - 설정을 바꾼 뒤에는 봇을 껐다 켜야 적용됩니다.
 
 ### ④ 실행
@@ -239,11 +270,15 @@ ALLOWED_USER_IDS=①에서 복사한 내 사용자 ID
 npm start
 ```
 
-`로그인: 봇이름` 로그가 보이면 성공입니다. 이어서 터미널에 **현재 설정 요약**(작업 폴더, 알림, 검토, 보안 기능이 켜졌는지)이 나옵니다. 디스코드에서 봇에게 DM으로 `!help`를 보내 보세요. 끌 때는 `Ctrl+C`를 누릅니다.
+`로그인: 봇이름` 로그가 보이면 성공입니다. 이어서 터미널에 **현재 설정 요약**(작업 폴더, 알림, 검토, 보안 기능이 켜졌는지)이 나옵니다. 디스코드에서 봇에게 DM으로 `!help`를 보내 보세요. 끌 때는 `Ctrl+C`를 누릅니다. 하던 Claude 작업이 있으면 그것부터 멈추고 꺼집니다.
 
-Windows에서는 봇 폴더의 `manage.bat`으로 창 없이 켜고 끄거나, PC를 켜면 자동으로 켜지게 할 수 있습니다 (위 **Windows** 설치의 표 참고). 창에서 직접 보며 켜려면 `start.bat`을 더블클릭하세요.
+이렇게 켠 봇은 터미널을 닫으면 함께 꺼집니다. 계속 켜 두려면 관리 도구를 쓰세요.
 
-**잘 동작하는지 한 번에 확인하기**: `npm run selftest -- all` (Windows는 `manage.bat` → 7. 기능 시험). 설정 점검, 가짜 Claude로 오너·리뷰어·중재자의 모든 경우, 진짜 Claude로 중재자까지 확인합니다. 진짜 Claude 시험만 사용량이 들고, 내 작업 폴더는 건드리지 않습니다. 디스코드에서 직접 확인할 목록과 함께 [docs/testing.md](docs/testing.md)에 정리해 두었습니다.
+- **Windows**: 봇 폴더의 `manage.bat`으로 창 없이 켜고 끄거나, PC를 켜면 자동으로 켜지게 합니다 (위 **Windows** 설치의 표 참고). 창에서 직접 보며 켜려면 `start.bat`을 더블클릭하세요.
+- **Linux · macOS**: 봇 폴더의 `./manage.sh`로 뒤에서 켜고 끕니다. Linux에서는 `./manage.sh install`로 컴퓨터를 켜면 자동으로 켜지게 할 수 있습니다 (위 **Linux** 설치의 표 참고).
+- pm2를 쓴다면 `pm2 start bot.js --name claude-bot`으로 켜면 됩니다.
+
+**잘 동작하는지 한 번에 확인하기**: `npm run selftest -- all` (Windows는 `manage.bat` → 7. 기능 시험, Linux·macOS는 `./manage.sh test`). 설정 점검, 가짜 Claude로 오너·리뷰어·중재자의 모든 경우, 진짜 Claude로 중재자까지 확인합니다. 진짜 Claude 시험만 사용량이 들고, 내 작업 폴더는 건드리지 않습니다. 디스코드에서 직접 확인할 목록과 함께 [docs/testing.md](docs/testing.md)에 정리해 두었습니다.
 
 Claude Code와 디스코드 없이 돌아가는 단위 시험도 있습니다.
 
@@ -255,12 +290,18 @@ npm test
 
 | 증상 | 확인할 것 |
 |---|---|
-| `DISCORD_BOT_TOKEN이 비어 있습니다` | `npm run setup`을 했는지, 봇 폴더에서 실행했는지 |
+| `DISCORD_BOT_TOKEN이 비어 있습니다` | `npm run setup`을 했는지 |
 | `ALLOWED_USER_IDS가 비어 있습니다` | `.env`에 사용자 ID를 넣었는지 |
+| `Node.js가 너무 오래돼서 봇을 켤 수 없습니다` | Node.js 20.12 이상을 설치했는지 (우분투·데비안의 apt 기본 버전은 18) |
 | `'claude' 실행 파일을 찾을 수 없습니다` | 터미널을 새로 열었는지, `claude --version`이 되는지 |
-| `Cannot find package 'discord.js'` | 봇 폴더에서 `npm install`을 했는지 |
-| `Used disallowed intents` 오류로 종료 | 개발자 포털에서 **Message Content Intent**를 켰는지 |
+| `시작 실패: 필요한 패키지가 설치돼 있지 않습니다` | 봇 폴더에서 `npm install`을 했는지 |
+| `시작 실패: 디스코드가 봇 토큰을 거부했습니다` | 개발자 포털에서 토큰을 새로 받아 `npm run setup`으로 다시 넣었는지 |
+| `시작 실패: Message Content Intent가 꺼져 있습니다` | 개발자 포털에서 **Message Content Intent**를 켰는지 |
+| `디스코드에 연결하지 못했습니다 … 다시 시도합니다`가 계속 나옴 | 인터넷 연결. 연결되면 봇이 저절로 접속합니다 |
+| `WORKING_DIR 값에 줄바꿈이나 탭이 들어 있습니다` | `.env`의 경로를 큰따옴표로 감싸지 않았는지 (따옴표 없이 또는 작은따옴표로) |
 | 봇이 메시지에 반응하지 않음 | DM이나 멘션으로 보냈는지, 내 ID가 `ALLOWED_USER_IDS`에 있는지 |
+| 상태·도움말이 카드가 아니라 글자로 보임 | 서버에서 봇 역할에 **링크 첨부**(Embed Links) 권한이 있는지 (없어도 내용은 같습니다) |
+| 슬래시(`/`) 명령이 예전 이름으로 보임 | 디스코드에서 `Ctrl+R`을 눌러 새로 고쳤는지 |
 | 답장이 인증 오류 | `claude auth status`로 로그인 상태 확인 |
 
 ## 사용법
@@ -322,17 +363,38 @@ src/app.js의 로그인 함수에 입력 검증 추가해줘
 
 봇은 `ALLOWED_TOOLS`에 적힌 셸 명령 목록을 Claude에게 알려줍니다. 그래서 Claude는 허용된 명령으로 결과를 확인하고, 한 명령이 거부됐다고 다른 허용된 명령까지 포기하지 않습니다.
 
+**카드로 보이는 것**
+
+Claude가 쓴 답과 작업 결과는 글 그대로 올라오고, 봇이 정리해서 보여주는 것은 색 띠가 있는 카드로 올라옵니다. 색만 봐도 상태를 알 수 있습니다 (초록: 정상·완료, 노랑: 확인 필요, 빨강: 실패, 회색: 중단).
+
+| 카드 | 언제 |
+|---|---|
+| 📖 명령어 | `!도움말` |
+| 📋 현재 상태 | `!상태` (작업, 예약, 대화, 작업 폴더, 허용 도구, 검토, 알림, 보안) |
+| 📈 Claude 사용량 · 📊 대화 길이 · 🖥️ PC 상태 · 🛡️ 보안 점검 | `!사용량`, `!맥락`, `!시스템`, `!보안` |
+| ⏰ 예약 목록 | `!예약 목록` |
+| 🔍 리뷰어 검토 · ⚖️ 중재 · 최종 수정 확인 | 검토(`!검토`) 중. 제목에 판정이 한국어로 나옵니다 (✅ 승인, ✏️ 수정 요청, 오너 작업 확정, 수정 지시, 사람이 결정) |
+| ✅ 작업 완료 · ⚠️ 작업 미완료 · 🛑 작업 중단 | 검토가 끝났을 때. 아래에 검토·수정 횟수와 걸린 시간이 나옵니다 |
+
+- 서버 채널에서 봇에게 **링크 첨부**(Embed Links) 권한이 없으면 카드 대신 같은 내용을 글자로 올립니다. DM에서는 권한과 상관없이 카드로 보입니다.
+- 카드에 들어가지 않을 만큼 긴 내용(긴 검토 의견 등)은 글자로 나눠 올립니다.
+
 ### 진행 상황 표시
 
 Claude가 도구를 쓰기 시작하면 봇이 상태 메시지를 하나 올리고, 단계가 늘 때마다 **그 메시지를 고쳐서** 보여줍니다 (`PROGRESS`, 기본 켜짐). 새 메시지를 계속 보내지 않으므로 알림이 쌓이지 않습니다.
 
 ```
-⚙️ 작업 중 · 4단계 · 38초
-읽기: src/app.js
-수정: src/app.js
-실행: npm test
+┃ ⚙️ 작업 중
+┃ ✓ 읽기: src/app.js
+┃ ✓ 수정: src/app.js
+┃ ▸ 실행: npm test
+┃ 4단계 · 38초
+  [ 🛑 중단 ]
 ```
 
+- 색 띠가 있는 카드로 보입니다. 띠 색은 누가 일하는지에 따라 다릅니다 (오너 파랑, 리뷰어 보라, 중재자 주황).
+- 끝난 단계는 `✓`, 지금 하는 단계는 `▸`로 표시합니다.
+- **[중단] 버튼**을 누르면 그 작업을 바로 멈춥니다 (`!중단`과 같습니다). Claude가 띄운 테스트나 서버도 함께 끝납니다. 허용된 사용자만 누를 수 있습니다.
 - 최근 5단계와 지금까지의 단계 수, 걸린 시간을 보여줍니다. 약 3초에 한 번까지만 고칩니다.
 - 작업이 끝나면 상태 메시지를 **지우고** 결과를 답장으로 올립니다.
 - 도구를 쓰지 않고 바로 답하는 질문에는 나타나지 않습니다.

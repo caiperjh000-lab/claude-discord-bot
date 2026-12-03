@@ -91,6 +91,13 @@ ssh-keygen -t ed25519
 ssh-copy-id 사용자이름@100.x.y.z
 ```
 
+접속할 기기가 Windows이면 `ssh-copy-id`가 없습니다. PowerShell에서 둘째 줄 대신 아래 두 줄을 실행합니다 (서버의 비밀번호를 한 번 묻습니다).
+
+```powershell
+$key = Get-Content "$env:USERPROFILE\.ssh\id_ed25519.pub" -TotalCount 1
+ssh 사용자이름@100.x.y.z "mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo '$key' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
+```
+
 키로 접속되는 것을 확인한 뒤, 서버에서 비밀번호 로그인을 끕니다. `/etc/ssh/sshd_config`에서:
 
 ```
@@ -178,6 +185,13 @@ ssh-copy-id 사용자@100.x.x.x
 
 # 3. 한 번 직접 접속해서 기기 확인 질문에 yes (봇은 처음 보는 기기에 접속하지 않습니다)
 ssh 사용자@100.x.x.x 'hostname'
+```
+
+봇이 Windows PC에서 돌아가면 `ssh-copy-id`가 없습니다. 1번과 3번은 PowerShell에서 그대로 실행하고, 2번만 아래 두 줄로 바꿉니다.
+
+```powershell
+$key = Get-Content "$env:USERPROFILE\.ssh\id_ed25519.pub" -TotalCount 1
+ssh 사용자@100.x.x.x "mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo '$key' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
 ```
 
 3번이 비밀번호를 묻지 않고 기기 이름을 보여주면 준비가 끝난 것입니다. 디스코드에서 등록하고 확인합니다.

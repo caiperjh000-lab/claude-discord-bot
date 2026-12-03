@@ -64,7 +64,7 @@ find_node() {
     fi
   done
   # nvm으로 설치한 것 중 가장 높은 버전
-  n=$(ls -d "${NVM_DIR:-$HOME/.nvm}"/versions/node/*/bin/node 2>/dev/null | sort -V 2>/dev/null | tail -n 1)
+  n=$(printf '%s\n' "${NVM_DIR:-$HOME/.nvm}"/versions/node/*/bin/node | sort -V 2>/dev/null | tail -n 1)
   if [ -n "$n" ] && [ -x "$n" ]; then
     printf '%s\n' "$n"
     return 0
