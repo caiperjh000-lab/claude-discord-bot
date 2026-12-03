@@ -1,0 +1,242 @@
+﻿# 윈도우에서 디스코드 봇을 켜고 끄는 도구
+#
+#   install    PC에 로그인하면 창 없이 자동으로 켜지게 등록하고, 지금 켭니다
+#   uninstall  자동 시작 등록을 지웁니다 (켜져 있으면 끕니다)
+#   start      창 없이 켭니다
+#   stop       끕니다 (봇이 실행 중인 Claude 작업도 함께 끝냅니다)
+#   restart    껐다 켭니다. .env를 바꾼 뒤에 씁니다
+#   status     켜져 있는지, 자동 시작이 등록돼 있는지 보여줍니다
+#   log        최근 로그를 보여줍니다
+#   foreground 지금 창에서 켭니다 (start.bat이 씁니다)
+#   run        작업 스케줄러가 쓰는 내부 명령입니다. 직접 쓸 일은 없습니다
+#
+# 관리자 권한은 필요 없습니다. 지금 로그인한 사용자 계정으로만 돕니다.
+param(
+  [ValidateSet('menu', 'install', 'uninstall', 'start', 'stop', 'restart', 'status', 'log', 'foreground', 'run')]
+  [string]$Action = 'menu'
+)
+
+$ErrorActionPreference = 'Stop'
+$BotDir = Split-Path -Parent $PSScriptRoot
+$BotJs = Join-Path $BotDir 'bot.js'
+$LogDir = Join-Path $BotDir 'logs'
+$OutLog = Join-Path $LogDir 'bot.log'
+$ErrLog = Join-Path $LogDir 'bot.err.log'
+$TaskName = 'ClaudeDiscordBot'
+$Self = $PSCommandPath
+
+function Get-NodeExe {
+  $cmd = Get-Command node.exe -ErrorAction SilentlyContinue
+  if ($cmd) { return $cmd.Source }
+  $fallback = Join-Path $env:ProgramFiles 'nodejs\node.exe'
+  if (Test-Path $fallback) { return $fallback }
+  throw 'Node.js(node.exe)를 찾을 수 없습니다. Node.js를 설치한 뒤 다시 하세요.'
+}
+
+# 이 폴더의 봇(node bot.js)이 돌고 있는 프로세스를 찾는다.
+# 창으로 켠 봇(npm start)은 명령줄이 'node bot.js'라 폴더를 알 수 없으므로, 그런 것도 함께 찾는다.
+function Get-BotProcess {
+  $escaped = [regex]::Escape($BotJs)
+  Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object {
+    $cl = $_.CommandLine
+    $cl -and ($cl -match $escaped -or $cl -match '(^|[\s"])bot\.js"?\s*$')
+  }
+}
+
+function Get-BotTask {
+  Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+}
+
+function Test-EnvReady {
+  $envFile = Join-Path $BotDir '.env'
+  if (-not (Test-Path $envFile)) {
+    Write-Host '.env가 없습니다. 먼저 봇 폴더에서 npm run setup 으로 설정하세요.' -ForegroundColor Yellow
+    return $false
+  }
+  if (-not (Test-Path (Join-Path $BotDir 'node_modules\discord.js'))) {
+    Write-Host '패키지가 설치돼 있지 않습니다. 먼저 봇 폴더에서 npm install 을 하세요.' -ForegroundColor Yellow
+    return $false
+  }
+  return $true
+}
+
+function Write-BotState {
+  $procs = @(Get-BotProcess)
+  if ($procs.Count -eq 0) {
+    Write-Host '봇: 꺼져 있음' -ForegroundColor Yellow
+  } else {
+    foreach ($p in $procs) {
+      $since = $p.CreationDate
+      Write-Host ("봇: 켜져 있음 (PID {0}, {1}부터)" -f $p.ProcessId, $since) -ForegroundColor Green
+    }
+    if ($procs.Count -gt 1) {
+      Write-Host '⚠ 봇이 두 개 이상 켜져 있습니다. 같은 메시지에 두 번 답할 수 있으니 stop 후 다시 켜세요.' -ForegroundColor Red
+    }
+  }
+  $task = Get-BotTask
+  if ($task) {
+    Write-Host '자동 시작: 등록됨 (로그인하면 창 없이 켜짐)'
+  } else {
+    Write-Host '자동 시작: 등록 안 됨'
+  }
+}
+
+function Show-Log([int]$Lines = 30) {
+  foreach ($f in @($OutLog, $ErrLog)) {
+    Write-Host ''
+    Write-Host "── $(Split-Path -Leaf $f) (마지막 $($Lines)줄) ──"
+    if (Test-Path $f) {
+      Get-Content $f -Tail $Lines -Encoding UTF8
+    } else {
+      Write-Host '(아직 없음)'
+    }
+  }
+}
+
+# 작업 스케줄러가 부르는 본체: 로그를 남기며 봇을 켜고, 봇이 끝날 때까지 기다린다.
+function Invoke-Run {
+  if (@(Get-BotProcess).Count -gt 0) { return }  # 이미 켜져 있으면 하나 더 켜지 않음
+  New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+  foreach ($f in @($OutLog, $ErrLog)) {
+    if (Test-Path $f) { Move-Item $f ($f -replace '\.log$', '.prev.log') -Force }
+  }
+  $node = Get-NodeExe
+  $p = Start-Process -FilePath $node -ArgumentList ('"{0}"' -f $BotJs) -WorkingDirectory $BotDir `
+    -RedirectStandardOutput $OutLog -RedirectStandardError $ErrLog -WindowStyle Hidden -PassThru
+  $p.WaitForExit()
+}
+
+function Start-Bot {
+  if (@(Get-BotProcess).Count -gt 0) {
+    Write-Host '봇이 이미 켜져 있습니다.'
+    Write-BotState
+    return
+  }
+  if (-not (Test-EnvReady)) { return }
+  if (Get-BotTask) {
+    Start-ScheduledTask -TaskName $TaskName
+  } else {
+    Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @(
+      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"{0}"' -f $Self), 'run'
+    )
+  }
+  # 디스코드에 접속하는 데 몇 초 걸린다
+  for ($i = 0; $i -lt 20; $i++) {
+    Start-Sleep -Seconds 1
+    if ((Test-Path $OutLog) -and (Select-String -Path $OutLog -Pattern '로그인:' -Quiet -Encoding UTF8)) { break }
+    if ($i -gt 3 -and @(Get-BotProcess).Count -eq 0) { break }
+  }
+  if (@(Get-BotProcess).Count -gt 0) {
+    Write-Host '봇을 켰습니다. 창 없이 돌고 있습니다.' -ForegroundColor Green
+  } else {
+    Write-Host '봇이 켜지지 않았습니다. 아래 로그를 확인하세요.' -ForegroundColor Red
+  }
+  Show-Log 10
+}
+
+function Stop-Bot {
+  $procs = @(Get-BotProcess)
+  if (Get-BotTask) { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue }
+  if ($procs.Count -eq 0) {
+    Write-Host '봇이 꺼져 있습니다.'
+    return
+  }
+  foreach ($p in $procs) {
+    # /T: 봇이 실행 중인 Claude 작업까지 함께 끝낸다
+    & taskkill.exe /PID $p.ProcessId /T /F | Out-Null
+  }
+  Start-Sleep -Seconds 1
+  if (@(Get-BotProcess).Count -eq 0) {
+    Write-Host '봇을 껐습니다.'
+  } else {
+    Write-Host '봇이 아직 꺼지지 않았습니다. 잠시 뒤 다시 해 보세요.' -ForegroundColor Red
+  }
+}
+
+function Install-BotTask {
+  if (-not (Test-EnvReady)) { return }
+  $null = Get-NodeExe
+  $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $arg = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" run' -f $Self
+  $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg -WorkingDirectory $BotDir
+  $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+  # 네트워크가 잡힐 때까지 조금 기다렸다가 켠다
+  $trigger.Delay = 'PT30S'
+  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -StartWhenAvailable
+  $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+  Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings `
+    -Principal $principal -Description 'Claude 디스코드 봇 (로그인하면 창 없이 켜짐)' -Force | Out-Null
+  Write-Host "자동 시작을 등록했습니다. 이제 $user 계정으로 로그인하면 봇이 창 없이 켜집니다." -ForegroundColor Green
+
+  $procs = @(Get-BotProcess)
+  if ($procs.Count -gt 0) {
+    Write-Host ''
+    Write-Host '지금 다른 창에서 켠 봇이 있어서 새로 켜지는 않았습니다.' -ForegroundColor Yellow
+    Write-Host '그 창에서 Ctrl+C로 끈 뒤 이 도구에서 "켜기"를 고르거나, 다음 로그인부터 자동으로 켜집니다.'
+    return
+  }
+  Start-Bot
+}
+
+function Uninstall-BotTask {
+  if (-not (Get-BotTask)) {
+    Write-Host '자동 시작이 등록돼 있지 않습니다.'
+    return
+  }
+  Stop-Bot
+  Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+  Write-Host '자동 시작 등록을 지웠습니다. 앞으로는 start.bat으로 켜세요.'
+}
+
+function Invoke-Foreground {
+  if (@(Get-BotProcess).Count -gt 0) {
+    Write-Host '봇이 이미 켜져 있습니다 (자동 시작 또는 다른 창).' -ForegroundColor Yellow
+    Write-Host '두 개를 켜면 같은 메시지에 두 번 답하므로, 여기서는 켜지 않습니다.'
+    Write-Host '끄려면 manage.bat에서 "끄기"를 고르세요.'
+    return
+  }
+  if (-not (Test-EnvReady)) { return }
+  Set-Location $BotDir
+  & (Get-NodeExe) $BotJs
+}
+
+function Show-Menu {
+  for (;;) {
+    Write-Host ''
+    Write-Host '==== Claude 디스코드 봇 관리 ===='
+    Write-BotState
+    Write-Host ''
+    Write-Host '  1. 켜기'
+    Write-Host '  2. 끄기'
+    Write-Host '  3. 다시 켜기 (.env를 바꾼 뒤)'
+    Write-Host '  4. 로그 보기'
+    Write-Host '  5. PC 켜면 자동 시작 등록'
+    Write-Host '  6. 자동 시작 해제'
+    Write-Host '  0. 나가기'
+    $c = Read-Host '번호'
+    switch ($c) {
+      '1' { Start-Bot }
+      '2' { Stop-Bot }
+      '3' { Stop-Bot; Start-Bot }
+      '4' { Show-Log 30 }
+      '5' { Install-BotTask }
+      '6' { Uninstall-BotTask }
+      '0' { return }
+      default { Write-Host '0~6 중에서 골라 주세요.' }
+    }
+  }
+}
+
+switch ($Action) {
+  'menu' { Show-Menu }
+  'install' { Install-BotTask }
+  'uninstall' { Uninstall-BotTask }
+  'start' { Start-Bot }
+  'stop' { Stop-Bot }
+  'restart' { Stop-Bot; Start-Bot }
+  'status' { Write-BotState; Show-Log 10 }
+  'log' { Show-Log 50 }
+  'foreground' { Invoke-Foreground }
+  'run' { Invoke-Run }
+}

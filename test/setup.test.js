@@ -109,6 +109,7 @@ test("처음 설정: 물음에 답하면 .env가 만들어진다", async () => {
   const screen = s.out.join("\n");
   assert.equal(screen.includes(TOKEN), false, "토큰을 화면에 다시 보여주지 않음");
   assert.match(screen, /토큰 꼴이 아니에요/);
+  assert.ok(screen.includes(`토큰을 받았어요 (${TOKEN.length}자)`), "가려서 받은 토큰이 들어갔는지 길이로 알려줌");
   assert.match(screen, /숫자로만 된/);
   assert.match(screen, /코드가 맞지 않아요/);
   assert.match(screen, /확인됐어요/);

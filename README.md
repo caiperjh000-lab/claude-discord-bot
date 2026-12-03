@@ -85,13 +85,27 @@ npm install
 git init $HOME\claude-workspace
 npm run setup
 
-# 6. 실행
-npm start
+# 6. PC를 켜면 창 없이 자동으로 켜지게 등록하고, 지금 켜기
+.\manage.bat install
 ```
 
-`로그인: 봇이름`이 보이면 성공입니다. 디스코드에서 봇에게 DM으로 `!help`를 보내 보세요.
+`봇을 켰습니다`와 함께 로그에 `로그인: 봇이름`이 보이면 성공입니다. 디스코드에서 봇에게 DM으로 `!help`를 보내 보세요.
 
-- **다음부터 켤 때**: 새 PowerShell 창은 `C:\WINDOWS\system32` 같은 다른 폴더에서 열리므로, 바로 `npm start`를 치면 `Could not read package.json` 오류가 납니다. `cd 봇폴더` 후 `npm start`를 하거나, 봇 폴더의 **`start.bat`을 더블클릭**하세요. 바탕화면에 바로 가기를 만들어 두면 편합니다.
+**켜고 끄기는 봇 폴더의 `manage.bat`을 더블클릭**해서 메뉴로 합니다. 관리자 권한은 필요 없습니다.
+
+| 메뉴 | 하는 일 |
+|---|---|
+| 1. 켜기 | 창 없이 켭니다 |
+| 2. 끄기 | 끕니다. 실행 중인 Claude 작업도 함께 끝납니다 |
+| 3. 다시 켜기 | `.env`를 바꾼 뒤 적용할 때 씁니다 |
+| 4. 로그 보기 | 봇이 남긴 기록(`logs\bot.log`, `logs\bot.err.log`)의 끝부분을 보여줍니다 |
+| 5. 자동 시작 등록 | 내 계정으로 로그인하면 30초 뒤 창 없이 켜집니다 (작업 스케줄러의 `ClaudeDiscordBot`) |
+| 6. 자동 시작 해제 | 등록을 지우고 봇을 끕니다 |
+
+- 명령으로도 됩니다: `.\manage.bat start`, `stop`, `restart`, `status`, `log`.
+- 봇이 이미 켜져 있으면 하나 더 켜지 않습니다. 두 개가 켜지면 같은 메시지에 두 번 답하기 때문입니다.
+- 봇이 오류로 꺼지면 다시 켜지지는 않습니다. 디스코드에서 답이 없으면 `manage.bat` → 4번으로 로그를 보고 1번으로 켜세요.
+- 창에서 직접 보며 켜고 싶으면 `start.bat`을 더블클릭하세요. 창을 닫으면 봇도 꺼집니다. PowerShell에서 `npm start`를 칠 때는 먼저 `cd 봇폴더`를 해야 합니다 (새 창은 `C:\WINDOWS\system32`에서 열려서 `Could not read package.json` 오류가 납니다).
 - `npm install -g`로 설치한 Claude Code는 `claude.cmd` 배치 파일이라 봇이 직접 실행하지 못합니다. 그 경우 `.env`의 `CLAUDE_BIN`에 `claude.exe`의 전체 경로를 넣으세요. (`where.exe claude`로 확인)
 - 봇은 `claude`를 PATH에서 먼저 찾고, 없으면 공식 설치 위치인 `%USERPROFILE%\.local\bin\claude.exe`도 찾습니다. 그래서 설치 직후 PATH가 아직 반영되지 않은 창에서 켜도 됩니다.
 - 1번의 `Set-ExecutionPolicy`를 건너뛰었다가 `npm`이 "스크립트를 실행할 수 없다"며 막히면, 그 줄을 한 번 실행한 뒤 다시 하세요.
@@ -226,7 +240,7 @@ npm start
 
 `로그인: 봇이름` 로그가 보이면 성공입니다. 이어서 터미널에 **현재 설정 요약**(작업 폴더, 알림, 검토, 보안 기능이 켜졌는지)이 나옵니다. 디스코드에서 봇에게 DM으로 `!help`를 보내 보세요. 끌 때는 `Ctrl+C`를 누릅니다.
 
-Windows에서는 봇 폴더의 `start.bat`을 더블클릭해도 됩니다. 어느 창에서 열든 봇 폴더로 옮겨 가서 실행하고, 봇이 오류로 멈춰도 창이 바로 닫히지 않아 메시지를 볼 수 있습니다.
+Windows에서는 봇 폴더의 `manage.bat`으로 창 없이 켜고 끄거나, PC를 켜면 자동으로 켜지게 할 수 있습니다 (위 **Windows** 설치의 표 참고). 창에서 직접 보며 켜려면 `start.bat`을 더블클릭하세요.
 
 Claude Code와 디스코드 없이 돌아가는 단위 시험도 있습니다.
 

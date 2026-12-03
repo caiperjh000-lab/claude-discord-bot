@@ -210,12 +210,15 @@ export async function runWizard(io, current, defaults, { botDir = BOT_DIR, home 
     say("\n[1/6] 봇 토큰");
     say("  디스코드 개발자 포털(https://discord.com/developers/applications) → 내 앱 → Bot → Reset Token에서 복사한 값이에요.");
     say("  비밀번호와 같으니 누구에게도 보여주지 마세요. 입력하는 글자는 화면에 보이지 않아요.");
+    say("  붙여넣어도 화면에는 아무것도 안 보여요. 한 번만 붙여넣고 엔터를 누르세요 (Ctrl+V가 안 되면 마우스 오른쪽 클릭).");
     if (get("DISCORD_BOT_TOKEN") && !tokenProblem(get("DISCORD_BOT_TOKEN"))) {
       const keep = await askYesNo(`  이미 토큰이 있어요 (${mask(get("DISCORD_BOT_TOKEN"))}). 그대로 쓸까요?`, true);
       if (!keep) updates.DISCORD_BOT_TOKEN = await askUntil("  새 토큰: ", (a) => (tokenProblem(a) ? { error: tokenProblem(a) } : { value: a }), { hidden: true });
     } else {
       updates.DISCORD_BOT_TOKEN = await askUntil("  토큰: ", (a) => (tokenProblem(a) ? { error: tokenProblem(a) } : { value: a }), { hidden: true });
     }
+    // 화면에 안 보이니, 제대로 들어갔는지 길이만 알려준다 (토큰 자체는 보여주지 않음)
+    if (updates.DISCORD_BOT_TOKEN) say(`  ✓ 토큰을 받았어요 (${updates.DISCORD_BOT_TOKEN.length}자).`);
 
     say("\n[2/6] 봇을 쓸 사람");
     say("  내 디스코드 사용자 ID예요. 디스코드 설정 → 고급 → 개발자 모드를 켠 뒤, 내 프로필을 눌러 '사용자 ID 복사'를 하면 나와요.");

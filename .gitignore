@@ -10,3 +10,4 @@ audit.log.1
 usage.json
 audit.log
 *.tmp
+logs/
