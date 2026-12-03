@@ -1,5 +1,7 @@
-﻿# 윈도우에서 디스코드 봇을 켜고 끄는 도구
+﻿# 윈도우에서 디스코드 봇을 켜고 끄는 도구. 봇 폴더의 manage.bat으로 부릅니다 (더블클릭하면 메뉴).
 #
+#   setup      설치·설정 도우미: 필요한 프로그램 확인 → 패키지 설치 → 설정 → Claude 로그인 → 켜기
+#   update     새 버전 받기 (받은 뒤 봇을 다시 켭니다)
 #   install    PC에 로그인하면 창 없이 자동으로 켜지게 등록하고, 지금 켭니다
 #   uninstall  자동 시작 등록을 지웁니다 (켜져 있으면 끕니다)
 #   start      창 없이 켭니다
@@ -8,12 +10,14 @@
 #   status     켜져 있는지, 자동 시작이 등록돼 있는지 보여줍니다
 #   log        최근 로그를 보여줍니다
 #   test       기능 시험 (설정 점검, 가짜 Claude 흐름 시험, 실제 Claude 시험)
-#   foreground 지금 창에서 켭니다 (start.bat이 씁니다)
+#   foreground 지금 창에서 켭니다 (창을 닫으면 봇도 꺼집니다)
 #   run        작업 스케줄러가 쓰는 내부 명령입니다. 직접 쓸 일은 없습니다
+#   lib        설치 도우미가 이 파일의 함수만 가져다 쓸 때 쓰는 내부 명령입니다 (아무것도 실행하지 않음)
 #
 # 관리자 권한은 필요 없습니다. 지금 로그인한 사용자 계정으로만 돕니다.
+# 이 파일은 인터넷에서 아무것도 받지 않습니다. 받아서 설치하는 일(setup, update)은 windows-setup.ps1이 합니다.
 param(
-  [ValidateSet('menu', 'install', 'uninstall', 'start', 'stop', 'restart', 'status', 'log', 'test', 'foreground', 'run')]
+  [ValidateSet('menu', 'setup', 'update', 'install', 'uninstall', 'start', 'stop', 'restart', 'status', 'log', 'test', 'foreground', 'run', 'lib')]
   [string]$Action = 'menu'
 )
 
@@ -70,11 +74,11 @@ function Get-BotTask {
 function Test-EnvReady {
   $envFile = Join-Path $BotDir '.env'
   if (-not (Test-Path -LiteralPath $envFile)) {
-    Write-Host '.env가 없습니다. 먼저 봇 폴더에서 npm run setup 으로 설정하세요.' -ForegroundColor Yellow
+    Write-Host '.env가 없습니다. manage.bat 메뉴의 "8. 설치·설정 도우미"를 먼저 하세요 (설정만 하려면 봇 폴더에서 npm run setup).' -ForegroundColor Yellow
     return $false
   }
   if (-not (Test-Path -LiteralPath (Join-Path $BotDir 'node_modules\discord.js'))) {
-    Write-Host '패키지가 설치돼 있지 않습니다. 먼저 봇 폴더에서 npm install 을 하세요.' -ForegroundColor Yellow
+    Write-Host '패키지가 설치돼 있지 않습니다. manage.bat 메뉴의 "8. 설치·설정 도우미"를 하거나, 봇 폴더에서 npm install 을 하세요.' -ForegroundColor Yellow
     return $false
   }
   return $true
@@ -139,11 +143,19 @@ function Start-Bot {
       '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"{0}"' -f $Self), 'run'
     )
   }
-  # 디스코드에 접속하는 데 몇 초 걸린다
+  # 디스코드에 접속하는 데 몇 초 걸린다.
+  # 로그는 봇이 뜬 뒤에만 본다: 뜨기 전에는 앞에 켰을 때의 로그("로그인: ...")가 그대로 남아 있어서,
+  # 그것을 보고 기다리기를 그만두면 느린 PC에서는 봇이 뜨기도 전에 "켜지지 않았습니다"라고 하게 된다.
+  $seen = $false
   for ($i = 0; $i -lt 20; $i++) {
     Start-Sleep -Seconds 1
-    if ((Test-Path -LiteralPath $OutLog) -and (Select-String -LiteralPath $OutLog -Pattern '로그인:' -Quiet -Encoding UTF8)) { break }
-    if ($i -gt 3 -and @(Get-BotProcess).Count -eq 0) { break }
+    if (@(Get-BotProcess).Count -gt 0) {
+      $seen = $true
+      if ((Test-Path -LiteralPath $OutLog) -and (Select-String -LiteralPath $OutLog -Pattern '로그인:' -Quiet -Encoding UTF8)) { break }
+    } elseif ($seen -or $i -ge 9) {
+      # 떴다가 바로 꺼졌거나, 10초가 지나도 뜨지 않았다
+      break
+    }
   }
   if (@(Get-BotProcess).Count -gt 0) {
     Write-Host '봇을 켰습니다. 창 없이 돌고 있습니다.' -ForegroundColor Green
@@ -211,7 +223,7 @@ function Uninstall-BotTask {
   }
   Stop-Bot
   Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
-  Write-Host '자동 시작 등록을 지웠습니다. 앞으로는 start.bat으로 켜세요.'
+  Write-Host '자동 시작 등록을 지웠습니다. 앞으로는 manage.bat에서 "켜기"를 골라 켜세요.'
 }
 
 function Invoke-Foreground {
@@ -231,7 +243,7 @@ function Invoke-SelfTest {
   Write-Host '==== 기능 시험 ===='
   Write-Host '  1. 설정 점검 (무료, 몇 초): .env, 디스코드 토큰과 권한, Claude 로그인, 작업 폴더'
   Write-Host '  2. 흐름 시험 (무료, 1분 안쪽): 가짜 Claude로 오너, 리뷰어, 중재자의 모든 경우'
-  Write-Host '  3. 실제 Claude 시험 (사용량 듦, 몇 분): 임시 폴더에서 오너, !review, 중재자, 테스트 실행'
+  Write-Host '  3. 실제 Claude 시험 (사용량 듦, 몇 분): 임시 폴더에서 오너, !검토, 중재자, 테스트 실행'
   Write-Host '  4. 전부'
   Write-Host '  0. 돌아가기'
   $modes = @{ '1' = 'check'; '2' = 'flow'; '3' = 'real'; '4' = 'all' }
@@ -251,11 +263,25 @@ function Invoke-SelfTest {
   }
 }
 
+# 설치·설정 도우미와 업데이트는 windows-setup.ps1이 한다 (그 파일만 인터넷에서 받아 설치한다).
+# 끝난 값은 $script:HelperCode 에 남긴다 (0: 끝까지 함 · 1: 중간에 멈춤 · 3: 물어볼 수 없어서 설정을 못 함).
+function Invoke-Helper([string]$Mode) {
+  $script:HelperCode = 1
+  try {
+    & (Join-Path $PSScriptRoot 'windows-setup.ps1') -Mode $Mode
+    $script:HelperCode = $LASTEXITCODE
+  } catch {
+    Write-Host "[오류] $($_.Exception.Message)" -ForegroundColor Red
+  }
+}
+
 function Show-Menu {
   for (;;) {
     Write-Host ''
     Write-Host '==== Claude 디스코드 봇 관리 ===='
     Write-BotState
+    $ready = (Test-Path -LiteralPath (Join-Path $BotDir '.env')) -and (Test-Path -LiteralPath (Join-Path $BotDir 'node_modules\discord.js'))
+    if (-not $ready) { Write-Host '아직 설치가 끝나지 않았습니다. 8번(설치·설정 도우미)부터 하세요.' -ForegroundColor Yellow }
     Write-Host ''
     Write-Host '  1. 켜기'
     Write-Host '  2. 끄기'
@@ -264,6 +290,8 @@ function Show-Menu {
     Write-Host '  5. PC 켜면 자동 시작 등록'
     Write-Host '  6. 자동 시작 해제'
     Write-Host '  7. 기능 시험 (중재자 포함)'
+    Write-Host '  8. 설치·설정 도우미 (처음 설치, 설정 바꾸기)'
+    Write-Host '  9. 업데이트 (새 버전 받기)'
     Write-Host '  0. 나가기'
     $c = Read-Host '번호'
     if ($null -eq $c) { return }  # 입력이 끝났으면(창이 닫히는 중 등) 나감
@@ -275,14 +303,18 @@ function Show-Menu {
       '5' { Install-BotTask }
       '6' { Uninstall-BotTask }
       '7' { Invoke-SelfTest }
+      '8' { Invoke-Helper 'setup' }
+      '9' { Invoke-Helper 'update' }
       '0' { return }
-      default { Write-Host '0~7 중에서 골라 주세요.' }
+      default { Write-Host '0~9 중에서 골라 주세요.' }
     }
   }
 }
 
 switch ($Action) {
   'menu' { Show-Menu }
+  'setup' { Invoke-Helper 'setup'; exit $script:HelperCode }
+  'update' { Invoke-Helper 'update'; exit $script:HelperCode }
   'install' { Install-BotTask }
   'uninstall' { Uninstall-BotTask }
   'start' { Start-Bot }

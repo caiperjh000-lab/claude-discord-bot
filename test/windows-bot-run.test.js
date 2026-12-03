@@ -34,14 +34,17 @@ function makeBotDir(name) {
 }
 
 /** manage.bat을 더블클릭했을 때와 같은 길로 부른다 (cmd → chcp 65001 → PowerShell). */
-function manage(dir, action) {
-  const r = spawnSync("cmd.exe", ["/d", "/s", "/c", `""${path.join(dir, "manage.bat")}" ${action}"`], {
+function manageRaw(dir, action) {
+  return spawnSync("cmd.exe", ["/d", "/s", "/c", `""${path.join(dir, "manage.bat")}" ${action}"`], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     windowsVerbatimArguments: true,
     windowsHide: true,
     timeout: 120_000,
   });
+}
+function manage(dir, action) {
+  const r = manageRaw(dir, action);
   return `${r.stdout}${r.stderr}`;
 }
 const alive = (pid) => {
@@ -139,6 +142,41 @@ test("링크(정션)로 연 폴더에서 켜도 그 봇을 찾고, 하나 더 �
       } catch {}
     }
   }
+});
+
+test("봇이 늦게 뜨는 PC에서 다시 켜도, 앞에 켰을 때의 로그를 보고 켜지지 않았다고 하지 않는다", { skip, timeout: 300_000 }, async () => {
+  // 예전에는 로그에 "로그인:"이 보이면 바로 기다리기를 그만뒀다. 다시 켤 때는 새 봇이 뜨기 전까지
+  // 앞에 켰을 때의 로그가 그대로 남아 있어서, 느린 PC에서는 봇이 뜨기도 전에 "켜지지 않았습니다"라고 했다.
+  const dir = makeBotDir("봇 [4] 폴더");
+  fs.mkdirSync(path.join(dir, "logs"));
+  fs.writeFileSync(path.join(dir, "logs", "bot.log"), "로그인: 앞에 켠 봇#0000\n");
+  // 느린 PC 흉내: 봇을 켜 주는 실행기가 3초 뒤에야 일을 시작한다
+  fs.renameSync(path.join(dir, "scripts", "run-logged.cjs"), path.join(dir, "scripts", "run-logged.real.cjs"));
+  fs.writeFileSync(
+    path.join(dir, "scripts", "run-logged.cjs"),
+    'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000);\nrequire("./run-logged.real.cjs");\n',
+  );
+  try {
+    const out = manage(dir, "start");
+    assert.match(out, /봇을 켰습니다\. 창 없이 돌고 있습니다\./, out);
+    assert.match(out, /로그인: 시험봇#0000/, "새로 켠 봇의 로그를 보여줌");
+    assert.doesNotMatch(out, /앞에 켠 봇/, out);
+    assert.equal(fs.readFileSync(path.join(dir, "logs", "bot.prev.log"), "utf8"), "로그인: 앞에 켠 봇#0000\n", "앞의 로그는 .prev.log로 옮김");
+  } finally {
+    // 시험이 실패해도 늦게 뜬 가짜 봇이 남지 않게, 뜰 때까지 기다렸다가 끈다
+    for (let i = 0; i < 150 && !fs.existsSync(path.join(dir, "started.json")); i++) await new Promise((ok) => setTimeout(ok, 100));
+    manage(dir, "stop");
+  }
+});
+
+test("manage.bat을 열 때 cmd가 내는 오류 글이 없다", { skip, timeout: 120_000 }, () => {
+  // 한국어 윈도우에서는 배치 파일에 한글이 있으면 cmd가 줄을 잘못 읽어 "'…' is not recognized as an internal or external command"를 찍는다.
+  // (영어 윈도우에서는 나타나지 않으므로, 글자로 보는 확인은 windows-bot-script.test.js에 따로 있다.)
+  const dir = makeBotDir("봇 [5] 폴더");
+  const r = manageRaw(dir, "status");
+  assert.equal(r.stderr, "", "cmd나 PowerShell이 오류 글을 내지 않음");
+  assert.equal(r.status, 0);
+  assert.match(r.stdout, /봇: 꺼져 있음/);
 });
 
 test("준비가 안 됐으면 켜지 않고 무엇을 해야 하는지 알려준다", { skip, timeout: 120_000 }, () => {

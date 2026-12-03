@@ -1,11 +1,14 @@
 // 터미널(cmd, PowerShell, 터미널 앱)에서 물음에 답하면서 .env를 만드는 설정 도우미.
-//   npm run setup               물음에 답하며 설정 (지금 값이 있으면 그 값을 기본으로 보여줌)
+//   npm run setup               물음에 답하며 설정. 처음이면 꼭 필요한 것만 묻고, 다시 실행하면 모든 항목을 지금 값과 함께 묻는다
+//   npm run setup -- --full     처음이어도 모든 항목을 묻는다        (--quick: 다시 실행할 때도 꼭 필요한 것만)
 //   npm run setup -- --show     지금 설정과 각 항목의 설명만 보여줌 (아무것도 바꾸지 않음)
 // 토큰 같은 비밀값은 화면에 다시 보여주지 않고, .env 말고는 어디에도 남기지 않는다.
+// 토큰이 맞는지는 디스코드에만 물어본다 (봇이 켜질 때 하는 것과 같은 확인).
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import util from "node:util";
 import { generateSecret, otpauthUri, tightenFiles, verifyTotp, workingDirProblems } from "../security.js";
@@ -104,6 +107,95 @@ export function applyEnv(text, updates) {
 /** .env 내용을 { 이름: 값 }으로 읽는다. */
 export const readEnv = (text) => util.parseEnv(String(text ?? ""));
 
+// ── 디스코드에 물어보기 ──────────────────────────────
+// 봇에 필요한 권한: 채널 보기, 메시지 보내기, 링크 첨부(카드), 메시지 기록 보기. 역할별 이름을 쓰면 웹후크 관리도.
+const PERM = { view: 1 << 10, send: 1 << 11, embed: 1 << 14, history: 1 << 16, webhooks: 1 << 29 };
+
+/** 봇을 서버에 초대하는 주소. 개발자 포털의 URL Generator에서 고르는 것과 같은 주소를 만들어 준다. */
+export function inviteUrl(appId, { personas = false } = {}) {
+  const permissions = PERM.view + PERM.send + PERM.embed + PERM.history + (personas ? PERM.webhooks : 0);
+  return `https://discord.com/oauth2/authorize?client_id=${encodeURIComponent(appId)}&scope=bot+applications.commands&permissions=${permissions}`;
+}
+
+/**
+ * 토큰이 맞는지 디스코드에 물어본다.
+ *   { status: "ok", id, name, intent, guilds }   intent: Message Content Intent가 켜졌는지 (모르면 null), guilds: 들어가 있는 서버 수 (모르면 null)
+ *   { status: "bad" }                            디스코드가 토큰을 거부함
+ *   { status: "unknown" }                        연결하지 못했거나 답을 알 수 없음
+ */
+export async function checkDiscord(token, { fetchImpl = fetch } = {}) {
+  const get = async (pathname) => {
+    const res = await fetchImpl(`https://discord.com/api/v10${pathname}`, {
+      headers: { Authorization: `Bot ${token}`, "User-Agent": "DiscordBot (claude-discord-bot setup, 1.0)" },
+      signal: AbortSignal.timeout(10_000),
+    });
+    return { status: res.status, body: res.ok ? await res.json() : null };
+  };
+  try {
+    const me = await get("/users/@me");
+    if (me.status === 401) return { status: "bad" };
+    if (!me.body?.id) return { status: "unknown" };
+    const out = { status: "ok", id: String(me.body.id), name: String(me.body.username ?? ""), intent: null, guilds: null };
+    // 아래 둘은 덤으로 알아보는 것이라, 못 읽어도 설정은 그대로 진행한다
+    try {
+      const app = await get("/applications/@me");
+      if (app.body) out.intent = (BigInt(app.body.flags ?? 0) & ((1n << 18n) | (1n << 19n))) !== 0n;
+    } catch {}
+    try {
+      const guilds = await get("/users/@me/guilds");
+      if (Array.isArray(guilds.body)) out.guilds = guilds.body.length;
+    } catch {}
+    return out;
+  } catch {
+    return { status: "unknown" };
+  }
+}
+
+// ── 작업 폴더 준비 ───────────────────────────────────
+const runGit = (args) => {
+  const r = spawnSync("git", args, { encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 });
+  return { ok: r.status === 0, out: `${r.stdout || ""}${r.stderr || ""}`.trim() };
+};
+
+/**
+ * 작업 폴더가 없으면 만들고, git 저장소가 아니면 저장소로 만든다 (검토 기능은 git으로 바뀐 곳을 알아본다).
+ * 이미 파일이 들어 있는 폴더는 물어본 뒤에만 저장소로 만든다.
+ * 돌려주는 값: "repo"(이미 저장소) · "init"(저장소로 만듦) · "skipped"(그대로 둠) · "nogit"(git이 없음) · "failed"
+ */
+export async function prepareWorkingDir(dir, io, { git = runGit } = {}) {
+  const { say } = io;
+  try {
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+      say(`  ✓ 작업 폴더를 만들었어요: ${dir}`);
+    }
+  } catch (e) {
+    say(`  ⚠ 작업 폴더를 만들지 못했어요 (${e.code || e.message}): ${dir}`);
+    return "failed";
+  }
+  if (!git(["--version"]).ok) {
+    say("  (git이 없어서 작업 폴더를 git 저장소로 만들지 못했어요. 검토 기능을 쓰려면 git을 설치한 뒤 그 폴더에서 git init 을 하세요.)");
+    return "nogit";
+  }
+  if (git(["-C", dir, "rev-parse", "--is-inside-work-tree"]).ok) return "repo";
+  if (fs.readdirSync(dir).length) {
+    say("  작업 폴더가 git 저장소가 아니에요. 검토 기능은 git으로 바뀐 곳을 알아보기 때문에, 저장소로 만들어 두길 권해요.");
+    say("  (폴더 안에 .git 폴더가 하나 생길 뿐, 들어 있는 파일은 바뀌지 않아요.)");
+    const a = await io.ask("  지금 git 저장소로 만들까요? [Y/n] ");
+    if (a === null || parseYesNo(a, true) !== true) {
+      say("  그대로 둡니다. 나중에 그 폴더에서 git init 을 하면 돼요.");
+      return "skipped";
+    }
+  }
+  const r = git(["init", "-q", dir]);
+  if (!r.ok) {
+    say(`  ⚠ git 저장소로 만들지 못했어요: ${r.out.split("\n")[0]}`);
+    return "failed";
+  }
+  say("  ✓ 작업 폴더를 git 저장소로 만들었어요.");
+  return "init";
+}
+
 // ── 설정 항목 설명 (--show와 요약에 씀) ───────────────
 export const ITEMS = [
   ["필수", "DISCORD_BOT_TOKEN", "봇 토큰. 디스코드 개발자 포털에서 복사한 값", { secret: true }],
@@ -177,9 +269,20 @@ class Aborted extends Error {}
 /**
  * 물음에 답을 받아 바꿀 항목들을 돌려준다. 저장하지 않기로 했거나 입력이 끊기면 null.
  * io = { say, ask }, current = 지금 .env의 값, defaults = .env.example의 값
+ *   quick    꼭 필요한 것(토큰, 쓸 사람, 작업 폴더, 코드 잠금)만 묻고 나머지는 그대로 둔다
+ *   discord  토큰을 디스코드에 확인하는 함수 (checkDiscord). 없으면 확인하지 않는다
+ *   info     여기에 알아낸 것을 담아 준다 (info.bot = 디스코드가 알려준 봇 정보)
  */
-export async function runWizard(io, current, defaults, { botDir = BOT_DIR, home = os.homedir(), platform = process.platform, now = () => Date.now() } = {}) {
+export async function runWizard(
+  io,
+  current,
+  defaults,
+  { botDir = BOT_DIR, home = os.homedir(), platform = process.platform, now = () => Date.now(), quick = false, discord = null, info = {} } = {},
+) {
   const { say } = io;
+  const total = quick ? 4 : 6;
+  let stepNo = 0;
+  const step = (name) => say(`\n[${++stepNo}/${total}] ${name}`);
   const get = (k) => current[k] ?? "";
   const updates = {};
   const val = (k) => (k in updates ? updates[k] : get(k));
@@ -210,33 +313,61 @@ export async function runWizard(io, current, defaults, { botDir = BOT_DIR, home 
     say("Claude Code 디스코드 에이전트 설정");
     say("─────────────────────────────────────");
     say("물음에 답하면 .env 파일을 만들어 드려요.");
+    if (quick) say("· 꼭 필요한 네 가지만 물어볼게요. 나머지는 기본값으로 두고, 나중에 다시 실행해서 바꿀 수 있어요.");
     say("· 엔터만 누르면 [ ] 안의 값을 그대로 씁니다.");
     say("· 언제든 Ctrl+C로 그만둘 수 있고, 마지막에 '저장'하기 전에는 아무것도 바뀌지 않아요.");
     say("· 여기서 넣은 값은 이 PC의 .env 파일에만 저장됩니다.");
 
     // 1. 필수
-    say("\n[1/6] 봇 토큰");
+    step("봇 토큰");
     say("  디스코드 개발자 포털(https://discord.com/developers/applications) → 내 앱 → Bot → Reset Token에서 복사한 값이에요.");
     say("  비밀번호와 같으니 누구에게도 보여주지 마세요. 입력하는 글자는 화면에 보이지 않아요.");
     say("  붙여넣어도 화면에는 아무것도 안 보여요. 한 번만 붙여넣고 엔터를 누르세요 (Ctrl+V가 안 되면 마우스 오른쪽 클릭).");
+    const askToken = async (q) => {
+      const t = await askUntil(q, (a) => (tokenProblem(a) ? { error: tokenProblem(a) } : { value: a }), { hidden: true });
+      // 화면에 안 보이니, 제대로 들어갔는지 길이만 알려준다 (토큰 자체는 보여주지 않음)
+      say(`  ✓ 토큰을 받았어요 (${t.length}자).`);
+      return t;
+    };
     if (get("DISCORD_BOT_TOKEN") && !tokenProblem(get("DISCORD_BOT_TOKEN"))) {
       const keep = await askYesNo(`  이미 토큰이 있어요 (${mask(get("DISCORD_BOT_TOKEN"))}). 그대로 쓸까요?`, true);
-      if (!keep) updates.DISCORD_BOT_TOKEN = await askUntil("  새 토큰: ", (a) => (tokenProblem(a) ? { error: tokenProblem(a) } : { value: a }), { hidden: true });
+      if (!keep) updates.DISCORD_BOT_TOKEN = await askToken("  새 토큰: ");
     } else {
-      updates.DISCORD_BOT_TOKEN = await askUntil("  토큰: ", (a) => (tokenProblem(a) ? { error: tokenProblem(a) } : { value: a }), { hidden: true });
+      updates.DISCORD_BOT_TOKEN = await askToken("  토큰: ");
     }
-    // 화면에 안 보이니, 제대로 들어갔는지 길이만 알려준다 (토큰 자체는 보여주지 않음)
-    if (updates.DISCORD_BOT_TOKEN) say(`  ✓ 토큰을 받았어요 (${updates.DISCORD_BOT_TOKEN.length}자).`);
+    // 토큰이 맞는지, 봇이 켜질 수 있는 상태인지 디스코드에 미리 물어본다 (켠 뒤에야 알게 되는 흔한 실수 두 가지)
+    while (discord) {
+      say("  디스코드에 토큰을 확인하고 있어요...");
+      const r = await discord(val("DISCORD_BOT_TOKEN"));
+      if (r?.status === "bad") {
+        say("  ⚠ 디스코드가 이 토큰을 거부했어요. 개발자 포털의 Bot → Reset Token에서 새로 받아 복사해 주세요.");
+        updates.DISCORD_BOT_TOKEN = await askToken("  토큰: ");
+        continue;
+      }
+      if (r?.status !== "ok") {
+        say("  (디스코드에 연결하지 못해서 토큰이 맞는지는 확인하지 못했어요. 그대로 진행합니다.)");
+        break;
+      }
+      say(`  ✓ 토큰이 맞아요. 봇 이름: ${r.name}`);
+      info.bot = r;
+      if (r.intent === false) {
+        say("  ⚠ Message Content Intent가 꺼져 있어요. 이대로는 봇이 켜지자마자 꺼집니다.");
+        say("    개발자 포털 → 내 앱 → Bot → 아래쪽의 'Message Content Intent'를 켜고 Save Changes를 누르세요.");
+        if (await askYesNo("  켰으면 다시 확인할까요?", true)) continue;
+      }
+      if (r.guilds === 0) say("  (봇이 아직 어느 서버에도 들어가 있지 않아요. 저장한 뒤에 초대 주소를 알려 드릴게요.)");
+      break;
+    }
 
-    say("\n[2/6] 봇을 쓸 사람");
+    step("봇을 쓸 사람");
     say("  내 디스코드 사용자 ID예요. 디스코드 설정 → 고급 → 개발자 모드를 켠 뒤, 내 프로필을 눌러 '사용자 ID 복사'를 하면 나와요.");
     say("  여기 적힌 사람만 봇에게 일을 시킬 수 있어요. 여러 명이면 쉼표로 나눕니다 (한 명만 두길 권해요).");
     updates.ALLOWED_USER_IDS = await askUntil(`  사용자 ID${get("ALLOWED_USER_IDS") ? ` [${get("ALLOWED_USER_IDS")}]` : ""}: `, (a) => parseIds(a || get("ALLOWED_USER_IDS")));
 
     // 2. 작업 폴더
-    say("\n[3/6] 작업 폴더");
+    step("작업 폴더");
     say("  Claude가 파일을 읽고 고치는 폴더예요. 이 폴더 밖은 건드리지 못해요.");
-    say("  봇 폴더와 다른 곳이어야 하고, 홈 폴더 전체는 쓸 수 없어요. 검토 기능은 git 저장소일 때 제대로 동작해요.");
+    say("  봇 폴더와 다른 곳이어야 하고, 홈 폴더 전체는 쓸 수 없어요. 잘 모르겠으면 엔터만 누르세요.");
     const defDir = get("WORKING_DIR") || path.join(home, "claude-workspace");
     updates.WORKING_DIR = await askUntil(`  작업 폴더 [${defDir}]: `, (a) => {
       const dir = path.resolve(expandHome(unquote(a) || defDir, home));
@@ -244,34 +375,36 @@ export async function runWizard(io, current, defaults, { botDir = BOT_DIR, home 
       const problems = workingDirProblems(dir, { botDir, stateDir, envFile: path.join(botDir, ".env"), home });
       return problems.length ? { error: problems[0] } : { value: dir };
     });
-    if (!fs.existsSync(updates.WORKING_DIR)) say("  (아직 없는 폴더예요. 봇을 처음 켤 때 만들어져요.)");
+    if (!fs.existsSync(updates.WORKING_DIR)) say("  (아직 없는 폴더예요. 저장할 때 만들어 드려요.)");
 
-    say("\n  멘션 없이 봇이 답할 채널이 있으면 그 채널 ID를 넣으세요. 비우면 DM과 멘션(@봇이름)에만 답해요.");
-    updates.ALLOWED_CHANNEL_IDS = await askUntil(`  채널 ID${get("ALLOWED_CHANNEL_IDS") ? ` [${get("ALLOWED_CHANNEL_IDS")}] (지우려면 -)` : " (없으면 엔터)"}: `, (a) =>
-      a === "-" ? { value: "" } : parseIds(a || get("ALLOWED_CHANNEL_IDS"), { allowEmpty: true }),
-    );
+    if (!quick) {
+      say("\n  멘션 없이 봇이 답할 채널이 있으면 그 채널 ID를 넣으세요. 비우면 DM과 멘션(@봇이름)에만 답해요.");
+      updates.ALLOWED_CHANNEL_IDS = await askUntil(`  채널 ID${get("ALLOWED_CHANNEL_IDS") ? ` [${get("ALLOWED_CHANNEL_IDS")}] (지우려면 -)` : " (없으면 엔터)"}: `, (a) =>
+        a === "-" ? { value: "" } : parseIds(a || get("ALLOWED_CHANNEL_IDS"), { allowEmpty: true }),
+      );
 
-    // 3. 알림과 검토
-    say("\n[4/6] 알림과 검토");
-    say("  작업 진행 상황: 작업이 길어지면 봇이 먼저 '지금 무엇을 하고 있는지' 새 메시지로 알려줘요.");
-    const sec = val("PROGRESS_REPORT_SEC") || defaults.PROGRESS_REPORT_SEC || "120";
-    updates.PROGRESS_REPORT_SEC = await askUntil(`  몇 초마다 알릴까요? (0이면 끔, 30 이상) [${sec}]: `, (a) => {
-      const n = Number(a || sec);
-      return Number.isInteger(n) && (n === 0 || n >= 30) && n <= 3600 ? { value: String(n) } : { error: "0이거나 30~3600 사이의 숫자여야 해요." };
-    });
-    say("\n  검토: 오너가 작업한 것을 리뷰어가 확인하고, 진전이 멈추면 중재자가 판정해요. 그만큼 사용량이 더 들어요.");
-    say("    command = !review를 붙였을 때만   always = 항상   off = 안 함");
-    const mode = val("REVIEW_MODE") || defaults.REVIEW_MODE || "command";
-    updates.REVIEW_MODE = await askUntil(`  검토 방식 [${mode}]: `, (a) => {
-      const v = (a || mode).toLowerCase();
-      return ["command", "always", "off"].includes(v) ? { value: v } : { error: "command, always, off 중 하나를 넣어 주세요." };
-    });
-    say("\n  역할별 이름: 오너·리뷰어·중재자의 글을 각자의 이름으로 올려요. 서버에서 봇에 '웹후크 관리' 권한을 줘야 하고, DM에서는 동작하지 않아요.");
-    updates.PERSONAS = String(await askYesNo("  역할별 이름을 켤까요?", onOff("PERSONAS", false)));
+      // 3. 알림과 검토
+      step("알림과 검토");
+      say("  작업 진행 상황: 작업이 길어지면 봇이 먼저 '지금 무엇을 하고 있는지' 새 메시지로 알려줘요.");
+      const sec = val("PROGRESS_REPORT_SEC") || defaults.PROGRESS_REPORT_SEC || "120";
+      updates.PROGRESS_REPORT_SEC = await askUntil(`  몇 초마다 알릴까요? (0이면 끔, 30 이상) [${sec}]: `, (a) => {
+        const n = Number(a || sec);
+        return Number.isInteger(n) && (n === 0 || n >= 30) && n <= 3600 ? { value: String(n) } : { error: "0이거나 30~3600 사이의 숫자여야 해요." };
+      });
+      say("\n  검토: 오너가 작업한 것을 리뷰어가 확인하고, 진전이 멈추면 중재자가 판정해요. 그만큼 사용량이 더 들어요.");
+      say("    command = !검토 를 붙였을 때만   always = 항상   off = 안 함");
+      const mode = val("REVIEW_MODE") || defaults.REVIEW_MODE || "command";
+      updates.REVIEW_MODE = await askUntil(`  검토 방식 [${mode}]: `, (a) => {
+        const v = (a || mode).toLowerCase();
+        return ["command", "always", "off"].includes(v) ? { value: v } : { error: "command, always, off 중 하나를 넣어 주세요." };
+      });
+      say("\n  역할별 이름: 오너·리뷰어·중재자의 글을 각자의 이름으로 올려요. 서버에서 봇에 '웹후크 관리' 권한을 줘야 하고, DM에서는 동작하지 않아요.");
+      updates.PERSONAS = String(await askYesNo("  역할별 이름을 켤까요?", onOff("PERSONAS", false)));
+    }
 
     // 4. 코드 잠금
-    say("\n[5/6] 인증 앱 코드 잠금 (강력 권장)");
-    say("  켜 두면 디스코드에서 !unlock 123456 처럼 휴대폰 인증 앱의 코드를 넣어야 봇을 쓸 수 있어요.");
+    step("인증 앱 코드 잠금 (강력 권장)");
+    say("  켜 두면 디스코드에서 !잠금해제 123456 처럼 휴대폰 인증 앱의 코드를 넣어야 봇을 쓸 수 있어요.");
     say("  디스코드 계정이 도용돼도, 휴대폰이 없으면 봇으로 이 PC를 조작할 수 없게 됩니다.");
     if (get("TOTP_SECRET")) {
       const keep = await askYesNo(`  이미 켜져 있어요 (${mask(get("TOTP_SECRET"))}). 그대로 둘까요?`, true);
@@ -308,22 +441,28 @@ export async function runWizard(io, current, defaults, { botDir = BOT_DIR, home 
 
     // 5. 명령 승인과 다른 기기
     const totpOn = !!val("TOTP_SECRET");
-    say("\n[6/6] 명령 승인과 다른 기기");
-    say("  채팅 승인: 허용 목록에 없는 명령이 필요할 때 디스코드에 [허용] [거부] 버튼으로 물어봐요.");
-    say("  ⚠ 켜면 '허용' 한 번에 작업 폴더 밖을 건드리는 명령도 이 PC에서 실행돼요. 꺼 두면 그런 명령은 그냥 거부돼요.");
-    if (!totpOn) say("  ⚠ 코드 잠금이 꺼져 있어서, 디스코드 계정이 도용되면 그 사람이 직접 '허용'을 누를 수 있어요.");
-    updates.APPROVALS = String(await askYesNo("  채팅 승인을 켤까요?", onOff("APPROVALS", false)));
+    if (!quick) {
+      step("명령 승인과 다른 기기");
+      say("  채팅 승인: 허용 목록에 없는 명령이 필요할 때 디스코드에 [허용] [거부] 버튼으로 물어봐요.");
+      say("  ⚠ 켜면 '허용' 한 번에 작업 폴더 밖을 건드리는 명령도 이 PC에서 실행돼요. 꺼 두면 그런 명령은 그냥 거부돼요.");
+      if (!totpOn) say("  ⚠ 코드 잠금이 꺼져 있어서, 디스코드 계정이 도용되면 그 사람이 직접 '허용'을 누를 수 있어요.");
+      updates.APPROVALS = String(await askYesNo("  채팅 승인을 켤까요?", onOff("APPROVALS", false)));
 
-    say("\n  다른 기기 관리: 등록해 둔 다른 기기(우분투 데스크탑 등)에 봇이 ssh로 접속해 일해요. 명령마다 승인을 받아요.");
-    if (totpOn && yes(updates.APPROVALS)) {
-      if (yes(val("SANDBOX"))) {
-        say("  샌드박스(SANDBOX=true)가 켜져 있어서 함께 쓸 수 없어요. 건너뜁니다.");
-        updates.REMOTE = "false";
+      say("\n  다른 기기 관리: 등록해 둔 다른 기기(우분투 데스크탑 등)에 봇이 ssh로 접속해 일해요. 명령마다 승인을 받아요.");
+      if (totpOn && yes(updates.APPROVALS)) {
+        if (yes(val("SANDBOX"))) {
+          say("  샌드박스(SANDBOX=true)가 켜져 있어서 함께 쓸 수 없어요. 건너뜁니다.");
+          updates.REMOTE = "false";
+        } else {
+          updates.REMOTE = String(await askYesNo("  다른 기기 관리를 켤까요?", onOff("REMOTE", false)));
+        }
       } else {
-        updates.REMOTE = String(await askYesNo("  다른 기기 관리를 켤까요?", onOff("REMOTE", false)));
+        say("  이 기능은 코드 잠금과 채팅 승인이 둘 다 켜져 있어야 쓸 수 있어서, 지금은 꺼 둡니다.");
+        updates.REMOTE = "false";
       }
-    } else {
-      say("  이 기능은 코드 잠금과 채팅 승인이 둘 다 켜져 있어야 쓸 수 있어서, 지금은 꺼 둡니다.");
+    } else if (yes(val("REMOTE")) && !totpOn) {
+      // 간단 설정에서 코드 잠금을 껐는데 다른 기기 관리가 켜져 있으면 봇이 켜지지 않는다
+      say("\n  다른 기기 관리는 코드 잠금이 켜져 있어야 쓸 수 있어서 함께 끕니다.");
       updates.REMOTE = "false";
     }
 
@@ -334,13 +473,19 @@ export async function runWizard(io, current, defaults, { botDir = BOT_DIR, home 
     row("봇 토큰", mask(val("DISCORD_BOT_TOKEN")));
     row("쓸 수 있는 사람", val("ALLOWED_USER_IDS"));
     row("작업 폴더", val("WORKING_DIR"));
-    row("멘션 없이 답할 채널", val("ALLOWED_CHANNEL_IDS") || "(없음: DM과 멘션만)");
-    row("작업 진행 상황 알림", val("PROGRESS_REPORT_SEC") === "0" ? "끔" : `${val("PROGRESS_REPORT_SEC")}초마다`);
-    row("검토", val("REVIEW_MODE"));
-    row("역할별 이름", yes(val("PERSONAS")) ? "켬" : "끔");
+    if (!quick) {
+      row("멘션 없이 답할 채널", val("ALLOWED_CHANNEL_IDS") || "(없음: DM과 멘션만)");
+      row("작업 진행 상황 알림", val("PROGRESS_REPORT_SEC") === "0" ? "끔" : `${val("PROGRESS_REPORT_SEC")}초마다`);
+      row("검토", val("REVIEW_MODE"));
+      row("역할별 이름", yes(val("PERSONAS")) ? "켬" : "끔");
+    }
     row("인증 앱 코드 잠금", totpOn ? "켬" : "끔  ← 켜길 권해요");
-    row("채팅 승인", yes(val("APPROVALS")) ? "켬" : "끔");
-    row("다른 기기 관리", yes(val("REMOTE")) ? "켬" : "끔");
+    if (!quick) {
+      row("채팅 승인", yes(val("APPROVALS")) ? "켬" : "끔");
+      row("다른 기기 관리", yes(val("REMOTE")) ? "켬" : "끔");
+    } else {
+      say("  (알림 간격, 검토 방식, 역할별 이름, 채팅 승인 같은 나머지 항목은 건드리지 않아요. 바꾸려면 설정 도우미를 다시 실행하세요.)");
+    }
     if (platform === "win32") say("  (윈도우에서는 .env 파일 권한을 자동으로 좁히지 못해요. 이 PC의 계정을 다른 사람과 같이 쓰지 마세요.)");
     if (!(await askYesNo("\n저장할까요?", true))) {
       say("저장하지 않았어요. 아무것도 바뀌지 않았습니다.");
@@ -379,25 +524,50 @@ async function main() {
   const current = fs.existsSync(envFile) ? readEnv(fs.readFileSync(envFile, "utf8")) : {};
   const defaults = fs.existsSync(exampleFile) ? readEnv(fs.readFileSync(exampleFile, "utf8")) : {};
 
-  if (process.argv.includes("--show")) {
+  const args = process.argv.slice(2);
+  if (args.includes("--show")) {
     console.log(fs.existsSync(envFile) ? `지금 설정 (${envFile})\n` : "아직 .env가 없어요. npm run setup 으로 만들 수 있어요. 아래는 기본값입니다.\n");
     console.log(describeSettings(current, defaults));
-    console.log("\n바꾸려면: npm run setup    모든 항목과 기본값: .env.example    자세한 설명: README.md");
+    console.log("\n바꾸려면: npm run setup    모든 항목과 기본값: .env.example    자세한 설명: docs/settings.md");
     return;
   }
 
+  // 처음이면 꼭 필요한 것만 묻는다. 다시 실행하면 모든 항목을 지금 값과 함께 묻는다.
+  const quick = args.includes("--quick") || (!args.includes("--full") && !fs.existsSync(envFile));
+  // 설치 도우미(manage의 "설치·설정 도우미")가 불렀을 때: 켜는 일까지 도우미가 이어서 하므로 다음 순서를 안내하지 않는다
+  const fromHelper = args.includes("--no-next");
   const io = createAsker();
   try {
-    const updates = await runWizard(io, current, defaults);
-    if (!updates) return;
+    const info = {};
+    const updates = await runWizard(io, current, defaults, { quick, discord: checkDiscord, info });
+    if (!updates) {
+      if (fromHelper) process.exitCode = 3; // 저장하지 않았다고 도우미에게 알림
+      return;
+    }
     const file = saveEnv(BOT_DIR, updates);
     io.say(`\n✓ 저장했어요: ${file}`);
     if (fs.existsSync(path.join(BOT_DIR, ".env.bak"))) io.say("  이전 설정은 .env.bak에 남겨 두었어요 (토큰이 들어 있으니 필요 없으면 지우세요).");
+    await prepareWorkingDir(updates.WORKING_DIR, io);
+
+    if (info.bot?.guilds === 0) {
+      io.say("\n봇을 내 서버에 초대하세요 (아직 어느 서버에도 들어가 있지 않아요)");
+      io.say("  아래 주소를 브라우저 주소창에 붙여 넣고, 서버를 고른 뒤 '승인'을 누르면 됩니다.");
+      io.say(`    ${inviteUrl(info.bot.id, { personas: yes(updates.PERSONAS ?? current.PERSONAS) })}`);
+      io.say("  봇과 같은 서버에 있어야 봇에게 DM도 보낼 수 있어요.");
+    }
+    if (fromHelper) return;
+
+    const totp = "TOTP_SECRET" in updates ? updates.TOTP_SECRET : current.TOTP_SECRET;
     io.say("\n다음 순서");
-    io.say("  1) npm start        봇 실행. '로그인: 봇이름'이 보이면 성공이에요.");
-    io.say("  2) 디스코드에서 봇에게 DM으로 !help");
-    if (updates.TOTP_SECRET || current.TOTP_SECRET) io.say("  3) !unlock 123456    인증 앱 코드로 잠금 풀기");
-    if (yes(updates.REMOTE)) io.say("  4) !host add 이름 사용자@주소    관리할 기기 등록 (먼저 docs/remote-access.md의 ssh 키 등록을 하세요)");
+    io.say(
+      process.platform === "win32"
+        ? "  1) 봇 켜기: 봇 폴더의 manage.bat을 더블클릭 → 1. 켜기  (이미 켜져 있으면 3. 다시 켜기)"
+        : "  1) 봇 켜기: ./manage.sh start  (이미 켜져 있으면 ./manage.sh restart)",
+    );
+    io.say("     로그에 '로그인: 봇이름'이 보이면 성공이에요.");
+    io.say("  2) 디스코드에서 봇에게 DM으로 !도움말");
+    if (totp) io.say("  3) !잠금해제 123456    인증 앱 코드로 잠금 풀기");
+    if (yes(updates.REMOTE)) io.say("  4) !기기 추가 이름 사용자@주소    관리할 기기 등록 (먼저 docs/remote-access.md의 ssh 키 등록을 하세요)");
     io.say("\n지금 설정 보기: npm run setup -- --show    다시 바꾸기: npm run setup");
   } finally {
     io.close();

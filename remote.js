@@ -166,7 +166,7 @@ export function checkSsh(command, hosts) {
   const target = w[i];
   if (!target) return { ok: false, reason: "접속할 기기가 없습니다" };
   const host = hosts.find((h) => targetOf(h) === target);
-  if (!host) return { ok: false, reason: `\`${target}\`은(는) 등록되지 않은 기기입니다. 사용자가 \`!host add\`로 등록한 기기에만 접속할 수 있습니다` };
+  if (!host) return { ok: false, reason: `\`${target}\`은(는) 등록되지 않은 기기입니다. 사용자가 \`!기기 추가\`로 등록한 기기에만 접속할 수 있습니다` };
   if ((port ?? 22) !== host.port) return { ok: false, reason: `'${host.name}'의 포트는 ${host.port}입니다${host.port !== 22 ? ` (\`-p ${host.port}\`를 붙이세요)` : ""}` };
   const rest = w.slice(i + 1);
   if (rest.length !== 1 || !rest[0].trim()) {

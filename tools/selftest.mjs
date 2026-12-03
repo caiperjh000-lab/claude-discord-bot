@@ -2,8 +2,9 @@
 //
 //   node tools/selftest.mjs check   설정 점검 (무료): .env, 디스코드 토큰·권한, Claude 로그인, 작업 폴더
 //   node tools/selftest.mjs flow    흐름 시험 (무료): 가짜 Claude로 오너→리뷰어→중재자의 모든 경우를 돌림
-//   node tools/selftest.mjs real    실제 Claude 시험 (사용량 듦): 임시 폴더에서 오너, !review, 중재자, 테스트 실행 권한을 확인
+//   node tools/selftest.mjs real    실제 Claude 시험 (사용량 듦): 임시 폴더에서 오너, !검토, 중재자, 테스트 실행 권한을 확인
 //   node tools/selftest.mjs all     위 셋을 차례로
+//   node tools/selftest.mjs login   (설치 도우미가 쓰는 내부 명령) Claude에 로그인돼 있는지만 종료 값으로 알려줌
 //
 // 실제 Claude 시험은 내 작업 폴더와 디스코드를 건드리지 않습니다. 임시 폴더에서 돌리고 끝나면 지웁니다.
 import fs from "node:fs";
@@ -14,13 +15,14 @@ import { spawnSync, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { childEnv } from "../security.js";
 import { requireNode } from "../version.js";
+import { inviteUrl } from "../scripts/setup.js";
 
 requireNode();
 
 const BOT_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const IS_WIN = process.platform === "win32";
 const mode = process.argv[2] || "check";
-if (!["check", "flow", "real", "all"].includes(mode)) {
+if (!["check", "flow", "real", "all", "login"].includes(mode)) {
   console.log("쓰는 법: node tools/selftest.mjs [check | flow | real | all]");
   process.exit(2);
 }
@@ -67,6 +69,28 @@ function findClaude() {
 // Claude를 봇이 실행할 때와 같은 환경으로 실행한다 (.env에 넣은 CLAUDE_CODE_OAUTH_TOKEN 같은 로그인 정보 포함, 봇의 비밀값은 뺌)
 const claudeEnv = () => childEnv({ ...(fileEnv || {}), ...process.env }, { forClaude: true });
 
+/**
+ * Claude에 로그인돼 있는지 물어본다: { loggedIn, how(요금제나 로그인 방식) }
+ * Claude Code가 없거나 답을 읽지 못해 알 수 없으면 null.
+ */
+function claudeLogin(claude = findClaude()) {
+  if (!claude) return null;
+  const a = spawnSync(claude, ["auth", "status"], { encoding: "utf8", windowsHide: true, timeout: 30_000, env: claudeEnv() });
+  try {
+    const s = JSON.parse(a.stdout);
+    return { loggedIn: Boolean(s.loggedIn), how: s.subscriptionType || s.authMethod || "확인됨" };
+  } catch {
+    return null;
+  }
+}
+
+// 설치 도우미(linux-setup.sh, windows-setup.ps1)가 쓰는 내부 명령. 아무것도 적지 않고 종료 값으로만 알려준다.
+//   0: 로그인됨 · 1: 로그인 안 됨 · 2: 알 수 없음 (Claude Code가 없거나 답을 읽지 못함)
+if (mode === "login") {
+  const s = claudeLogin();
+  process.exit(s === null ? 2 : s.loggedIn ? 0 : 1);
+}
+
 async function discord(pathname, token) {
   const res = await fetch(`https://discord.com/api/v10${pathname}`, {
     headers: { Authorization: `Bot ${token}`, "User-Agent": "DiscordBot (selftest, 1.0)" },
@@ -103,8 +127,11 @@ async function check() {
         else bad("Message Content Intent가 꺼져 있습니다. 개발자 포털 → Bot에서 켜세요. 꺼져 있으면 봇이 시작하자마자 종료됩니다.");
         const guilds = await discord("/users/@me/guilds", token);
         const list = guilds.body || [];
-        if (!list.length) warn("봇이 들어가 있는 서버가 없습니다. 초대 URL로 서버에 초대해야 DM도 보낼 수 있어요.");
-        else ok(`서버 ${list.length}곳에 들어가 있음`);
+        if (!list.length) {
+          warn("봇이 들어가 있는 서버가 없습니다. 서버에 초대해야 봇에게 DM도 보낼 수 있어요.");
+          // 초대 주소에는 봇의 번호만 들어간다 (토큰은 들어가지 않는다)
+          if (app.body?.id) info(`아래 주소를 브라우저에서 열어 내 서버에 초대하세요:\n     ${inviteUrl(app.body.id, { personas: /^(1|true|yes|on)$/i.test(cfg("PERSONAS")) })}`);
+        } else ok(`서버 ${list.length}곳에 들어가 있음`);
         // 상태·도움말·검토 결과는 색 띠가 있는 카드(임베드)로 올린다. 권한이 없으면 같은 내용을 글자로 올린다.
         for (const g of list) {
           const p = BigInt(g.permissions ?? 0);
@@ -130,14 +157,10 @@ async function check() {
     const v = spawnSync(claude, ["--version"], { encoding: "utf8", windowsHide: true, timeout: 30_000, env: claudeEnv() });
     if (v.status !== 0) bad(`Claude Code를 실행하지 못했습니다: ${claude}${/\.(cmd|bat)$/i.test(claude) ? " (배치 파일은 봇이 실행할 수 없습니다. 공식 설치 프로그램으로 설치하세요)" : ""}`);
     else ok(`Claude Code ${v.stdout.trim()}`);
-    const a = spawnSync(claude, ["auth", "status"], { encoding: "utf8", windowsHide: true, timeout: 30_000, env: claudeEnv() });
-    try {
-      const s = JSON.parse(a.stdout);
-      if (s.loggedIn) ok(`Claude 로그인됨 (${s.subscriptionType || s.authMethod || "확인됨"})`);
-      else bad("Claude에 로그인돼 있지 않습니다. claude auth login 을 하세요.");
-    } catch {
-      warn("Claude 로그인 상태를 읽지 못했습니다.");
-    }
+    const s = claudeLogin(claude);
+    if (!s) warn("Claude 로그인 상태를 읽지 못했습니다.");
+    else if (s.loggedIn) ok(`Claude 로그인됨 (${s.how})`);
+    else bad("Claude에 로그인돼 있지 않습니다. claude auth login 을 하세요.");
   }
 
   const ws = path.resolve(expandHome(cfg("WORKING_DIR", "~/claude-workspace")));
@@ -149,7 +172,7 @@ async function check() {
       execFileSync("git", ["-C", ws, "rev-parse", "--git-dir"], { stdio: "ignore" });
       const dirty = execFileSync("git", ["-C", ws, "status", "--porcelain"], { encoding: "utf8" }).trim();
       const n = dirty ? dirty.split("\n").length : 0;
-      if (n) warn(`작업 폴더에 커밋하지 않은 변경이 ${n}개 있습니다. 리뷰어는 이것까지 함께 봅니다. !review 전에 커밋하면 검토가 정확해져요.`);
+      if (n) warn(`작업 폴더에 커밋하지 않은 변경이 ${n}개 있습니다. 리뷰어는 이것까지 함께 봅니다. !검토 전에 커밋하면 검토가 정확해져요.`);
       else ok("작업 폴더가 git 저장소이고 커밋 안 된 변경 없음");
     } catch {
       warn("작업 폴더가 git 저장소가 아닙니다. 리뷰어의 변경 확인과 반박·되돌아감 감지가 동작하지 않아요 (git init 하세요).");

@@ -1,7 +1,8 @@
 #!/bin/sh
-# 봇 관리 (리눅스·macOS): 켜기, 끄기, 다시 켜기, 로그 보기, 컴퓨터를 켜면 자동 시작 등록/해제
+# 봇 관리 (리눅스·macOS): 설치·설정, 켜기, 끄기, 다시 켜기, 로그 보기, 자동 시작 등록/해제, 업데이트
 #   ./manage.sh          메뉴가 나옵니다
-#   ./manage.sh start    바로 실행 (install, uninstall, start, stop, restart, status, log, test, foreground)
+#   ./manage.sh setup    처음 설치할 때 (필요한 프로그램 확인 → 설정 → 켜기)
+#   ./manage.sh start    바로 실행 (setup, update, install, uninstall, start, stop, restart, status, log, test, foreground)
 # 실행 권한이 없다고 나오면  bash manage.sh  로 부르세요. 윈도우에서는 manage.bat을 씁니다.
 SELF="$0"
 while [ -L "$SELF" ]; do # 링크로 불렀어도 실제 파일이 있는 곳을 찾는다

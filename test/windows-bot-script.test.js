@@ -12,16 +12,21 @@ test("PowerShell 5.1이 한글을 제대로 읽도록 저장돼 있다", () => {
   assert.ok(ps.includes("\r\n"), "줄바꿈은 CRLF");
 });
 
-test("배치 파일은 CRLF이고, 한글보다 먼저 코드 페이지를 UTF-8로 바꾼다", () => {
-  for (const f of ["start.bat", "manage.bat"]) {
-    const t = read(f).toString("utf8");
-    assert.equal(t.replace(/\r\n/g, "").includes("\n"), false, `${f}: LF만 있는 줄이 없어야 함`);
-    const lines = t.split("\r\n");
-    assert.equal(lines[0], "@echo off", f);
-    assert.equal(lines[1], "chcp 65001 >nul", `${f}: 한글 줄보다 먼저 chcp`);
-    assert.match(t, /scripts\\windows-bot\.ps1/, `${f}: 관리 스크립트를 부름`);
-  }
-  assert.match(read("start.bat").toString("utf8"), /windows-bot\.ps1" foreground/);
+test("배치 파일은 CRLF이고, 영문(ASCII)으로만 쓴다", () => {
+  // 한국어·일본어·중국어 윈도우의 cmd는 한글이 든 줄의 끝을 잘못 세서, 그다음 줄의 일부를 명령으로 실행한다.
+  // (설명 줄에 한글을 길게 썼더니, 열 때마다 "'까지' is not recognized as an internal or external command"가 찍혔다.)
+  const f = "manage.bat";
+  const buf = read(f);
+  const t = buf.toString("utf8");
+  assert.equal(t.replace(/\r\n/g, "").includes("\n"), false, `${f}: LF만 있는 줄이 없어야 함`);
+  const odd = [...buf].filter((b) => b > 0x7e || (b < 0x20 && b !== 0x0d && b !== 0x0a));
+  assert.equal(odd.length, 0, `${f}: 영문·숫자·기호가 아닌 글자가 ${odd.length}바이트 있음`);
+  const lines = t.split("\r\n");
+  assert.equal(lines[0], "@echo off", f);
+  assert.equal(lines[1], "chcp 65001 >nul", `${f}: PowerShell이 내는 한글이 깨지지 않게, 부르기 전에 코드 페이지를 UTF-8로`);
+  assert.match(t, /scripts\\windows-bot\.ps1" %\*/, `${f}: 관리 스크립트를 부르고, 받은 명령을 그대로 넘김`);
+  // 설명 줄(rem)에는 cmd가 특별하게 읽는 기호를 쓰지 않는다
+  for (const l of lines.filter((x) => /^rem\b/i.test(x))) assert.doesNotMatch(l, /[%^&|<>"]/, l);
 });
 
 test("괄호와 따옴표의 짝이 맞다", () => {
@@ -49,6 +54,15 @@ test("관리자 권한 없이, 내 계정으로만, 두 개가 켜지지 않게 
   assert.match(runner, /process\.argv\[2\] \? path\.resolve\(process\.argv\[2\]\)/, "관리 도구가 넘겨준 경로 그대로 켬 (링크로 연 폴더에서도 이 폴더의 봇으로 알아봄)");
   assert.match(runner, /spawn\(process\.execPath, \[botJs\]/, "봇을 전체 경로로 켬");
   assert.doesNotMatch(ps, /(Test-Path|Get-Content|Select-String -Path|Move-Item|Set-Location|Push-Location) \$/, "경로의 [ ] 를 와일드카드로 읽지 않게 -LiteralPath를 씀");
+});
+
+test("켠 뒤 기다릴 때, 로그는 봇이 뜬 뒤에만 본다", () => {
+  // 뜨기 전에는 앞에 켰을 때의 로그("로그인: ...")가 그대로 남아 있다. 뜨지 않으면 10초까지 기다린다
+  assert.match(
+    ps,
+    /if \(@\(Get-BotProcess\)\.Count -gt 0\) \{\r\n\s+\$seen = \$true\r\n\s+if \(\(Test-Path -LiteralPath \$OutLog\) -and \(Select-String -LiteralPath \$OutLog -Pattern '로그인:' -Quiet -Encoding UTF8\)\) \{ break \}\r\n\s+\} elseif \(\$seen -or \$i -ge 9\) \{\r\n(\s+#[^\r\n]*\r\n)?\s+break\r\n/,
+  );
+  assert.equal(ps.match(/-Pattern '로그인:'/g).length, 1, "로그에서 접속을 확인하는 곳은 여기 하나뿐");
 });
 
 test("보안 설정을 바꾸거나 받아 온 글을 실행하지 않는다", () => {

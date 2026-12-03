@@ -46,7 +46,7 @@ jobs:
         shell: bash
         run: |
           node --version
-          for f in bot.js security.js remote.js ui.js version.js scripts/setup.js scripts/totp-setup.js tools/selftest.mjs tools/real-claude-smoke.mjs; do
+          for f in bot.js security.js remote.js ui.js version.js scripts/setup.js scripts/run-logged.cjs tools/selftest.mjs tools/real-claude-smoke.mjs tools/fake-bin.mjs; do
             node --check "$f"
           done
       # Node 25.5 이상은 시험이 스스로 묶는다 (tools/fake-bin.mjs). 그보다 낮은 버전에서만 여기서 묶어 준다.
@@ -82,13 +82,16 @@ jobs:
           for i in $(seq 1 30); do [ -S "/run/user/$uid/bus" ] && break; sleep 1; done
           XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus systemctl --user show-environment > /dev/null
           echo "systemd 사용자 서비스 사용 가능 ($(systemctl --version | head -n 1))"
-      - name: 리눅스 - 관리 스크립트 문법과 흔한 실수 확인 (shellcheck)
+      - name: 리눅스 - 관리·설치 스크립트 문법과 흔한 실수 확인 (shellcheck)
         if: runner.os == 'Linux'
         run: |
           bash -n scripts/linux-bot.sh
+          bash -n scripts/linux-setup.sh
+          bash -n install.sh
           sh -n manage.sh
           shellcheck --version | sed -n 2p
-          shellcheck manage.sh scripts/linux-bot.sh
+          # -x: 설치 도우미가 불러다 쓰는 관리 스크립트(linux-bot.sh)까지 따라가서 본다
+          shellcheck -x manage.sh scripts/linux-bot.sh scripts/linux-setup.sh install.sh
       - name: 시험
         if: always()
         run: npm test
@@ -128,7 +131,7 @@ jobs:
         shell: powershell
         run: |
           $bad = 0
-          foreach ($f in "scripts\windows-bot.ps1", "scripts\windows-runner-setup.ps1") {
+          foreach ($f in "scripts\windows-bot.ps1", "scripts\windows-setup.ps1", "install.ps1") {
             $errs = $null; $tokens = $null
             [System.Management.Automation.Language.Parser]::ParseFile("$PWD\$f", [ref]$tokens, [ref]$errs) | Out-Null
             if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Host "${f}:$($_.Extent.StartLineNumber): $($_.Message)" }; $bad = 1 }
@@ -139,39 +142,155 @@ jobs:
         if: always() && runner.os == 'Windows'
         shell: cmd
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-bot.ps1 status
-      # ── 아래는 직접 돌릴 때만 (받는 것이 많아 오래 걸림) ──
-      # 공개 저장소에는 실행기를 등록하지 않도록 스크립트가 막는다. 여기서는 등록하지 않고 살펴보기만 하므로 -AllowPublic 을 붙인다.
-      - name: 실행기 설치 스크립트 미리보기 (드라이버 제외)
-        if: always() && runner.os == 'Windows' && env.FULL == 'true' && github.event_name == 'workflow_dispatch'
-        shell: cmd
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-runner-setup.ps1 -Repo ${{ github.repository }} -Tools git,node -NoDrivers -DryRun -AllowPublic
-      - name: 실행기 설치 스크립트 미리보기 (드라이버 찾기 포함)
-        if: always() && runner.os == 'Windows' && env.FULL == 'true' && github.event_name == 'workflow_dispatch'
-        shell: cmd
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-runner-setup.ps1 -Repo ${{ github.repository }} -DryRun -AllowPublic
-      - name: 실행기 설치 스크립트 실제 실행 (받기·해시 확인·풀기까지, 등록은 안 함)
-        if: always() && runner.os == 'Windows' && env.FULL == 'true' && github.event_name == 'workflow_dispatch'
-        shell: cmd
+      # ── 한 줄 설치를 처음부터 끝까지 실제로 돌려 본다 (무거워서 한 버전에서만) ──
+      # 물음에는 기본 답으로 진행하고(CLAUDE_BOT_YES=1), 봇을 켜거나 자동 시작을 등록하지는 않는다(CLAUDE_BOT_NO_START=1).
+      # 설정(봇 토큰)은 사람이 답해야 하므로 그 앞에서 3으로 끝나는 것이 정상이다.
+      # 그 뒤 가짜 토큰으로 설정 파일을 만들어 다시 돌리면, 점검에서 걸려서 봇을 켜지 않고 1로 끝나야 한다.
+      - name: 설치 시험 준비 (지금 확인하는 버전을 받아 올 수 있게 브랜치 이름을 붙인다)
+        if: always() && env.FULL == 'true'
+        shell: bash
+        run: git branch -f e2e-install HEAD
+      - name: 리눅스 - 한 줄 설치를 아무것도 없는 새 우분투에서 끝까지 (도커. git·Node.js·Claude Code 설치까지)
+        if: always() && runner.os == 'Linux' && env.FULL == 'true'
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-runner-setup.ps1 -Repo ${{ github.repository }} -NoDrivers -NoRegister -Yes -AllowPublic -Dir C:\ar-test
-          if errorlevel 1 exit /b 1
-          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-runner-setup.ps1 -Repo ${{ github.repository }} -NoDrivers -NoRegister -Yes -AllowPublic -Dir C:\ar-test
-      - name: 받은 실행기가 스크립트의 등록 옵션을 받아들이는지 (가짜 토큰이라 등록은 거절돼야 정상)
-        if: always() && runner.os == 'Windows' && env.FULL == 'true' && github.event_name == 'workflow_dispatch'
-        shell: powershell
-        # 이 칸의 글은 영어로만 적는다 (윈도우 PowerShell 5.1이 한글이 든 임시 스크립트를 잘못 읽음)
+          cat > "$RUNNER_TEMP/e2e-in-docker.sh" <<'SCRIPT'
+          set -u
+          export DEBIAN_FRONTEND=noninteractive
+          fail() { echo "✖ $*"; exit 1; }
+          has() { case "$out" in *"$1"*) ;; *) fail "화면에 이 글이 없음: $1" ;; esac; }
+          # 준비물: 한 줄 설치 명령을 실행할 curl (README에 적어 둔 것과 같다)
+          apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq curl ca-certificates >/dev/null 2>&1 || exit 90
+          # 받아 올 저장소: 깃허브 대신, 지금 확인하는 버전을 그대로 복사해 둔 폴더
+          cp -r /src /tmp/repo || exit 90
+          export CLAUDE_BOT_REPO=/tmp/repo CLAUDE_BOT_BRANCH=e2e-install CLAUDE_BOT_YES=1 CLAUDE_BOT_NO_START=1
+          bot="$HOME/claude-discord-bot"
+
+          echo "━━ 1. 한 줄 설치 (curl … | bash 와 같은 방식: 스크립트를 파이프로 넘긴다) ━━"
+          out=$(bash < /tmp/repo/install.sh 2>&1); code=$?
+          echo "$out"; echo "끝난 값: $code"
+          case "$out" in *"Claude Code를 설치하지 못했습니다"*) exit 91 ;; esac
+          case "$out" in *"빠진 라이브러리를 설치할까요? → 예"*) echo "(참고: 이 우분투에는 받아 온 Node.js가 쓰는 라이브러리가 없어서, 도우미가 설치한 뒤 이어 갔다)" ;; esac
+          [ "$code" = 3 ] || fail "설정 직전(3)에서 멈춰야 하는데 $code 로 끝남"
+          has "git을 설치할까요? → 예 (묻지 않고 진행)"
+          has "봇을 내려받습니다: /tmp/repo"
+          has "nvm으로 Node.js(LTS 버전)를 설치할까요? → 예 (묻지 않고 진행)"
+          has "Claude Code를 설치할까요? → 예 (묻지 않고 진행)"
+          has "✓ 패키지를 설치했습니다."
+          has "설정(봇 토큰 등)은 물음에 답해야 해서 여기서는 할 수 없습니다."
+          [ -d "$bot/node_modules/discord.js" ] || fail "패키지가 설치되지 않음"
+          [ -x "$HOME/.local/bin/claude" ] || fail "Claude Code가 설치되지 않음"
+          [ ! -e "$bot/.env" ] || fail "설정 파일이 생기면 안 됨"
+
+          echo "━━ 2. 설정 파일을 만든 뒤 다시 실행 (새 터미널처럼 node가 PATH에 없는 상태에서) ━━"
+          mkdir -p "$HOME/claude-workspace"
+          printf 'DISCORD_BOT_TOKEN=%s\nALLOWED_USER_IDS=123456789012345678\nWORKING_DIR=%s\n' "aaaaaaaaaaaaaaaaaaaaaaaa.bbbbbb.cccccccccccccccccccccccccccc" "$HOME/claude-workspace" > "$bot/.env"
+          out=$("$bot/manage.sh" setup 2>&1); code=$?
+          echo "$out"; echo "끝난 값: $code"
+          [ "$code" = 1 ] || fail "점검에서 걸려 1로 끝나야 하는데 $code 로 끝남"
+          has "✓ Node.js v"
+          has "✓ Claude Code "
+          has "✓ 봇에 필요한 패키지가 이미 설치돼 있습니다."
+          has "✓ 설정 파일(.env)이 이미 있습니다."
+          has "Claude에 아직 로그인돼 있지 않습니다."
+          has "❌ "
+          has "아직 고칠 것이 남아 있어서 봇을 켜지 않았습니다."
+
+          echo "━━ 3. 업데이트: 받은 폴더가 깨끗해서 새 버전을 받을 수 있다 ━━"
+          [ -z "$(git -C "$bot" status --porcelain)" ] || { git -C "$bot" status --short; fail "받은 폴더에 바뀐 파일이 있음 (업데이트를 막는다)"; }
+          out=$("$bot/manage.sh" update 2>&1); code=$?
+          echo "$out"; echo "끝난 값: $code"
+          [ "$code" = 0 ] || fail "업데이트가 $code 로 끝남"
+          has "✓ 이미 최신 버전입니다."
+
+          echo "━━ 4. 켜고 끄는 데 필요한 프로그램(ps, pgrep)이 없으면 알려준다 ━━"
+          out=$("$bot/manage.sh" status 2>&1); code=$?
+          echo "$out"
+          if command -v pgrep >/dev/null 2>&1; then has "봇: 꺼져 있음"; else has "이 도구는 ps와 pgrep이 필요합니다."; fi
+          echo "✔ 새 우분투에서 한 줄 설치 확인 끝"
+          SCRIPT
+          set +e
+          docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/e2e-in-docker.sh:/e2e.sh:ro" ubuntu:24.04 bash /e2e.sh
+          code=$?
+          set -e
+          if [ "$code" = 91 ]; then
+            echo "::warning title=Claude Code 설치 실패::공식 설치 프로그램이 실패했습니다 (이 저장소 밖의 문제). 이번에는 새 우분투 설치 확인을 끝까지 하지 못했습니다."
+            exit 0
+          fi
+          if [ "$code" = 90 ]; then
+            echo "::warning title=준비 실패::도커 안에서 curl을 설치하지 못했습니다 (이 저장소 밖의 문제). 이번에는 새 우분투 설치 확인을 건너뜁니다."
+            exit 0
+          fi
+          exit "$code"
+      - name: 윈도우 - 한 줄 설치가 받아서 실행하는 도우미를 끝까지 (내려받기 → Claude Code 설치 → 패키지 → 설정 직전)
+        if: always() && runner.os == 'Windows' && env.FULL == 'true'
+        shell: bash
+        env:
+          CLAUDE_BOT_YES: 1
+          CLAUDE_BOT_NO_START: 1
+          CLAUDE_BOT_BRANCH: e2e-install
         run: |
-          $ErrorActionPreference = "Continue"
-          $help = & C:\ar-test\config.cmd --help 2>&1 | Out-String
-          foreach ($f in "--unattended", "--url", "--token", "--name", "--labels", "--work", "--replace", "--runasservice") {
-            if ($help -notmatch [regex]::Escape($f)) { Write-Host "missing option in help: $f"; exit 1 }
-          }
-          Write-Host "all options are in help"
-          $out = & C:\ar-test\config.cmd --unattended --url https://github.com/${{ github.repository }} --token AAAAAAAAAAAAAAAAAAAAAAAAAAAAA --name ci-check --work _work --replace --runasservice --labels windows-pc 2>&1 | Out-String
-          Write-Host $out
-          if ($out -match "Unrecognized|unknown (option|command)") { exit 1 }
-          if (Test-Path C:\ar-test\.runner) { Write-Host "registered with a fake token?"; exit 1 }
-          exit 0
+          CLAUDE_BOT_REPO=$(cygpath -w "$GITHUB_WORKSPACE")
+          CLAUDE_BOT_DIR=$(cygpath -w "$RUNNER_TEMP/e2e/bot")
+          export CLAUDE_BOT_REPO CLAUDE_BOT_DIR
+          bot="$RUNNER_TEMP/e2e/bot"
+          fail() { echo "✖ $*"; exit 1; }
+          has() { case "$out" in *"$1"*) ;; *) fail "화면에 이 글이 없음: $1" ;; esac; }
+          # 한글이 깨지지 않게 창의 글자 방식을 UTF-8로 바꾼 뒤 실행한다 (manage.bat이 하는 것과 같다).
+          # 경로에 따옴표를 붙이지 않는다: 이 PC의 경로에는 빈칸이 없고, bash가 cmd에 넘기면서 따옴표가 꼬이기 때문이다.
+          win() { MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c "chcp 65001 >nul & $1" </dev/null 2>&1; }
+
+          echo "━━ 1. 설치 도우미를 install로 실행 (한 줄 설치가 받아서 실행하는 것과 같은 명령) ━━"
+          ok=
+          for n in 1 2 3; do
+            set +e
+            out=$(win "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\\windows-setup.ps1 -Mode install"); code=$?
+            set -e
+            echo "$out"; echo "끝난 값: $code"
+            if [ "$code" = 3 ]; then ok=1; break; fi
+            # Claude Code 공식 설치 프로그램은 이 저장소 밖의 것이라 가끔 실패한다. 그때만 다시 해 본다 (같은 명령을 다시 하면 이어서 한다).
+            case "$out" in *"Claude Code를 설치하지 못했습니다"*) ;; *) fail "설정 직전(3)에서 멈춰야 하는데 $code 로 끝남" ;; esac
+            if [ "$n" -lt 3 ]; then sleep 30; fi
+          done
+          if [ -z "$ok" ]; then
+            echo "::warning title=Claude Code 설치 실패::공식 설치 프로그램이 3번 실패했습니다 (이 저장소 밖의 문제). 이번에는 윈도우 설치 확인을 끝까지 하지 못했습니다."
+            exit 0
+          fi
+          has "✓ Git ("
+          has "✓ Node.js "
+          has "✓ Claude Code "
+          has "설정(봇 토큰 등)은 물음에 답해야 해서 여기서는 할 수 없습니다."
+          [ -d "$bot/node_modules/discord.js" ] || fail "패키지가 설치되지 않음"
+          [ -d "$bot/.git" ] || fail "업데이트를 받을 수 있는 폴더(git)로 받지 않음"
+          [ ! -e "$bot/.env" ] || fail "설정 파일이 생기면 안 됨"
+
+          echo "━━ 2. 설정 파일을 만든 뒤 manage.bat setup (메뉴 8번과 같다) ━━"
+          mkdir -p "$RUNNER_TEMP/e2e/ws"
+          printf 'DISCORD_BOT_TOKEN=%s\nALLOWED_USER_IDS=123456789012345678\nWORKING_DIR=%s\n' "aaaaaaaaaaaaaaaaaaaaaaaa.bbbbbb.cccccccccccccccccccccccccccc" "$(cygpath -m "$RUNNER_TEMP/e2e/ws")" > "$bot/.env"
+          set +e
+          out=$(win "$CLAUDE_BOT_DIR\\manage.bat setup"); code=$?
+          set -e
+          echo "$out"; echo "끝난 값: $code"
+          [ "$code" = 1 ] || fail "점검에서 걸려 1로 끝나야 하는데 $code 로 끝남"
+          has "✓ 봇에 필요한 패키지가 이미 설치돼 있습니다."
+          has "✓ 설정 파일(.env)이 이미 있습니다."
+          has "Claude에 아직 로그인돼 있지 않습니다."
+          has "❌ "
+          has "아직 고칠 것이 남아 있어서 봇을 켜지 않았습니다."
+
+          echo "━━ 3. 업데이트: 받은 폴더가 깨끗해서 새 버전을 받을 수 있다 ━━"
+          [ -z "$(git -C "$bot" status --porcelain)" ] || { git -C "$bot" status --short; fail "받은 폴더에 바뀐 파일이 있음 (업데이트를 막는다)"; }
+          set +e
+          out=$(win "$CLAUDE_BOT_DIR\\manage.bat update"); code=$?
+          set -e
+          echo "$out"; echo "끝난 값: $code"
+          [ "$code" = 0 ] || fail "업데이트가 $code 로 끝남"
+          has "✓ 이미 최신 버전입니다."
+
+          echo "━━ 4. 상태 보기: 봇을 켜지 않았다 ━━"
+          out=$(win "$CLAUDE_BOT_DIR\\manage.bat status")
+          echo "$out"
+          has "봇: 꺼져 있음"
+          echo "✔ 윈도우에서 설치 확인 끝"
       # Claude Code 설치 프로그램은 이 저장소 밖의 것이라, 받는 쪽 사정으로 가끔 실패한다 (예: Checksum verification failed).
       # 그래서 세 번까지 다시 해 보고, 그래도 안 되면 이 저장소의 문제가 아니므로 경고만 남기고 아래 확인을 건너뛴다.
       - name: 진짜 Claude Code 설치 (윈도우)
@@ -180,8 +299,10 @@ jobs:
         # 이 칸의 글은 영어로만 적는다 (윈도우 PowerShell 5.1이 한글이 든 임시 스크립트를 잘못 읽음)
         run: |
           $exe = "$env:USERPROFILE\.local\bin\claude.exe"
-          $ok = $false
+          # the install test above may have installed it already
+          $ok = Test-Path -LiteralPath $exe
           foreach ($n in 1..3) {
+            if ($ok) { break }
             # a separate process, so that an "exit" inside the installer cannot end this step
             powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://claude.ai/install.ps1 | iex"
             if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $exe)) { $ok = $true; break }
