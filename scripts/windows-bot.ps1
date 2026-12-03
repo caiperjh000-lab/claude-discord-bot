@@ -143,11 +143,19 @@ function Start-Bot {
       '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"{0}"' -f $Self), 'run'
     )
   }
-  # 디스코드에 접속하는 데 몇 초 걸린다
+  # 디스코드에 접속하는 데 몇 초 걸린다.
+  # 로그는 봇이 뜬 뒤에만 본다: 뜨기 전에는 앞에 켰을 때의 로그("로그인: ...")가 그대로 남아 있어서,
+  # 그것을 보고 기다리기를 그만두면 느린 PC에서는 봇이 뜨기도 전에 "켜지지 않았습니다"라고 하게 된다.
+  $seen = $false
   for ($i = 0; $i -lt 20; $i++) {
     Start-Sleep -Seconds 1
-    if ((Test-Path -LiteralPath $OutLog) -and (Select-String -LiteralPath $OutLog -Pattern '로그인:' -Quiet -Encoding UTF8)) { break }
-    if ($i -gt 3 -and @(Get-BotProcess).Count -eq 0) { break }
+    if (@(Get-BotProcess).Count -gt 0) {
+      $seen = $true
+      if ((Test-Path -LiteralPath $OutLog) -and (Select-String -LiteralPath $OutLog -Pattern '로그인:' -Quiet -Encoding UTF8)) { break }
+    } elseif ($seen -or $i -ge 9) {
+      # 떴다가 바로 꺼졌거나, 10초가 지나도 뜨지 않았다
+      break
+    }
   }
   if (@(Get-BotProcess).Count -gt 0) {
     Write-Host '봇을 켰습니다. 창 없이 돌고 있습니다.' -ForegroundColor Green

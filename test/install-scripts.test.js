@@ -93,11 +93,47 @@ test("윈도우 설치 도우미: 보안 설정을 바꾸지 않고, 정해진 �
   assert.match(code, /if \(\$Ask -eq 'none'\) \{[^]*?return \$false\n\s+\}/);
   // 다른 폴더의 봇이 자동 시작으로 등록돼 있으면, 묻지 않고 진행할 때에도 바꾸지 않는다 (엔터만 쳤을 때의 답이 "아니오")
   assert.match(code, /Confirm-Ask '이 폴더의 봇으로 바꿔 등록할까요\? \(전에 등록한 폴더의 봇은 꺼집니다\)' \$false/);
-  // 켜기 전에 점검한다: 토큰이 틀렸거나 로그인이 안 된 채로 켜지 않는다
+  // 이 폴더의 봇이 등록돼 있어도 켜기 전에 묻는다 (물어볼 수 없으면 켜지 않는다)
+  assert.match(code, /if \(Get-BotTask\) \{\n\s+if \(Confirm-Ask '지금 봇을 켤까요\?' \$true\) \{\n\s+\$script:TriedStart = \$true\n\s+Start-Bot\n\s+\}\n\s+return\n\s+\}/);
+  // 봇을 켜거나 자동 시작을 등록하는 곳은 모두, 물어서 "예"라는 답을 받은 바로 다음이다
+  const starts = code.split("\n").map((l, i, all) => ({ line: l.trim(), before: all.slice(Math.max(0, i - 3), i).join("\n") })).filter((x) => /^(Start-Bot|Install-BotTask)$/.test(x.line));
+  assert.equal(starts.length, 6, starts.map((x) => x.line).join(", "));
+  for (const s of starts.slice(0, 5)) assert.match(s.before, /Confirm-Ask '[^']+' \$(true|false)\) \{\n\s+\$script:TriedStart = \$true(\n\s+Stop-Bot)?$/, s.before);
+  // (여섯째는 업데이트: 켜져 있던 봇을 새 버전으로 다시 켠다)
+  assert.match(starts[5].before, /새 버전을 적용하려고 봇을 다시 켭니다\.'\n\s+Stop-Bot$/);
+  // 업데이트한 뒤 봇을 다시 켜지 못했으면 끝난 값으로도 알린다 (리눅스 도우미의 stop_bot && start_bot 과 같게)
+  assert.match(code, /Stop-Bot\n\s+Start-Bot\n\s+if \(@\(Get-BotProcess\)\.Count -eq 0\) \{\n[^]*?\$script:Result = 1\n\s+\}\n\s+\} else \{/);
+  // 켜기 전에 점검한다: 토큰이 틀렸거나 로그인이 안 된 채로 켜지 않는다. 켜지 못했으면 끝났다고 하지 않는다
   assert.match(code, /if \(-not \$checked\) \{[^]*?return\n\s+\}\n\s+Step-TurnOn/);
+  assert.match(code, /Step-TurnOn\n\s+\$running = \(@\(Get-BotProcess\)\.Count -gt 0\)\n\s+if \(\$script:TriedStart -and -not \$running\) \{\n[^]*?return\n\s+\}\n\n\s+Write-Host ''\n\s+Write-Host '끝났습니다'/);
   // 관리 스크립트를 불러다 쓸 때 그쪽의 $Action과 섞이지 않게, 이 파일은 -Mode로 받는다
   assert.match(code, /\[ValidateSet\('install', 'setup', 'update'\)\]\n\s+\[string\]\$Mode = 'setup'/);
   assert.match(code, /& \$npm install --no-audit --no-fund --no-package-lock/, "저장소에 없는 잠금 파일을 만들지 않는다 (다음 업데이트를 막지 않게)");
+});
+
+test("윈도우 설치 도우미: 남의 폴더는 건드리지 않고, 끊긴 데서 이어서 하고, 패키지가 맞는지 본다", () => {
+  const code = codeOf(helper);
+  // 패키지: 설치한 때의 package.json을 적어 두고, 지금 것과 다르면 다시 설치한다. 이미 최신이어도 맞지 않으면 채운다
+  assert.match(code, /function Test-PackagesCurrent \{\n[^}]*'node_modules\\\.bot-package\.json'[^]*?'node_modules\\discord\.js'[^]*?return \(\[System\.IO\.File\]::ReadAllText\(\$pkg\) -ceq \[System\.IO\.File\]::ReadAllText\(\$stamp\)\)\n\}/);
+  assert.match(code, /if \(-not \$Force -and \(Test-PackagesCurrent\)\) \{\n\s+Write-Ok '✓ 봇에 필요한 패키지가 이미 설치돼 있습니다\.'/);
+  assert.match(code, /\[System\.IO\.File\]::Copy\(\(Join-Path \$BotDir 'package\.json'\), \(Join-Path \$BotDir 'node_modules\\\.bot-package\.json'\), \$true\)/);
+  assert.match(
+    code,
+    /Write-Ok '✓ 이미 최신 버전입니다\.'\n\s+if \(-not \(Test-PackagesCurrent\)\) \{\n\s+Step-Node\n\s+if \(-not \$script:Node\) \{ return \}\n\s+Step-Packages\n\s+if \(-not \$script:PackagesOk\) \{ return \}\n\s+\}\n\s+\$script:Result = 0/,
+  );
+
+  // 한 줄 설치: 비어 있지 않은 폴더는 이 봇의 폴더(bot.js, package.json)일 때만 건드린다. .git이 있는지보다 먼저 본다
+  assert.match(code, /if \(\$hasFiles\) \{\n\s+if \(-not \(\(Test-Path -LiteralPath \(Join-Path \$dir 'bot\.js'\)\) -and \(Test-Path -LiteralPath \(Join-Path \$dir 'package\.json'\)\)\)\) \{\n[^}]*\n\s+return\n\s+\}/);
+  // 받아 둔 내용(커밋)이 있어야 "이미 받아 둔 봇"으로 본다. .git만 남은 폴더(바꾸다가 끊김)는 이어서 바꾼다
+  assert.match(code, /\$hadGit = Test-Path -LiteralPath \$gitDir\n\s+\$cloned = \$false\n\s+if \(\$hadGit\) \{\n\s+& \$git -C \$dir rev-parse -q --verify HEAD \| Out-Null\n\s+\$cloned = \(\$LASTEXITCODE -eq 0\)\n\s+\}\n\s+if \(\$cloned\) \{\n\s+Write-Host "이미 받아 둔 봇이 있습니다/);
+  assert.match(code, /if \(@\(& \$Git -C \$Dir remote\) -contains 'origin'\) \{\n\s+& \$Git -C \$Dir remote set-url origin \$Repo\n\s+\} else \{\n\s+& \$Git -C \$Dir remote add origin \$Repo\n\s+\}/);
+  // 지우는 것은 이번에 스스로 만든 .git 하나뿐이다 (바꾸지 못했을 때 처음대로 돌려놓으려고)
+  assert.deepEqual(
+    code.split("\n").filter((l) => /Remove-Item|::Delete\(/i.test(l)).map((l) => l.trim()),
+    ["if (-not $hadGit -and (Test-Path -LiteralPath $gitDir)) { Remove-Item -LiteralPath $gitDir -Recurse -Force -Confirm:$false }"],
+  );
+  // 끝에 \ 가 붙은 폴더 이름: 공백이 든 경로가 \ 로 끝나면 git에 넘길 때 따옴표가 깨지므로 뗀다
+  assert.match(code, /\$dir = \[System\.IO\.Path\]::GetFullPath\(\$dir\)\n\s+if \(\$dir\.Length -gt 3\) \{ \$dir = \$dir\.TrimEnd\('\\'\) \}/);
 });
 
 test("필요한 버전이 파일마다 같다 (Node.js, Claude Code)", () => {
@@ -254,11 +290,16 @@ function makeBotDir(name, { env = true, packages = true } = {}) {
   fs.mkdirSync(path.join(dir, "scripts"), { recursive: true });
   fs.mkdirSync(path.join(dir, "tools"), { recursive: true });
   for (const f of ["manage.bat", "version.js", "scripts/windows-bot.ps1", "scripts/windows-setup.ps1", "scripts/run-logged.cjs"]) fs.copyFileSync(path.join(repo, f), path.join(dir, f));
-  if (packages) fs.mkdirSync(path.join(dir, "node_modules", "discord.js"), { recursive: true });
   if (env) fs.writeFileSync(path.join(dir, ".env"), "DISCORD_BOT_TOKEN=test\n");
   fs.writeFileSync(path.join(dir, "bot.js"), "// 가짜 봇 (이 시험에서는 켜지 않는다)\n");
   // 받아 올 패키지가 없는 package.json: npm install이 인터넷을 쓰지 않고 바로 끝난다
-  fs.writeFileSync(path.join(dir, "package.json"), '{ "name": "fake-bot", "version": "1.0.0", "private": true }\n');
+  const pkg = '{ "name": "fake-bot", "version": "1.0.0", "private": true }\n';
+  fs.writeFileSync(path.join(dir, "package.json"), pkg);
+  if (packages) {
+    // 패키지가 이미 설치된 폴더처럼: 설치 도우미가 설치를 마치면 남기는 표시(그때의 package.json)까지 둔다
+    fs.mkdirSync(path.join(dir, "node_modules", "discord.js"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "node_modules", ".bot-package.json"), pkg);
+  }
   fs.writeFileSync(
     path.join(dir, "tools", "selftest.mjs"),
     'const mode = process.argv[2];\nif (mode === "check") console.log("가짜 점검을 했습니다");\nprocess.exit(Number(process.env[mode === "login" ? "FAKE_LOGIN" : "FAKE_CHECK"] ?? 0));\n',
@@ -358,7 +399,7 @@ test("설치·설정 도우미(윈도우): 점검에서 고칠 것이 나오면 
   assert.equal(fs.existsSync(path.join(dir, "logs")), false, "봇을 켜지 않았으니 로그도 없다");
 });
 
-test("설치·설정 도우미(윈도우): 물어볼 수 없고 '묻지 않고 진행'도 아니면, 아무것도 받거나 켜지 않는다", { skip, timeout: 300_000 }, () => {
+test("설치·설정 도우미(윈도우): 물어볼 수 없고 '묻지 않고 진행'도 아니면, 프로그램을 받아 설치하지 않는다", { skip, timeout: 300_000 }, () => {
   const dir = makeBotDir("봇 [h] 폴더");
   // Claude Code가 없는 PC처럼: PATH에서 빼고, 홈 폴더도 빈 폴더로 바꾼다
   const home = path.join(tmp, "빈 홈");
@@ -371,6 +412,32 @@ test("설치·설정 도우미(윈도우): 물어볼 수 없고 '묻지 않고 �
   assert.doesNotMatch(r.out, /\[4\/6\]/);
   // (PowerShell이 스스로 만드는 AppData 폴더는 생길 수 있다)
   for (const made of [".local", ".claude", ".claude.json"]) assert.equal(fs.existsSync(path.join(home, made)), false, `아무것도 설치하지 않음: ${made}`);
+});
+
+test("설치·설정 도우미(윈도우): 패키지 목록(package.json)이 바뀌었으면 패키지를 다시 맞춘다", { skip, timeout: 600_000 }, () => {
+  const dir = makeBotDir("봇 [m] 폴더", { packages: false });
+  // 인터넷 없이 설치되는 패키지: 봇 폴더 안의 폴더를 discord.js라는 이름으로 가리킨다
+  fs.mkdirSync(path.join(dir, "vendor", "discord.js"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "vendor", "discord.js", "package.json"), '{ "name": "discord.js", "version": "0.0.1" }\n');
+  const pkg = (version) => `${JSON.stringify({ name: "fake-bot", version, private: true, dependencies: { "discord.js": "file:vendor/discord.js" } })}\n`;
+  const stamp = path.join(dir, "node_modules", ".bot-package.json");
+  fs.writeFileSync(path.join(dir, "package.json"), pkg("1.0.0"));
+
+  let r = manage(dir, "setup");
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /\[4\/6\] 봇에 필요한 패키지\n봇에 필요한 패키지를 받습니다 \(npm install\)[^]*✓ 패키지를 설치했습니다\./);
+  assert.ok(fs.existsSync(path.join(dir, "node_modules", "discord.js", "package.json")), "패키지가 설치됨");
+  assert.equal(fs.readFileSync(stamp, "utf8"), pkg("1.0.0"), "설치한 때의 package.json을 적어 둠");
+  r = manage(dir, "setup");
+  assert.match(r.out, /\[4\/6\] 봇에 필요한 패키지\n✓ 봇에 필요한 패키지가 이미 설치돼 있습니다\./, "맞게 설치돼 있으면 다시 받지 않음");
+
+  // 새 버전의 package.json은 받았는데 패키지 설치는 안 된 채로 남은 경우 (업데이트 도중에 끊김 등)
+  fs.writeFileSync(path.join(dir, "package.json"), pkg("1.0.1"));
+  r = manage(dir, "setup");
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /\[4\/6\] 봇에 필요한 패키지\n봇에 필요한 패키지를 받습니다 \(npm install\)[^]*✓ 패키지를 설치했습니다\./);
+  assert.equal(fs.readFileSync(stamp, "utf8"), pkg("1.0.1"));
+  assert.equal(fs.existsSync(path.join(dir, "package-lock.json")), false);
 });
 
 test("업데이트(윈도우): git으로 받은 폴더가 아니면 한 줄 설치로 바꾸는 방법을 알려준다", { skip, timeout: 300_000 }, () => {
@@ -389,6 +456,7 @@ test("업데이트(윈도우): 새 버전을 받고 패키지를 다시 맞춘�
   let r = manage(dir, "update");
   assert.equal(r.status, 0, r.out);
   assert.match(r.out, /✓ 이미 최신 버전입니다\./);
+  assert.match(r.out, /✓ 이미 최신 버전입니다\.\n[^]*✓ 패키지를 설치했습니다\./, "이미 최신이어도, 패키지가 설치돼 있지 않으면 채운다");
 
   fs.writeFileSync(path.join(up, "새 파일.txt"), "새 버전\n");
   git(up, "add", "-A");
@@ -427,10 +495,14 @@ test("한 줄 설치(윈도우): 봇을 내려받고 설치·설정 도우미로
   assert.ok(fs.existsSync(path.join(dir, ".git")), "업데이트를 받을 수 있는 폴더로 받음");
   assert.equal(fs.existsSync(path.join(dir, "package-lock.json")), false);
 
-  // 같은 줄을 다시 실행하면 새로 받지 않고 이어서 한다
-  const again = install({ CLAUDE_BOT_DIR: dir, CLAUDE_BOT_REPO: up });
+  // 같은 줄을 다시 실행하면 새로 받지 않고 이어서 한다.
+  // 폴더 이름 끝에 \ 를 붙여도 된다 (공백이 든 경로가 \ 로 끝나면 git에 넘길 때 따옴표가 깨지던 것)
+  const again = install({ CLAUDE_BOT_DIR: `${dir}\\`, CLAUDE_BOT_REPO: up });
   assert.equal(again.status, 3, again.out);
-  assert.match(again.out, /이미 받아 둔 봇이 있습니다\. 새 버전이 있는지 확인합니다/);
+  assert.ok(again.out.includes(`받을 폴더: ${dir}\n`), again.out);
+  assert.ok(again.out.includes(`이미 받아 둔 봇이 있습니다. 새 버전이 있는지 확인합니다: ${dir}\n`), again.out);
+  assert.doesNotMatch(again.out, /새 버전을 받지 못했습니다/);
+  assert.match(again.out, /✓ 봇에 필요한 패키지가 이미 설치돼 있습니다\.|✓ 패키지를 설치했습니다\./);
 });
 
 test("한 줄 설치(윈도우): 압축 파일로 받아 쓰던 폴더는 설정과 기록을 그대로 두고 새 버전으로 바꾼다", { skip, timeout: 600_000 }, () => {
@@ -464,7 +536,23 @@ test("한 줄 설치(윈도우): 봇과 상관없는 폴더는 건드리지 않�
   let r = install({ CLAUDE_BOT_DIR: other, CLAUDE_BOT_REPO: up });
   assert.equal(r.status, 1, r.out);
   assert.match(r.out, /폴더가 이미 있고 비어 있지 않습니다/);
+  assert.match(r.out, /이 봇의 폴더가 아니어서\(bot\.js가 없음\) 건드리지 않았습니다\./);
   assert.deepEqual(fs.readdirSync(other), ["사진.txt"]);
+
+  // git으로 관리하는 다른 프로젝트의 폴더: .git이 있다고 해서 거기서 새 버전을 받으려(git pull) 하지 않는다
+  const project = path.join(tmp, "다른 프로젝트");
+  fs.mkdirSync(project);
+  fs.writeFileSync(path.join(project, "읽어보기.txt"), "봇과 상관없는 프로젝트\n");
+  git(project, "init", "-q", "-b", "main");
+  git(project, "add", "-A");
+  git(project, "commit", "-q", "-m", "내 프로젝트");
+  const head = git(project, "rev-parse", "HEAD").trim();
+  r = install({ CLAUDE_BOT_DIR: project, CLAUDE_BOT_REPO: up });
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /폴더가 이미 있고 비어 있지 않습니다/);
+  assert.doesNotMatch(r.out, /새 버전이 있는지 확인합니다/);
+  assert.equal(git(project, "rev-parse", "HEAD").trim(), head);
+  assert.equal(git(project, "status", "--porcelain").trim(), "", "다른 프로젝트의 파일은 그대로");
 
   const old = path.join(tmp, "쓰던 폴더 2");
   fs.mkdirSync(old);
@@ -475,6 +563,49 @@ test("한 줄 설치(윈도우): 봇과 상관없는 폴더는 건드리지 않�
   assert.match(r.out, /계속할까요\? → 건너뜀 \(물어볼 수 없는 환경\)/);
   assert.equal(fs.readFileSync(path.join(old, "bot.js"), "utf8"), "// 옛 버전\n");
   assert.equal(fs.existsSync(path.join(old, ".git")), false);
+});
+
+test("한 줄 설치(윈도우): 바꾸다가 끊긴 폴더는 이어서 바꾸고, 받아 오지 못하면 처음대로 돌려놓는다", { skip, timeout: 600_000 }, () => {
+  const up = makeUpstream("저장소 f");
+  const nowhere = path.join(tmp, "없는 저장소");
+  const oldBot = (name) => {
+    const d = path.join(tmp, name);
+    fs.mkdirSync(d);
+    fs.writeFileSync(path.join(d, "bot.js"), "// 옛 버전\n");
+    fs.writeFileSync(path.join(d, "package.json"), "{}\n");
+    fs.writeFileSync(path.join(d, ".env"), "DISCORD_BOT_TOKEN=내설정\n");
+    return d;
+  };
+
+  // 받아 오지 못하면(인터넷 문제 등) 이번에 만든 .git을 지워서, 실행하기 전과 같게 돌려놓는다
+  const old = oldBot("쓰던 폴더 3");
+  let r = install({ CLAUDE_BOT_DIR: old, CLAUDE_BOT_REPO: nowhere });
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /저장소에서 받아 오지 못했습니다\./);
+  assert.deepEqual(fs.readdirSync(old).sort(), [".env", "bot.js", "package.json"], "실행하기 전과 같음");
+  assert.equal(fs.readFileSync(path.join(old, "bot.js"), "utf8"), "// 옛 버전\n");
+
+  // 전에 바꾸다가 끊겨서 빈 .git만 남은 폴더: "이미 받아 둔 봇"으로 잘못 알지 않고, 이어서 바꾼다
+  const cut = oldBot("바꾸다 끊긴 폴더");
+  git(cut, "init", "-q");
+  git(cut, "remote", "add", "origin", nowhere);
+  r = install({ CLAUDE_BOT_DIR: cut, CLAUDE_BOT_REPO: up });
+  assert.equal(r.status, 0, r.out);
+  assert.doesNotMatch(r.out, /이미 받아 둔 봇이 있습니다/);
+  assert.match(r.out, /봇 폴더가 이미 있지만 git으로 받은 것이 아닙니다/);
+  assert.match(r.out, /✓ 새 버전으로 바꿨습니다\./);
+  assert.match(r.out, /끝났습니다/);
+  assert.equal(git(cut, "rev-parse", "HEAD").trim(), git(up, "rev-parse", "HEAD").trim(), "이제 업데이트를 받을 수 있는 폴더");
+  assert.equal(path.resolve(git(cut, "remote", "get-url", "origin").trim()), path.resolve(up), "받아 올 곳을 지금 정한 저장소로 다시 적음");
+  assert.equal(fs.readFileSync(path.join(cut, ".env"), "utf8"), "DISCORD_BOT_TOKEN=내설정\n", "설정은 그대로");
+
+  // 받아 오지 못했을 때, 전부터 있던 .git은 지우지 않는다 (다음에 이어서 한다)
+  const cut2 = oldBot("바꾸다 끊긴 폴더 2");
+  git(cut2, "init", "-q");
+  r = install({ CLAUDE_BOT_DIR: cut2, CLAUDE_BOT_REPO: nowhere });
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /저장소에서 받아 오지 못했습니다\./);
+  assert.ok(fs.existsSync(path.join(cut2, ".git")), "이번에 만든 것이 아닌 .git은 그대로 둠");
 });
 
 // 한 줄 설치를 실제 명령 그대로 돌려 본다:  irm 주소/install.ps1 | iex

@@ -107,17 +107,58 @@ test("설치 스크립트: 정해진 곳에서만 받고, 받기 전에 묻고, 
   assert.match(helper, /err "Node\.js를 켜는 데 필요한 라이브러리\(\$lib\)가 이 컴퓨터에 없습니다\."/);
   assert.match(helper, /err "Node\.js가 켜지지 않습니다: \$node"\n\s+printf '%s\\n' "\$out" \| head -n 5/);
 
-  // 물어볼 수 없으면 아무것도 받지 않는다: 답을 못 받으면 "아니오"
-  assert.match(helper, /none\)\n\s+# 물어볼 수 없으면 아무것도 받거나 바꾸지 않는다[^]*?return 1\n\s+;;/);
-  assert.match(installer, /if \[ "\$tty" != 1 \]; then\n\s+# 물어볼 수 없으면 아무것도 받거나 바꾸지 않는다[^]*?return 1\n\s+fi/);
+  // 물어볼 수 없으면 묻는 일(프로그램 설치, 설정 바꾸기, 봇 켜기)은 하지 않는다: 답을 못 받으면 "아니오"
+  assert.match(helper, /none\)\n\s+# 물어볼 수 없으면 묻는 일은 하지 않는다[^]*?return 1\n\s+;;/);
+  assert.match(installer, /if \[ "\$tty" != 1 \]; then\n\s+# 물어볼 수 없으면 묻는 일은 하지 않는다[^]*?return 1\n\s+fi/);
 
   // 받는 도중에 끊기거나 업데이트로 파일이 바뀌어도 반쯤 읽은 내용이 실행되지 않게, 맨 끝 한 줄에서 부른다
   assert.equal(installer.trimEnd().split("\n").at(-1), 'main "$@"');
   assert.equal(helper.trimEnd().split("\n").at(-1), 'main "$@"; exit $?');
   assert.match(sh, /^setup \| update\)\n  helper "\$1"\n  exit \$\?\n  ;;$/m, "관리 도구는 도우미가 끝나면 바로 끝난다 (업데이트로 바뀐 자기 파일을 이어 읽지 않음)");
 
-  // 켜기 전에 점검한다: 토큰이 틀렸거나 로그인이 안 된 채로 켜지 않는다
-  assert.match(helper, /if ! \(cd "\$BOT_DIR" && "\$NODE" tools\/selftest\.mjs check\); then[^]*?return 1\n  fi\n  say ''\n  turn_on/);
+  // 켜기 전에 점검한다: 토큰이 틀렸거나 로그인이 안 된 채로 켜지 않는다. 켜지 못했으면 끝났다고 하지 않는다
+  assert.match(helper, /if ! \(cd "\$BOT_DIR" && "\$NODE" tools\/selftest\.mjs check\); then[^]*?return 1\n  fi\n  say ''\n  if ! turn_on; then\n[^]*?return 1\n  fi\n\n  title '끝났습니다'/);
+});
+
+test("설치 스크립트: 남의 폴더와 다른 폴더의 봇은 건드리지 않고, 끊긴 데서 이어서 하고, 패키지가 맞는지 본다", () => {
+  const installCode = codeOf(installer);
+  // 다른 폴더의 봇이 자동 시작으로 등록돼 있으면 따로 묻는다. 엔터만 쳤을 때(묻지 않고 진행할 때도)의 답은 "아니오"
+  assert.match(
+    helper,
+    /if \[ -f "\$UNIT_FILE" \]; then\n(\s+#[^\n]*\n)?\s+warn "다른 폴더의 봇이 자동 시작으로 등록돼 있습니다 \(\$\(unit_bot_dir\)\)[^\n]*\n\s+if have_systemd && confirm '이 폴더의 봇으로 바꿔 등록할까요\? \(전에 등록한 폴더의 봇은 꺼집니다\)' N; then\n/,
+  );
+  // 이 폴더의 봇이 등록돼 있어도 켜기 전에 묻는다 (물어볼 수 없으면 켜지 않는다)
+  assert.match(helper, /if is_installed; then\n(\s+#[^\n]*\n)?\s+if confirm '지금 봇을 켤까요\?' Y; then start_bot; fi\n\s+return\n\s+fi/);
+  assert.match(helper, /elif have_systemd && confirm '컴퓨터를 켜면 봇이 자동으로 켜지게 등록할까요\?' Y; then\n\s+install_autostart\n\s+return\n\s+fi\n\s+if confirm '지금 봇을 켤까요\?' Y; then start_bot; fi\n\}/);
+
+  // 패키지: 설치한 때의 package.json을 적어 두고, 지금 것과 다르면 다시 설치한다. 이미 최신이어도 맞지 않으면 채운다
+  assert.match(helper, /^PKG_STAMP="\$BOT_DIR\/node_modules\/\.bot-package\.json"$/m);
+  assert.match(helper, /packages_current\(\) \{\n[^}]*node_modules\/discord\.js[^}]*\[ "\$\(cat "\$BOT_DIR\/package\.json"\)" = "\$\(cat "\$PKG_STAMP"\)" \]\n\}/);
+  assert.match(helper, /if \[ "\$\{1:-\}" != force \] && packages_current; then\n\s+ok '✓ 봇에 필요한 패키지가 이미 설치돼 있습니다\.'/);
+  assert.match(helper, /cp -f "\$BOT_DIR\/package\.json" "\$PKG_STAMP" 2>\/dev\/null\n\s+ok '✓ 패키지를 설치했습니다\.'/);
+  assert.match(helper, /ok '✓ 이미 최신 버전입니다\.'\n(\s+#[^\n]*\n)?\s+if ! packages_current; then\n\s+ensure_node \|\| return 1\n\s+ensure_packages \|\| return 1\n\s+fi\n\s+return 0/);
+
+  // nvm을 설치할 폴더는 먼저 만들어 둔다 (없으면 nvm의 설치 스크립트가 멈추는 환경이 있다)
+  assert.match(helper, /if ! mkdir -p "\$NVM_DIR"; then\n[^]*?\n    fi\n    download "https:\/\/raw\.githubusercontent\.com\/nvm-sh\/nvm\/\$NVM_VERSION\/install\.sh" \| bash/);
+
+  // git은 이름만 있는지가 아니라 실제로 도는지 본다 (macOS에는 개발자 도구를 설치하기 전에도 git이라는 껍데기가 있다)
+  for (const [name, text] of [["install.sh", installer], ["scripts/linux-setup.sh", helper]]) {
+    assert.match(text, /have_git\(\) \{ git --version >\/dev\/null 2>&1; \}/, name);
+    assert.doesNotMatch(codeOf(text), /have git\b/, `${name}: git은 have_git으로 확인`);
+  }
+
+  // 한 줄 설치: 비어 있지 않은 폴더는 이 봇의 폴더(bot.js, package.json)일 때만 건드린다. .git이 있는지보다 먼저 본다
+  assert.match(
+    installer,
+    /\n  say ''\n  if \[ -d "\$dir" \] && \[ -n "\$\(ls -A "\$dir" 2>\/dev\/null\)" \]; then\n(\s+#[^\n]*\n)?\s+if \[ ! -f "\$dir\/bot\.js" \] \|\| \[ ! -f "\$dir\/package\.json" \]; then\n[^]*?return 1\n\s+fi\n/,
+    "비어 있지 않은 폴더에서 맨 먼저 하는 일이 봇 폴더인지 확인하는 것",
+  );
+  // 받아 둔 내용(커밋)이 있어야 "이미 받아 둔 봇"으로 본다. .git만 남은 폴더(바꾸다가 끊김)는 이어서 바꾼다
+  assert.match(installer, /if \[ -e "\$dir\/\.git" \] && git -C "\$dir" rev-parse -q --verify HEAD >\/dev\/null 2>&1; then\n\s+say "이미 받아 둔 봇이 있습니다/);
+  assert.match(installer, /git -C "\$dir" remote remove origin 2>\/dev\/null\n\s+git -C "\$dir" remote add origin "\$repo" \|\| return 1/);
+  // 지우는 것은 이번에 스스로 만든 .git 하나뿐이다 (바꾸지 못했을 때 처음대로 돌려놓으려고)
+  assert.deepEqual(installCode.split("\n").filter((l) => /\brm\b/.test(l)).map((l) => l.trim()), ['if [ "$fresh" = 1 ]; then rm -rf "$dir/.git"; fi']);
+  assert.match(installer, /fresh=1\n\s+if \[ -e "\$dir\/\.git" \]; then fresh=0; fi\n\s+if ! adopt; then/);
 });
 
 test("자동 시작: 내 터미널의 PATH를 적어 두고, 오류로 끝나면 다시 켜고, 이미 켜져 있으면 하나 더 켜지 않는다", () => {
@@ -127,6 +168,12 @@ test("자동 시작: 내 터미널의 PATH를 적어 두고, 오류로 끝나면
   assert.match(sh, /run_bot\(\) \{\n  if is_running; then return 0; fi/, "이미 켜져 있으면 하나 더 켜지 않음");
   assert.match(sh, /kill -TERM "\$pid"/, "끌 때는 먼저 정상 종료를 부탁 (봇이 하던 Claude 작업을 멈춤)");
   assert.match(sh, /exec "\$NODE" "\$BOT_JS" >>"\$OUT_LOG" 2>>"\$ERR_LOG"/, "뒤에서 돌 때 로그를 남김");
+  // 켠 뒤 기다릴 때: 로그는 봇이 뜬 뒤에만 본다 (뜨기 전에는 앞에 켰을 때의 로그가 남아 있다). 뜨지 않으면 10초까지 기다린다
+  assert.match(
+    sh,
+    /if is_running; then\n\s+seen=1\n\s+if grep -q '로그인:' "\$OUT_LOG" 2>\/dev\/null; then break; fi\n\s+elif \[ "\$seen" = 1 \] \|\| \[ "\$i" -ge 10 \]; then\n(\s+#[^\n]*\n)?\s+break\n/,
+  );
+  assert.equal(sh.match(/grep -q '로그인:'/g).length, 2, "로그에서 접속을 확인하는 곳은 둘뿐 (기다릴 때, 그리고 봇이 켜진 것을 확인한 뒤)");
 });
 
 // ── 실제로 켜고 끄기 (리눅스·macOS) ───────────────────
@@ -137,6 +184,9 @@ const skipRun = canRun ? false : "리눅스·macOS에서만 (bash와 pgrep 필�
 const tmp = canRun ? fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "bot-manage-"))) : "";
 const env = { ...process.env, NO_COLOR: "1", XDG_CONFIG_HOME: path.join(tmp, "config") };
 
+// 받아 올 패키지가 없는 package.json: npm install이 인터넷을 쓰지 않고 바로 끝난다
+const FAKE_PACKAGE = '{ "name": "fake-bot", "version": "1.0.0", "private": true }\n';
+
 /** 가짜 봇이 든 봇 폴더를 만든다. 폴더 이름에 공백과 한글을 넣어 그런 경로에서도 되는지 함께 본다. */
 function makeBotDir(name) {
   const dir = path.join(tmp, name);
@@ -144,6 +194,9 @@ function makeBotDir(name) {
   fs.mkdirSync(path.join(dir, "node_modules", "discord.js"), { recursive: true });
   for (const f of ["manage.sh", "version.js", "scripts/linux-bot.sh"]) fs.copyFileSync(path.join(repo, f), path.join(dir, f));
   fs.writeFileSync(path.join(dir, ".env"), "DISCORD_BOT_TOKEN=test\n");
+  // 패키지가 이미 설치된 폴더처럼: 설치 도우미가 설치를 마치면 남기는 표시(그때의 package.json)까지 둔다
+  fs.writeFileSync(path.join(dir, "package.json"), FAKE_PACKAGE);
+  fs.writeFileSync(path.join(dir, "node_modules", ".bot-package.json"), FAKE_PACKAGE);
   // 접속한 척 로그를 남기고, 끄라는 신호를 받으면 표시를 남기고 끝나는 가짜 봇
   fs.writeFileSync(
     path.join(dir, "bot.js"),
@@ -216,6 +269,30 @@ test("켜기 → 상태 → 끄기: 터미널과 떨어져 뒤에서 돌고, 끌
   assert.equal(r.status, 0, r.out);
   assert.ok(fs.existsSync(path.join(dir, "logs", "bot.prev.log")));
   assert.equal(manage(dir, ["stop"]).status, 0);
+});
+
+test("봇이 늦게 뜨는 컴퓨터에서 다시 켜도, 앞에 켰을 때의 로그를 보고 켜지지 않았다고 하지 않는다", { skip: skipRun }, async () => {
+  // 예전에는 로그에 "로그인:"이 보이면 바로 기다리기를 그만뒀다. 다시 켤 때는 새 봇이 뜨기 전까지
+  // 앞에 켰을 때의 로그가 그대로 남아 있어서, 느린 컴퓨터에서는 봇이 뜨기도 전에 "켜지지 않았습니다"라고 했다.
+  const dir = makeBotDir("봇 폴더 느림");
+  fs.mkdirSync(path.join(dir, "logs"));
+  fs.writeFileSync(path.join(dir, "logs", "bot.log"), "로그인: 앞에 켠 봇#0000\n");
+  // 느린 컴퓨터 흉내: Node.js가 버전을 확인받을 때(-e)마다 2초 걸린다. 봇을 켜 주는 쪽은 이 확인을 마친 뒤에야 앞의 로그를 옮긴다.
+  const slow = path.join(tmp, "slow-node");
+  fs.mkdirSync(slow);
+  fs.writeFileSync(path.join(slow, "node"), `#!/bin/sh\ncase "$1" in -e) sleep 2 ;; esac\nexec '${process.execPath}' "$@"\n`, { mode: 0o755 });
+  try {
+    const r = manage(dir, ["start"], { env: { ...env, PATH: `${slow}${path.delimiter}${process.env.PATH}` } });
+    assert.equal(r.status, 0, r.out);
+    assert.match(r.out, /봇을 켰습니다\. 터미널을 닫아도 계속 돕니다\./);
+    assert.match(r.out, /로그인: 시험봇#0000/, "새로 켠 봇의 로그를 보여줌");
+    assert.doesNotMatch(r.out, /앞에 켠 봇/, r.out);
+    assert.equal(fs.readFileSync(path.join(dir, "logs", "bot.prev.log"), "utf8"), "로그인: 앞에 켠 봇#0000\n", "앞의 로그는 .prev.log로 옮김");
+  } finally {
+    // 시험이 실패해도 늦게 뜬 가짜 봇이 남지 않게, 뜰 때까지 기다렸다가 끈다
+    for (let i = 0; i < 150 && !fs.existsSync(path.join(dir, "started.json")); i++) await new Promise((ok) => setTimeout(ok, 100));
+    manage(dir, ["stop"]);
+  }
 });
 
 test("봇 폴더에서 npm start(node bot.js)로 켠 봇도 찾아서 끈다. 다른 폴더의 봇은 건드리지 않는다", { skip: skipRun }, async () => {
@@ -333,7 +410,7 @@ test("설치·설정 도우미: 점검에서 고칠 것이 나오면 봇을 켜�
   assert.equal(fs.readFileSync(path.join(dir, ".env"), "utf8"), "DISCORD_BOT_TOKEN=test\n", "설정 파일은 그대로");
 });
 
-test("설치·설정 도우미: 물어볼 수 없고 '묻지 않고 진행'도 아니면, 아무것도 받거나 켜지 않는다", { skip: skipRun }, () => {
+test("설치·설정 도우미: 물어볼 수 없고 '묻지 않고 진행'도 아니면, 프로그램을 받아 설치하지 않는다", { skip: skipRun }, () => {
   const dir = addHelper(makeBotDir("봇 폴더 h"));
   // Claude Code가 없는 것처럼: 가짜 claude가 없는 PATH와, 비어 있는 홈 폴더
   const home = path.join(tmp, "빈 홈");
@@ -350,6 +427,112 @@ test("설치·설정 도우미: 물어볼 수 없고 '묻지 않고 진행'도 �
   assert.equal(fs.existsSync(path.join(home, ".claude")), false);
 });
 
+test("설치·설정 도우미: 패키지 목록(package.json)이 바뀌었으면 패키지를 다시 맞춘다", { skip: skipRun }, () => {
+  const dir = addHelper(makeBotDir("봇 폴더 m"));
+  // 인터넷 없이 설치되는 패키지: 봇 폴더 안의 폴더를 discord.js라는 이름으로 가리킨다
+  fs.rmSync(path.join(dir, "node_modules"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "vendor", "discord.js"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "vendor", "discord.js", "package.json"), '{ "name": "discord.js", "version": "0.0.1" }\n');
+  const pkg = (version) => `${JSON.stringify({ name: "fake-bot", version, private: true, dependencies: { "discord.js": "file:vendor/discord.js" } })}\n`;
+  const stamp = path.join(dir, "node_modules", ".bot-package.json");
+  fs.writeFileSync(path.join(dir, "package.json"), pkg("1.0.0"));
+
+  let r = helperRun(dir, ["setup"]);
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /\[3\/5\] 봇에 필요한 패키지\n봇에 필요한 패키지를 받습니다 \(npm install\)[^]*✓ 패키지를 설치했습니다\./);
+  assert.ok(fs.existsSync(path.join(dir, "node_modules", "discord.js", "package.json")), "패키지가 설치됨");
+  assert.equal(fs.readFileSync(stamp, "utf8"), pkg("1.0.0"), "설치한 때의 package.json을 적어 둠");
+  r = helperRun(dir, ["setup"]);
+  assert.match(r.out, /\[3\/5\] 봇에 필요한 패키지\n✓ 봇에 필요한 패키지가 이미 설치돼 있습니다\./, "맞게 설치돼 있으면 다시 받지 않음");
+
+  // 새 버전의 package.json은 받았는데 패키지 설치는 안 된 채로 남은 경우 (업데이트 도중에 끊김 등)
+  fs.writeFileSync(path.join(dir, "package.json"), pkg("1.0.1"));
+  r = helperRun(dir, ["setup"]);
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /\[3\/5\] 봇에 필요한 패키지\n봇에 필요한 패키지를 받습니다 \(npm install\)[^]*✓ 패키지를 설치했습니다\./);
+  assert.equal(fs.readFileSync(stamp, "utf8"), pkg("1.0.1"));
+  assert.equal(fs.existsSync(path.join(dir, "package-lock.json")), false);
+});
+
+// ── 봇 켜기까지 (리눅스·macOS) ─────────────────────────
+// 진짜 systemd(내 컴퓨터의 자동 시작 등록)는 건드리지 않는다. 대신 가짜 systemctl 둘을 쓴다:
+// 쓸 수 있는 척하며 받은 명령을 적어 두기만 하는 것과, 쓸 수 없다고 답하는 것.
+// 자동 시작 등록 파일은 이 시험의 임시 폴더에 있다 (위의 env에서 XDG_CONFIG_HOME을 임시 폴더로 바꿔 두었다).
+const fakeSystemd = canRun ? path.join(tmp, "fake-systemd") : "";
+const noSystemd = canRun ? path.join(tmp, "no-systemd") : "";
+const systemctlLog = canRun ? path.join(tmp, "systemctl.log") : "";
+const unitFile = canRun ? path.join(env.XDG_CONFIG_HOME, "systemd", "user", "claude-discord-bot.service") : "";
+if (canRun) {
+  for (const [d, body] of [[fakeSystemd, 'echo "$*" >> "$FAKE_SYSTEMCTL_LOG"\nexit 0\n'], [noSystemd, "exit 1\n"]]) {
+    fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(d, "systemctl"), `#!/bin/sh\n${body}`, { mode: 0o755 });
+  }
+}
+/** 어느 폴더의 봇이 자동 시작으로 등록돼 있는 것처럼 등록 파일을 만든다 */
+const writeUnit = (botDir) => {
+  fs.mkdirSync(path.dirname(unitFile), { recursive: true });
+  fs.writeFileSync(unitFile, `# Claude 디스코드 봇 자동 시작\n# 봇 폴더: ${botDir}\n[Unit]\nDescription=Claude Discord Bot\n`);
+};
+const systemctlCalls = () => (fs.existsSync(systemctlLog) ? fs.readFileSync(systemctlLog, "utf8").trim().split("\n").filter(Boolean) : []);
+/** 봇 켜기까지 가는 실행: "봇을 켜지 않음" 표시를 빼고, 가짜 systemctl을 맨 앞에 둔다 */
+const turnOnRun = (dir, systemd, more = {}) => {
+  fs.rmSync(systemctlLog, { force: true });
+  const e = helperEnv({ CLAUDE_BOT_NO_START: "", FAKE_SYSTEMCTL_LOG: systemctlLog, ...more });
+  return manage(dir, ["setup"], { env: { ...e, PATH: `${systemd}${path.delimiter}${e.PATH}` }, detached: true, input: "" });
+};
+
+test("설치·설정 도우미: 다른 폴더의 봇이 자동 시작으로 등록돼 있으면, 묻지 않고 진행할 때에도 바꿔 등록하지 않는다", { skip: skipRun }, () => {
+  const dir = addHelper(makeBotDir("봇 폴더 j"));
+  const first = path.join(tmp, "먼저 등록한 봇");
+  writeUnit(first);
+  const before = fs.readFileSync(unitFile, "utf8");
+  try {
+    const r = turnOnRun(dir, fakeSystemd);
+    assert.equal(r.status, 0, r.out);
+    assert.ok(r.out.includes(`다른 폴더의 봇이 자동 시작으로 등록돼 있습니다 (${first}). 자동 시작은 한 폴더만 등록할 수 있습니다.`), r.out);
+    assert.match(r.out, /이 폴더의 봇으로 바꿔 등록할까요\? \(전에 등록한 폴더의 봇은 꺼집니다\) → 아니오 \(묻지 않고 진행\)/);
+    assert.doesNotMatch(r.out, /자동 시작을 등록했습니다|전에 등록돼 있던 폴더/);
+    assert.equal(fs.readFileSync(unitFile, "utf8"), before, "전에 등록한 폴더의 등록은 그대로");
+    assert.deepEqual([...new Set(systemctlCalls())], ["--user show-environment"], "systemd에는 쓸 수 있는지만 물어봄 (등록을 바꾸거나 전에 등록한 봇을 끄지 않음)");
+    // 이 폴더의 봇은 자동 시작 없이 켠다
+    assert.match(r.out, /지금 봇을 켤까요\? → 예 \(묻지 않고 진행\)/);
+    assert.match(r.out, /봇을 켰습니다\. 터미널을 닫아도 계속 돕니다\./);
+    assert.match(r.out, /끝났습니다\n\s+· 디스코드에서 봇에게 DM으로 {2}!도움말 {2}을 보내 보세요\./);
+    assert.ok(fs.existsSync(path.join(dir, "started.json")), "봇이 켜짐");
+  } finally {
+    manage(dir, ["stop"]);
+    fs.rmSync(unitFile, { force: true });
+  }
+});
+
+test("설치·설정 도우미: 물어볼 수 없으면, 자동 시작이 등록된 봇도 켜지 않는다", { skip: skipRun }, () => {
+  const dir = addHelper(makeBotDir("봇 폴더 k"));
+  writeUnit(dir);
+  try {
+    const r = turnOnRun(dir, fakeSystemd, { CLAUDE_BOT_YES: "" });
+    assert.equal(r.status, 0, r.out);
+    assert.match(r.out, /지금 봇을 켤까요\? → 건너뜀 \(물어볼 수 없는 환경\)/);
+    assert.match(r.out, /끝났습니다\n\s+· 봇은 꺼져 있습니다\. \.\/manage\.sh start 로 켠 뒤, 디스코드에서 봇에게 DM으로 {2}!도움말 {2}을 보내 보세요\./);
+    assert.deepEqual(systemctlCalls().filter((c) => /\b(start|restart|enable)\b/.test(c)), [], "systemd에 봇을 켜라고 하지 않음");
+    assert.equal(fs.existsSync(path.join(dir, "started.json")), false, "봇을 켜지 않음");
+  } finally {
+    fs.rmSync(unitFile, { force: true });
+  }
+});
+
+test("설치·설정 도우미: 봇이 켜지지 않으면 끝났다고 하지 않고, 1로 끝난다", { skip: skipRun }, () => {
+  const dir = addHelper(makeBotDir("봇 폴더 l"));
+  fs.writeFileSync(path.join(dir, "bot.js"), 'console.error("시작 실패: 시험용 오류");\nprocess.exit(1);\n');
+  const r = turnOnRun(dir, noSystemd);
+  assert.equal(r.status, 1, r.out);
+  assert.doesNotMatch(r.out, /자동으로 켜지게 등록할까요/, "systemd를 쓸 수 없는 곳에서는 자동 시작을 묻지 않음");
+  assert.match(r.out, /지금 봇을 켤까요\? → 예 \(묻지 않고 진행\)/);
+  assert.match(r.out, /봇이 켜지지 않았습니다\. 아래 로그를 확인하세요\./);
+  assert.match(r.out, /시작 실패: 시험용 오류/, "까닭이 적힌 로그를 보여줌");
+  assert.match(r.out, /봇을 켜지 못했습니다\. 위의 안내와 로그를 확인한 뒤 \.\/manage\.sh start 로 다시 켜 보세요\./);
+  assert.doesNotMatch(r.out, /끝났습니다/);
+});
+
 test("업데이트: git으로 받은 폴더가 아니면 한 줄 설치로 바꾸는 방법을 알려준다", { skip: hasGit ? false : "리눅스·macOS에서만 (bash, pgrep, git 필요)" }, () => {
   const dir = addHelper(makeBotDir("봇 폴더 i"));
   const r = helperRun(dir, ["update"]);
@@ -364,7 +547,6 @@ function makeUpstream(name) {
   fs.rmSync(path.join(up, "node_modules"), { recursive: true });
   fs.rmSync(path.join(up, ".env"));
   fs.copyFileSync(path.join(repo, "install.sh"), path.join(up, "install.sh"));
-  fs.writeFileSync(path.join(up, "package.json"), '{ "name": "fake-bot", "version": "1.0.0", "private": true }\n');
   fs.writeFileSync(path.join(up, ".gitignore"), ".env\nnode_modules/\nlogs/\nstarted.json\nstopped.txt\n");
   git(up, "init", "-q", "-b", "main");
   git(up, "add", "-A");
@@ -380,6 +562,7 @@ test("업데이트: 새 버전을 받고 패키지를 다시 맞춘다. 이미 �
   let r = helperRun(dir, ["update"]);
   assert.equal(r.status, 0, r.out);
   assert.match(r.out, /✓ 이미 최신 버전입니다\./);
+  assert.match(r.out, /✓ 이미 최신 버전입니다\.\n[^]*✓ 패키지를 설치했습니다\./, "이미 최신이어도, 패키지가 설치돼 있지 않으면 채운다");
 
   fs.writeFileSync(path.join(up, "새 파일.txt"), "새 버전\n");
   git(up, "add", "-A");
@@ -463,7 +646,23 @@ test("한 줄 설치: 봇과 상관없는 폴더는 건드리지 않고, 물어�
   let r = installRun({ CLAUDE_BOT_DIR: other, CLAUDE_BOT_REPO: up });
   assert.equal(r.status, 1, r.out);
   assert.match(r.out, /폴더가 이미 있고 비어 있지 않습니다/);
+  assert.match(r.out, /이 봇의 폴더가 아니어서\(bot\.js가 없음\) 건드리지 않았습니다\./);
   assert.deepEqual(fs.readdirSync(other), ["사진.txt"]);
+
+  // git으로 관리하는 다른 프로젝트의 폴더: .git이 있다고 해서 거기서 새 버전을 받으려(git pull) 하지 않는다
+  const project = path.join(tmp, "다른 프로젝트");
+  fs.mkdirSync(project, { recursive: true });
+  fs.writeFileSync(path.join(project, "읽어보기.txt"), "봇과 상관없는 프로젝트\n");
+  git(project, "init", "-q", "-b", "main");
+  git(project, "add", "-A");
+  git(project, "commit", "-q", "-m", "내 프로젝트");
+  const head = git(project, "rev-parse", "HEAD").trim();
+  r = installRun({ CLAUDE_BOT_DIR: project, CLAUDE_BOT_REPO: up });
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /폴더가 이미 있고 비어 있지 않습니다/);
+  assert.doesNotMatch(r.out, /새 버전이 있는지 확인합니다/);
+  assert.equal(git(project, "rev-parse", "HEAD").trim(), head);
+  assert.equal(git(project, "status", "--porcelain").trim(), "", "다른 프로젝트의 파일은 그대로");
 
   const old = path.join(tmp, "쓰던 폴더 2");
   fs.mkdirSync(old, { recursive: true });
@@ -474,6 +673,49 @@ test("한 줄 설치: 봇과 상관없는 폴더는 건드리지 않고, 물어�
   assert.match(r.out, /계속할까요\? → 건너뜀 \(물어볼 수 없는 환경\)/);
   assert.equal(fs.readFileSync(path.join(old, "bot.js"), "utf8"), "// 옛 버전\n");
   assert.equal(fs.existsSync(path.join(old, ".git")), false);
+});
+
+test("한 줄 설치: 바꾸다가 끊긴 폴더는 이어서 바꾸고, 받아 오지 못하면 처음대로 돌려놓는다", { skip: skipInstall }, () => {
+  const up = makeUpstream("저장소 e");
+  const nowhere = path.join(tmp, "없는 저장소");
+  const oldBot = (name) => {
+    const d = path.join(tmp, name);
+    fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(d, "bot.js"), "// 옛 버전\n");
+    fs.writeFileSync(path.join(d, "package.json"), "{}\n");
+    fs.writeFileSync(path.join(d, ".env"), "DISCORD_BOT_TOKEN=내설정\n");
+    return d;
+  };
+
+  // 받아 오지 못하면(인터넷 문제 등) 이번에 만든 .git을 지워서, 실행하기 전과 같게 돌려놓는다
+  const old = oldBot("쓰던 폴더 3");
+  let r = installRun({ CLAUDE_BOT_DIR: old, CLAUDE_BOT_REPO: nowhere });
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /저장소에서 받아 오지 못했습니다\./);
+  assert.deepEqual(fs.readdirSync(old).sort(), [".env", "bot.js", "package.json"], "실행하기 전과 같음");
+  assert.equal(fs.readFileSync(path.join(old, "bot.js"), "utf8"), "// 옛 버전\n");
+
+  // 전에 바꾸다가 끊겨서 빈 .git만 남은 폴더: "이미 받아 둔 봇"으로 잘못 알지 않고, 이어서 바꾼다
+  const cut = oldBot("바꾸다 끊긴 폴더");
+  git(cut, "init", "-q");
+  git(cut, "remote", "add", "origin", nowhere);
+  r = installRun({ CLAUDE_BOT_DIR: cut, CLAUDE_BOT_REPO: up });
+  assert.equal(r.status, 0, r.out);
+  assert.doesNotMatch(r.out, /이미 받아 둔 봇이 있습니다/);
+  assert.match(r.out, /봇 폴더가 이미 있지만 git으로 받은 것이 아닙니다/);
+  assert.match(r.out, /새 버전으로 바꿨습니다\./);
+  assert.match(r.out, /끝났습니다/);
+  assert.equal(git(cut, "rev-parse", "HEAD").trim(), git(up, "rev-parse", "HEAD").trim(), "이제 업데이트를 받을 수 있는 폴더");
+  assert.equal(git(cut, "remote", "get-url", "origin").trim(), up, "받아 올 곳을 지금 정한 저장소로 다시 적음");
+  assert.equal(fs.readFileSync(path.join(cut, ".env"), "utf8"), "DISCORD_BOT_TOKEN=내설정\n", "설정은 그대로");
+
+  // 받아 오지 못했을 때, 전부터 있던 .git은 지우지 않는다 (다음에 이어서 한다)
+  const cut2 = oldBot("바꾸다 끊긴 폴더 2");
+  git(cut2, "init", "-q");
+  r = installRun({ CLAUDE_BOT_DIR: cut2, CLAUDE_BOT_REPO: nowhere });
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /저장소에서 받아 오지 못했습니다\./);
+  assert.ok(fs.existsSync(path.join(cut2, ".git")), "이번에 만든 것이 아닌 .git은 그대로 둠");
 });
 
 // systemd 자동 시작은 실제 사용자 서비스 폴더에 등록해야 확인할 수 있다.

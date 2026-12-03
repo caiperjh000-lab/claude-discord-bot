@@ -223,13 +223,20 @@ run_bot() {
 }
 
 wait_login() {
-  # 디스코드에 접속하는 데 몇 초 걸린다
-  local i=0
+  # 디스코드에 접속하는 데 몇 초 걸린다.
+  # 로그는 봇이 뜬 뒤에만 본다: 뜨기 전에는 앞에 켰을 때의 로그("로그인: ...")가 그대로 남아 있어서,
+  # 그것을 보고 기다리기를 그만두면 느린 컴퓨터에서는 봇이 뜨기도 전에 "켜지지 않았습니다"라고 하게 된다.
+  local i=0 seen=0
   while [ "$i" -lt 20 ]; do
     sleep 1
     i=$((i + 1))
-    if [ -f "$OUT_LOG" ] && grep -q '로그인:' "$OUT_LOG" 2>/dev/null; then break; fi
-    if [ "$i" -gt 3 ] && ! is_running; then break; fi
+    if is_running; then
+      seen=1
+      if grep -q '로그인:' "$OUT_LOG" 2>/dev/null; then break; fi
+    elif [ "$seen" = 1 ] || [ "$i" -ge 10 ]; then
+      # 떴다가 바로 꺼졌거나, 10초가 지나도 뜨지 않았다
+      break
+    fi
   done
 }
 
