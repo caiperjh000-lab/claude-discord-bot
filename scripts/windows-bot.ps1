@@ -7,12 +7,13 @@
 #   restart    껐다 켭니다. .env를 바꾼 뒤에 씁니다
 #   status     켜져 있는지, 자동 시작이 등록돼 있는지 보여줍니다
 #   log        최근 로그를 보여줍니다
+#   test       기능 시험 (설정 점검, 가짜 Claude 흐름 시험, 실제 Claude 시험)
 #   foreground 지금 창에서 켭니다 (start.bat이 씁니다)
 #   run        작업 스케줄러가 쓰는 내부 명령입니다. 직접 쓸 일은 없습니다
 #
 # 관리자 권한은 필요 없습니다. 지금 로그인한 사용자 계정으로만 돕니다.
 param(
-  [ValidateSet('menu', 'install', 'uninstall', 'start', 'stop', 'restart', 'status', 'log', 'foreground', 'run')]
+  [ValidateSet('menu', 'install', 'uninstall', 'start', 'stop', 'restart', 'status', 'log', 'test', 'foreground', 'run')]
   [string]$Action = 'menu'
 )
 
@@ -201,6 +202,29 @@ function Invoke-Foreground {
   & (Get-NodeExe) $BotJs
 }
 
+function Invoke-SelfTest {
+  Write-Host ''
+  Write-Host '==== 기능 시험 ===='
+  Write-Host '  1. 설정 점검 (무료, 몇 초): .env, 디스코드 토큰과 권한, Claude 로그인, 작업 폴더'
+  Write-Host '  2. 흐름 시험 (무료, 1분 안쪽): 가짜 Claude로 오너, 리뷰어, 중재자의 모든 경우'
+  Write-Host '  3. 실제 Claude 시험 (사용량 듦, 몇 분): 임시 폴더에서 오너, !review, 중재자, 테스트 실행'
+  Write-Host '  4. 전부'
+  Write-Host '  0. 돌아가기'
+  $modes = @{ '1' = 'check'; '2' = 'flow'; '3' = 'real'; '4' = 'all' }
+  $m = $modes[(Read-Host '번호')]
+  if (-not $m) { return }
+  if ($m -eq 'real' -or $m -eq 'all') {
+    $yes = Read-Host '실제 Claude 시험은 Claude 사용량이 듭니다 (실행 5~8회). 계속할까요? [y/N]'
+    if ($yes -notmatch '^[yY]') { return }
+  }
+  Push-Location $BotDir
+  try {
+    & (Get-NodeExe) (Join-Path $BotDir 'tools\selftest.mjs') $m
+  } finally {
+    Pop-Location
+  }
+}
+
 function Show-Menu {
   for (;;) {
     Write-Host ''
@@ -213,6 +237,7 @@ function Show-Menu {
     Write-Host '  4. 로그 보기'
     Write-Host '  5. PC 켜면 자동 시작 등록'
     Write-Host '  6. 자동 시작 해제'
+    Write-Host '  7. 기능 시험 (중재자 포함)'
     Write-Host '  0. 나가기'
     $c = Read-Host '번호'
     switch ($c) {
@@ -222,8 +247,9 @@ function Show-Menu {
       '4' { Show-Log 30 }
       '5' { Install-BotTask }
       '6' { Uninstall-BotTask }
+      '7' { Invoke-SelfTest }
       '0' { return }
-      default { Write-Host '0~6 중에서 골라 주세요.' }
+      default { Write-Host '0~7 중에서 골라 주세요.' }
     }
   }
 }
@@ -237,6 +263,7 @@ switch ($Action) {
   'restart' { Stop-Bot; Start-Bot }
   'status' { Write-BotState; Show-Log 10 }
   'log' { Show-Log 50 }
+  'test' { Invoke-SelfTest }
   'foreground' { Invoke-Foreground }
   'run' { Invoke-Run }
 }

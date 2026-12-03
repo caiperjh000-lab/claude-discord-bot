@@ -1,0 +1,295 @@
+// 봇이 제대로 동작하는지 한 번에 확인하는 도구.
+//
+//   node tools/selftest.mjs check   설정 점검 (무료): .env, 디스코드 토큰·권한, Claude 로그인, 작업 폴더
+//   node tools/selftest.mjs flow    흐름 시험 (무료): 가짜 Claude로 오너→리뷰어→중재자의 모든 경우를 돌림
+//   node tools/selftest.mjs real    실제 Claude 시험 (사용량 듦): 임시 폴더에서 오너, !review, 중재자, 테스트 실행 권한을 확인
+//   node tools/selftest.mjs all     위 셋을 차례로
+//
+// 실제 Claude 시험은 내 작업 폴더와 디스코드를 건드리지 않습니다. 임시 폴더에서 돌리고 끝나면 지웁니다.
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { parseEnv } from "node:util";
+import { spawnSync, execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const BOT_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const IS_WIN = process.platform === "win32";
+const mode = process.argv[2] || "check";
+if (!["check", "flow", "real", "all"].includes(mode)) {
+  console.log("쓰는 법: node tools/selftest.mjs [check | flow | real | all]");
+  process.exit(2);
+}
+
+let fails = 0;
+let warns = 0;
+const ok = (m) => console.log(`  ✅ ${m}`);
+const warn = (m) => (warns++, console.log(`  ⚠️  ${m}`));
+const bad = (m) => (fails++, console.log(`  ❌ ${m}`));
+const info = (m) => console.log(`     ${m}`);
+const section = (m) => console.log(`\n■ ${m}`);
+
+// .env 읽기 (봇과 같은 규칙: 이미 있는 환경변수가 우선)
+const envFile = path.join(BOT_DIR, ".env");
+const fileEnv = fs.existsSync(envFile) ? parseEnv(fs.readFileSync(envFile, "utf8")) : null;
+const cfg = (k, d = "") => process.env[k] ?? fileEnv?.[k] ?? d;
+const expandHome = (p) => (p.startsWith("~") ? path.join(os.homedir(), p.slice(1)) : p);
+
+function findClaude() {
+  const bin = cfg("CLAUDE_BIN", "claude");
+  if (bin.includes("/") || bin.includes("\\")) return fs.existsSync(expandHome(bin)) ? expandHome(bin) : null;
+  const exts = IS_WIN ? ["", ...(process.env.PATHEXT || ".EXE;.CMD;.BAT").split(";")] : [""];
+  const dirs = [...(process.env.PATH || "").split(path.delimiter).filter(Boolean), path.join(os.homedir(), ".local", "bin")];
+  for (const d of dirs) for (const e of exts) {
+    const f = path.join(d, bin + e);
+    try {
+      if (fs.statSync(f).isFile()) return f;
+    } catch {}
+  }
+  return null;
+}
+
+async function discord(pathname, token) {
+  const res = await fetch(`https://discord.com/api/v10${pathname}`, {
+    headers: { Authorization: `Bot ${token}`, "User-Agent": "DiscordBot (selftest, 1.0)" },
+    signal: AbortSignal.timeout(10_000),
+  });
+  return { status: res.status, body: res.ok ? await res.json() : null };
+}
+
+// ── 1. 설정 점검 ─────────────────────────────────────
+async function check() {
+  section("1. 설정 점검 (무료)");
+
+  if (!fileEnv) bad(".env가 없습니다. 봇 폴더에서 npm run setup 을 하세요.");
+  else ok(".env 있음");
+
+  const token = cfg("DISCORD_BOT_TOKEN");
+  const users = cfg("ALLOWED_USER_IDS");
+  if (!token) bad("DISCORD_BOT_TOKEN이 비어 있습니다.");
+  else if (token.split(".").length !== 3) bad("DISCORD_BOT_TOKEN이 토큰 모양(점으로 나뉜 세 부분)이 아닙니다. 붙여넣을 때 앞뒤가 잘렸거나 두 번 들어갔을 수 있어요.");
+  if (!users || !users.split(",").every((u) => /^\d{15,22}$/.test(u.trim()))) bad("ALLOWED_USER_IDS가 비었거나 숫자 ID가 아닙니다.");
+  else ok(`허용 사용자 ${users.split(",").length}명`);
+
+  if (token && token.split(".").length === 3) {
+    try {
+      const me = await discord("/users/@me", token);
+      if (me.status === 401) bad("디스코드가 토큰을 거부했습니다. 개발자 포털에서 Reset Token으로 새로 받아 .env에 넣으세요.");
+      else if (!me.body) warn(`디스코드 응답 ${me.status} (잠시 뒤 다시 해 보세요)`);
+      else {
+        ok(`디스코드 토큰 정상 (봇 이름: ${me.body.username})`);
+        const app = await discord("/applications/@me", token);
+        const flags = BigInt(app.body?.flags ?? 0);
+        if (!app.body) warn("앱 정보를 읽지 못해 Message Content Intent를 확인하지 못했습니다.");
+        else if (flags & ((1n << 18n) | (1n << 19n))) ok("Message Content Intent 켜짐");
+        else bad("Message Content Intent가 꺼져 있습니다. 개발자 포털 → Bot에서 켜세요. 꺼져 있으면 봇이 시작하자마자 종료됩니다.");
+        const guilds = await discord("/users/@me/guilds", token);
+        const list = guilds.body || [];
+        if (!list.length) warn("봇이 들어가 있는 서버가 없습니다. 초대 URL로 서버에 초대해야 DM도 보낼 수 있어요.");
+        else ok(`서버 ${list.length}곳에 들어가 있음`);
+        if (/^(1|true|yes|on)$/i.test(cfg("PERSONAS"))) {
+          for (const g of list) {
+            const p = BigInt(g.permissions ?? 0);
+            if (p & ((1n << 3n) | (1n << 29n))) ok(`역할별 이름: '${g.name}' 서버에서 웹후크 관리 권한 있음`);
+            else warn(`역할별 이름: '${g.name}' 서버에 웹후크 관리 권한이 없어 봇 이름으로 올라옵니다 (서버 설정 → 역할 → 봇 역할 → 웹후크 관리).`);
+          }
+        }
+      }
+    } catch (e) {
+      warn(`디스코드에 연결하지 못했습니다 (${e.name}). 인터넷 연결을 확인하세요.`);
+    }
+  }
+
+  const claude = findClaude();
+  if (!claude) bad(`Claude Code(${cfg("CLAUDE_BIN", "claude")})를 찾을 수 없습니다.`);
+  else {
+    const v = spawnSync(claude, ["--version"], { encoding: "utf8", windowsHide: true, timeout: 30_000 });
+    if (v.status !== 0) bad(`Claude Code를 실행하지 못했습니다: ${claude}`);
+    else ok(`Claude Code ${v.stdout.trim()}`);
+    const a = spawnSync(claude, ["auth", "status"], { encoding: "utf8", windowsHide: true, timeout: 30_000 });
+    try {
+      const s = JSON.parse(a.stdout);
+      if (s.loggedIn) ok(`Claude 로그인됨 (${s.subscriptionType || s.authMethod || "확인됨"})`);
+      else bad("Claude에 로그인돼 있지 않습니다. claude auth login 을 하세요.");
+    } catch {
+      warn("Claude 로그인 상태를 읽지 못했습니다.");
+    }
+  }
+
+  const ws = path.resolve(expandHome(cfg("WORKING_DIR", "~/claude-workspace")));
+  if (!fs.existsSync(ws)) bad(`작업 폴더가 없습니다: ${ws}`);
+  else {
+    ok(`작업 폴더: ${ws}`);
+    if (path.resolve(ws) === path.resolve(BOT_DIR)) bad("작업 폴더가 봇 폴더와 같습니다. 다른 폴더로 두세요.");
+    try {
+      execFileSync("git", ["-C", ws, "rev-parse", "--git-dir"], { stdio: "ignore" });
+      const dirty = execFileSync("git", ["-C", ws, "status", "--porcelain"], { encoding: "utf8" }).trim();
+      const n = dirty ? dirty.split("\n").length : 0;
+      if (n) warn(`작업 폴더에 커밋하지 않은 변경이 ${n}개 있습니다. 리뷰어는 이것까지 함께 봅니다. !review 전에 커밋하면 검토가 정확해져요.`);
+      else ok("작업 폴더가 git 저장소이고 커밋 안 된 변경 없음");
+    } catch {
+      warn("작업 폴더가 git 저장소가 아닙니다. 리뷰어의 변경 확인과 반박·되돌아감 감지가 동작하지 않아요 (git init 하세요).");
+    }
+  }
+
+  const tools = cfg("ALLOWED_TOOLS", "Read,Edit,Write,Glob,Grep");
+  info(`오너가 쓸 수 있는 도구: ${tools}`);
+  if (!/Bash/.test(tools)) info("셸 명령은 허용되지 않아 '테스트 돌려줘' 같은 일은 못 합니다.");
+  info(`검토: ${cfg("REVIEW_MODE", "command")} · 중재자: ${cfg("ARBITER_MODE", "on")} · 중재 조건: ${cfg("ARBITER_WHEN", "no_progress,rebuttal,loop")} · 역할별 이름: ${cfg("PERSONAS", "false")}`);
+  if (cfg("ARBITER_MODE", "on") === "off") warn("중재자가 꺼져 있습니다 (ARBITER_MODE=off). 의견이 갈리면 지적이 남은 채로 멈춥니다.");
+}
+
+// ── 2. 흐름 시험 (가짜 Claude) ───────────────────────
+function flow() {
+  section("2. 흐름 시험 (무료, 가짜 Claude로 오너→리뷰어→중재자의 모든 경우)");
+  info("처음 한 번은 가짜 Claude 실행 파일을 만드느라 조금 걸립니다.");
+  const r = spawnSync(process.execPath, ["--test", "--test-reporter=spec", path.join(BOT_DIR, "test", "review-flow.test.js")], {
+    cwd: BOT_DIR,
+    encoding: "utf8",
+    windowsHide: true,
+    env: { ...process.env, NODE_NO_WARNINGS: "1" },
+  });
+  const lines = (r.stdout || "").split(/\r?\n/);
+  for (const l of lines) {
+    const m = l.match(/^\s*([✔✖﹣-]) (.+?) \(\d/);
+    if (!m) continue;
+    if (m[1] === "✔") ok(m[2]);
+    else if (m[1] === "✖") bad(m[2]);
+  }
+  const skipped = lines.find((l) => /# SKIP/.test(l));
+  if (skipped) warn(`건너뜀: ${skipped.replace(/.*# SKIP\s*/, "")}`);
+  if (r.status !== 0 && !lines.some((l) => /✖/.test(l))) bad(`흐름 시험을 돌리지 못했습니다:\n${(r.stderr || r.stdout).slice(-800)}`);
+}
+
+// ── 3. 실제 Claude 시험 ─────────────────────────────
+async function real() {
+  section("3. 실제 Claude 시험 (Claude 사용량이 듭니다)");
+  info("임시 폴더에서 돌립니다. 내 작업 폴더와 디스코드는 건드리지 않아요. 몇 분 걸릴 수 있습니다.");
+  if (!fileEnv) return bad(".env가 없어 건너뜁니다.");
+  if (!findClaude()) return bad("Claude Code를 찾을 수 없어 건너뜁니다.");
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bot-selftest-"));
+  const ws = path.join(tmp, "ws");
+  fs.mkdirSync(ws);
+  const git = (...a) => execFileSync("git", a, { cwd: ws, stdio: "pipe" });
+  git("init", "-q");
+  git("config", "user.email", "selftest@example.com");
+  git("config", "user.name", "selftest");
+  fs.writeFileSync(path.join(ws, "calc.js"), "// 두 수를 더한다\nexport function add(a, b) {\n  return a - b;\n}\n");
+  fs.writeFileSync(
+    path.join(ws, "calc.test.js"),
+    'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { add } from "./calc.js";\ntest("add", () => assert.equal(add(2, 3), 5));\n',
+  );
+  fs.writeFileSync(path.join(ws, "package.json"), '{ "type": "module", "scripts": { "test": "node --test" } }\n');
+  git("add", "-A");
+  git("commit", "-q", "-m", "init");
+
+  // 내 .env 설정(모델, 도구, 검토 방식 등)을 그대로 쓰되, 폴더만 임시로 바꾼다
+  Object.assign(process.env, { WORKING_DIR: ws, STATE_DIR: path.join(tmp, "state"), PROGRESS_REPORT_SEC: "0", PROGRESS: "false", APPROVALS: "false" });
+  delete process.env.TOTP_SECRET; // 시험 중에는 코드 잠금을 쓰지 않음 (내 .env는 그대로)
+  let bot;
+  try {
+    process.chdir(BOT_DIR);
+    bot = await import(new URL("../bot.js", import.meta.url));
+  } catch (e) {
+    return bad(`봇을 불러오지 못했습니다: ${e.message}`);
+  }
+
+  let n = 0;
+  const send = async (text) => {
+    const posts = [];
+    const push = (who) => async (t) => void posts.push({ who, t: String(t) });
+    await bot.handleMessage({
+      text,
+      channelId: `selftest-${++n}`,
+      authorId: cfg("ALLOWED_USER_IDS").split(",")[0].trim(),
+      attachments: [],
+      reply: push("bot"),
+      send: push("bot"),
+      typing: () => () => {},
+      sendAs: async (who, t) => (posts.push({ who, t: String(t) }), true),
+    });
+    return { posts, all: posts.map((p) => p.t).join("\n") };
+  };
+  const failed = (t) => /❌ 실행 실패|봇 내부 오류|ENOENT|Not logged in|run \/login/i.test(t);
+
+  // (1) 오너 단독
+  info("(1/4) 오너에게 질문하기…");
+  const a = await send("calc.js의 add 함수가 무엇을 하는지 한 문장으로 설명해줘. 파일은 고치지 마.");
+  if (!a.all.trim() || failed(a.all)) bad(`오너가 답하지 못했습니다:\n${a.all.slice(0, 500)}`);
+  else ok("오너가 답했습니다");
+
+  // (2) 오너 + 리뷰어
+  info("(2/4) !review 로 오너가 고치고 리뷰어가 검토하기…");
+  const b = await send("!review calc.js의 add가 빼기를 하고 있어. 덧셈으로 고쳐줘. 다른 파일은 건드리지 마.");
+  const fixed = /return a \+ b/.test(fs.readFileSync(path.join(ws, "calc.js"), "utf8"));
+  if (!/오너 작업 결과/.test(b.all)) bad("오너 작업 결과가 올라오지 않았습니다.");
+  else if (!/리뷰어 (검토|답변)/.test(b.all)) bad("리뷰어 검토가 올라오지 않았습니다.");
+  else {
+    ok(`오너가 작업하고 리뷰어가 검토했습니다${fixed ? " (add가 덧셈으로 고쳐짐)" : ""}`);
+    const end = b.all.split("\n").filter((l) => /작업 완료|작업 미완료|확인 안 됨/.test(l)).pop();
+    if (end) info(`결과: ${end.replace(/\*\*/g, "")}`);
+    if (/⚖️ \*\*중재\*\*/.test(b.all)) ok("이번에는 중재자까지 나왔습니다");
+    if (!fixed) warn("add가 덧셈으로 바뀌지 않았습니다. 위 결과를 확인하세요.");
+    if (/^(1|true|yes|on)$/i.test(cfg("PERSONAS"))) {
+      const whos = new Set(b.posts.map((p) => p.who));
+      if (whos.has("owner") && whos.has("reviewer")) ok("역할별 이름으로 나눠 올림 (오너/리뷰어)");
+      else warn("역할별 이름으로 나눠 올라오지 않았습니다.");
+    }
+  }
+
+  // (3) 중재자: 일부러 범위 밖 지적으로 의견이 갈린 상황을 만들어 실제 중재자에게 판정을 맡긴다
+  info("(3/4) 중재자에게 판정 맡기기 (리뷰어가 범위 밖 지적을 고집한 상황)…");
+  if (!fixed) {
+    fs.writeFileSync(path.join(ws, "calc.js"), "// 두 수를 더한다\nexport function add(a, b) {\n  return a + b;\n}\n");
+  }
+  const posts = [];
+  const post = async (t, who) => void posts.push({ who, t: String(t) });
+  let code;
+  try {
+    code = await bot.arbitrate(
+      `selftest-${++n}`,
+      "calc.js의 add가 빼기를 하고 있어. 덧셈으로 고쳐줘. 다른 파일은 건드리지 마.",
+      "add를 a + b로 고쳤습니다. 요청대로 다른 파일은 건드리지 않았습니다.",
+      "add는 고쳐졌지만, 모든 함수에 JSDoc 주석과 입력 타입 검사를 추가하고 README.md도 새로 만들어야 합니다.\nVERDICT: CHANGES_REQUESTED",
+      "리뷰어가 반박에 답했지만 오너가 다시 받아들이지 않음 (파일 변경 없음)",
+      post,
+      { resume: false, model: cfg("MODEL") || undefined },
+    );
+  } catch (e) {
+    bad(`중재자를 실행하지 못했습니다: ${e.message}`);
+  }
+  const ruling = posts.map((p) => p.t).join("\n").match(/⚖️ \*\*중재\*\* \((\w+)\)/)?.[1];
+  if (code) {
+    if (!ruling || ruling === "UNKNOWN") bad(`중재자가 판정을 내리지 못했습니다:\n${posts.map((p) => p.t).join("\n").slice(0, 600)}`);
+    else {
+      ok(`중재자가 판정했습니다: ${ruling}`);
+      if (ruling === "ACCEPT") info("예상대로 범위 밖 지적을 기각하고 오너의 작업을 확정했어요.");
+      else warn(`예상은 ACCEPT(범위 밖 지적 기각)였지만 ${ruling}이 나왔습니다. 판정 내용을 확인해 보세요.`);
+      if (/^(1|true|yes|on)$/i.test(cfg("PERSONAS")) && posts.some((p) => p.who === "arbiter")) ok("중재자 이름으로 올림");
+      info(`결과: ${bot.outcomeLine(code).replace(/\*\*/g, "")}`);
+    }
+  }
+
+  // (4) 테스트 실행 권한
+  info("(4/4) 오너가 테스트를 실행할 수 있는지…");
+  const d = await send("node --test 로 테스트를 실행하고 통과·실패 개수만 알려줘. 파일은 고치지 마.");
+  if (/(통과|pass)\D{0,10}\d|\d+\s*개?\s*(통과|pass)/i.test(d.all) && !/허용|거부|막혔|denied|not allowed/i.test(d.all)) ok("오너가 테스트를 실행했습니다");
+  else warn("오너가 테스트를 실행하지 못했거나 결과를 알 수 없습니다. ALLOWED_TOOLS에 Bash(node --test *)가 있는지 확인하세요.");
+  info(d.all.split("\n").slice(0, 4).join(" / ").slice(0, 300));
+
+  try {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  } catch {}
+}
+
+console.log(`봇 폴더: ${BOT_DIR}`);
+if (mode === "check" || mode === "all") await check();
+if (mode === "flow" || mode === "all") flow();
+if (mode === "real" || mode === "all") await real();
+
+console.log("\n────────────────────────────");
+if (fails) console.log(`❌ 문제 ${fails}개${warns ? `, 확인할 것 ${warns}개` : ""} — 위의 ❌ 항목을 고친 뒤 다시 돌려 보세요.`);
+else if (warns) console.log(`⚠️  큰 문제는 없고, 확인할 것 ${warns}개가 있습니다.`);
+else console.log("✅ 모두 정상입니다.");
+process.exit(fails ? 1 : 0);

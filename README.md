@@ -101,6 +101,7 @@ npm run setup
 | 4. 로그 보기 | 봇이 남긴 기록(`logs\bot.log`, `logs\bot.err.log`)의 끝부분을 보여줍니다 |
 | 5. 자동 시작 등록 | 내 계정으로 로그인하면 30초 뒤 창 없이 켜집니다 (작업 스케줄러의 `ClaudeDiscordBot`) |
 | 6. 자동 시작 해제 | 등록을 지우고 봇을 끕니다 |
+| 7. 기능 시험 | 설정 점검, 중재자를 포함한 흐름 시험, 실제 Claude 시험 ([docs/testing.md](docs/testing.md)) |
 
 - 명령으로도 됩니다: `.\manage.bat start`, `stop`, `restart`, `status`, `log`.
 - 봇이 이미 켜져 있으면 하나 더 켜지 않습니다. 두 개가 켜지면 같은 메시지에 두 번 답하기 때문입니다.
@@ -241,6 +242,8 @@ npm start
 `로그인: 봇이름` 로그가 보이면 성공입니다. 이어서 터미널에 **현재 설정 요약**(작업 폴더, 알림, 검토, 보안 기능이 켜졌는지)이 나옵니다. 디스코드에서 봇에게 DM으로 `!help`를 보내 보세요. 끌 때는 `Ctrl+C`를 누릅니다.
 
 Windows에서는 봇 폴더의 `manage.bat`으로 창 없이 켜고 끄거나, PC를 켜면 자동으로 켜지게 할 수 있습니다 (위 **Windows** 설치의 표 참고). 창에서 직접 보며 켜려면 `start.bat`을 더블클릭하세요.
+
+**잘 동작하는지 한 번에 확인하기**: `npm run selftest -- all` (Windows는 `manage.bat` → 7. 기능 시험). 설정 점검, 가짜 Claude로 오너·리뷰어·중재자의 모든 경우, 진짜 Claude로 중재자까지 확인합니다. 진짜 Claude 시험만 사용량이 들고, 내 작업 폴더는 건드리지 않습니다. 디스코드에서 직접 확인할 목록과 함께 [docs/testing.md](docs/testing.md)에 정리해 두었습니다.
 
 Claude Code와 디스코드 없이 돌아가는 단위 시험도 있습니다.
 
