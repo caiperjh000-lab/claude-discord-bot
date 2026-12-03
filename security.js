@@ -363,12 +363,30 @@ export function unsafeGitConfig(listOutput) {
 // (깃허브의 윈도우 PC, git 2.56에서 확인)
 export const gitDevNull = (platform = process.platform) => (platform === "win32" ? "NUL" : os.devNull);
 
-/** 봇이 git을 돌릴 때 붙이는 옵션과 환경변수: 내 전역 설정·훅·외부 프로그램을 쓰지 않게 한다. */
-export function gitSafety(devNull = gitDevNull()) {
+/**
+ * 내 git 설정 가운데 봇의 git에도 옮겨 줄 것: 줄바꿈 처리(core.autocrlf, core.eol)뿐이다.
+ * 윈도우용 git은 기본이 autocrlf=true라서 파일이 디스크에는 CRLF, 저장소에는 LF로 들어 있다.
+ * 이 설정 없이 git을 돌리면 한 줄만 고쳐도 파일 전체가 바뀐 것으로 나와, 리뷰어·중재자가 받는 변경 내용이 쓸모없어진다.
+ * 돌려주는 값: 설정 파일에 적을 글 (옮길 것이 없으면 "").
+ */
+export function gitLineEndingConfig({ autocrlf = "", eol = "" } = {}) {
+  const a = String(autocrlf ?? "").trim().toLowerCase();
+  const e = String(eol ?? "").trim().toLowerCase();
+  const lines = [];
+  if (["true", "false", "input"].includes(a)) lines.push(`\tautocrlf = ${a}`);
+  if (["lf", "crlf", "native"].includes(e)) lines.push(`\teol = ${e}`);
+  return lines.length ? `[core]\n${lines.join("\n")}\n` : "";
+}
+
+/**
+ * 봇이 git을 돌릴 때 붙이는 옵션과 환경변수: 내 전역 설정·훅·외부 프로그램을 쓰지 않게 한다.
+ * globalConfig를 주면 전역 설정 자리에 그 파일을 쓴다 (gitLineEndingConfig로 만든, 줄바꿈 설정만 든 파일).
+ */
+export function gitSafety(devNull = gitDevNull(), { globalConfig = devNull } = {}) {
   return {
     args: ["-c", "core.fsmonitor=false", "-c", `core.hooksPath=${devNull}`, "-c", "core.pager=cat", "-c", "protocol.ext.allow=never"],
     env: {
-      GIT_CONFIG_GLOBAL: devNull, // 내 전역 설정(~/.gitconfig)을 읽지 않음
+      GIT_CONFIG_GLOBAL: globalConfig, // 내 전역 설정(~/.gitconfig)을 읽지 않음
       GIT_CONFIG_SYSTEM: devNull,
       GIT_CONFIG_NOSYSTEM: "1",
       GIT_OPTIONAL_LOCKS: "0", // 조회만 하므로 인덱스를 고쳐 쓰지 않음 (훅이 돌 계기를 없앰)

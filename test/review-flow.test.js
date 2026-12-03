@@ -99,7 +99,9 @@ test("리뷰어가 승인하면 중재 없이 끝난다", { skip }, async () => 
   assert.deepEqual(r.roles, ["owner", "review"]);
   assert.match(r.all, /리뷰어가 승인했어요/);
   assert.match(by(r, "owner"), /오너 작업 결과/, "오너 이름으로 올라옴");
-  assert.match(by(r, "reviewer"), /리뷰어 검토 1차/, "리뷰어 이름으로 올라옴");
+  assert.match(by(r, "reviewer"), /리뷰어 검토 1차 · ✅ 승인/, "리뷰어 이름으로, 판정은 한국어로 올라옴");
+  assert.doesNotMatch(r.all, /VERDICT:|RULING:|PROGRESS:|CHECK:/, "봇이 읽는 판정 줄은 사람에게 보여주지 않음");
+  assert.match(r.all, /✅ \*\*작업 완료\*\* · 리뷰어가 승인했어요/);
 });
 
 test("진전 없음 → 중재자 ACCEPT", { skip }, async () => {
@@ -109,7 +111,8 @@ test("진전 없음 → 중재자 ACCEPT", { skip }, async () => {
     arbiter: [{ text: "오너가 맞아요.\nRULING: ACCEPT" }],
   });
   assert.deepEqual(r.roles, ["owner", "review", "owner", "review", "arbiter"]);
-  assert.match(by(r, "arbiter"), /중재\*\* \(ACCEPT\) · 사유: .*진전 없음/, "중재자 이름으로 판정이 올라옴");
+  assert.match(by(r, "arbiter"), /중재 · 오너 작업 확정\*\*\n\*\*중재를 부른 이유\*\* .*진전 없음/, "중재자 이름으로 판정이 올라옴");
+  assert.match(by(r, "reviewer"), /리뷰어 검토 2차 · ✏️ 수정 요청/);
   assert.match(r.all, /중재자가 오너의 작업을 그대로 확정했어요/);
 });
 
@@ -123,7 +126,8 @@ test("반박 되풀이 → 중재자 FIX → 최종 수정 확인 DONE", { skip 
   assert.deepEqual(r.roles, ["owner", "review", "owner", "review", "owner", "arbiter", "owner", "verify"]);
   assert.match(r.all, /오너 반박 1차 \(파일 변경 없음\)/);
   assert.match(r.all, /리뷰어 답변 2차 \(오너의 반박에 대해\)/);
-  assert.match(by(r, "arbiter"), /중재\*\* \(FIX\) · 사유: .*반박/);
+  assert.match(by(r, "arbiter"), /중재 · 수정 지시\*\*\n\*\*중재를 부른 이유\*\* .*반박/);
+  assert.match(by(r, "arbiter"), /최종 수정 확인 · 반영됨/);
   assert.match(r.all, /중재 판정대로 고쳐진 것을 확인했어요/);
 });
 
@@ -136,7 +140,7 @@ test("되돌아감 → 중재자 ESCALATE (사람에게 넘김)", { skip }, asyn
     arbiter: [{ text: "요구사항이 모호해요.\nRULING: ESCALATE" }],
   });
   assert.deepEqual(r.roles, ["owner", "review", "owner", "review", "owner", "arbiter"]);
-  assert.match(by(r, "arbiter"), /중재\*\* \(ESCALATE\) · 사유: .*되돌아감/);
+  assert.match(by(r, "arbiter"), /중재 · 사람이 결정\*\*\n\*\*중재를 부른 이유\*\* .*되돌아감/);
   assert.match(r.all, /작업 미완료 · 결정이 필요해요/);
 });
 
@@ -147,7 +151,7 @@ test("안전 상한(REVIEW_ROUNDS=3) → 중재", { skip }, async () => {
     arbiter: [{ text: "충분해요.\nRULING: ACCEPT" }],
   });
   assert.deepEqual(r.roles, ["owner", "review", "owner", "review", "owner", "review", "owner", "review", "arbiter"]);
-  assert.match(by(r, "arbiter"), /사유: .*안전 상한/);
+  assert.match(by(r, "arbiter"), /중재를 부른 이유\*\* .*안전 상한/);
   assert.match(r.all, /그대로 확정했어요/);
 });
 

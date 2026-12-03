@@ -47,7 +47,7 @@
  *   !cancel / !status / !help
  */
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -55,17 +55,27 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
-  UnlockGate, base32Decode, childEnv, countAlerts, forbiddenExtraArgs, gitSafety, isLooseFile, redactSecrets, sandboxSettings,
+  UnlockGate, base32Decode, childEnv, countAlerts, forbiddenExtraArgs, gitLineEndingConfig, gitSafety, isLooseFile, redactSecrets, sandboxSettings,
   tightenFiles, unsafeGitConfig, workingDirProblems,
 } from "./security.js";
 import {
   STATUS_COMMAND, checkSsh, hostNameProblem, mentionsRemote, parseTarget, remoteGuide, remoteRisks, selfInfo, summarizeStatus,
   targetOf,
 } from "./remote.js";
+import { Card, cut, isCard, toDiscord } from "./ui.js";
+import { requireNode } from "./version.js";
+
+requireNode(); // Node.js가 너무 오래됐으면 이유를 알려주고 끝낸다
+
+const BOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 // .env 읽기 (이미 설정된 환경변수는 덮어쓰지 않음)
+// 지금 폴더에 .env가 있으면 그것을, 없으면 봇 폴더(이 파일이 있는 곳)의 .env를 읽는다.
+// 그래서 다른 폴더에서 `node 경로/bot.js`로 켜거나, 작업 스케줄러·systemd·cron이 다른 폴더에서 켜도 설정을 찾는다.
+// 상태 파일(STATE_DIR의 상대 경로)도 .env를 찾은 폴더를 기준으로 둔다.
+export const CONFIG_DIR = [process.cwd(), BOT_DIR].find((d) => fs.existsSync(path.join(d, ".env"))) ?? process.cwd();
 try {
-  process.loadEnvFile();
+  process.loadEnvFile(path.join(CONFIG_DIR, ".env"));
 } catch {
   /* .env가 없으면 환경변수만 사용 */
 }
@@ -103,6 +113,18 @@ function expandHome(p) {
   if (p === "~") return os.homedir();
   if (p.startsWith("~/") || p.startsWith("~\\")) return path.join(os.homedir(), p.slice(2));
   return p;
+}
+
+// .env에 윈도우 경로를 큰따옴표로 감싸 적으면 \n, \t 같은 글자가 줄바꿈·탭으로 바뀐다 ("C:\Users\nick\new-app"의 \n).
+// 그대로 두면 엉뚱한 폴더 이름으로 알 수 없는 오류가 나므로, 여기서 이유를 알려준다.
+for (const name of ["WORKING_DIR", "STATE_DIR", "CLAUDE_BIN"]) {
+  // eslint-disable-next-line no-control-regex
+  if (/[\x00-\x1f]/.test((E[name] ?? "").trim())) {
+    fail(
+      `[오류] .env의 ${name} 값에 줄바꿈이나 탭이 들어 있습니다. 윈도우 경로를 큰따옴표("...")로 감싸면 \\n, \\t 같은 글자가 줄바꿈·탭으로 바뀝니다.\n` +
+        `따옴표 없이 적거나 작은따옴표로 감싸세요. 예: ${name}='C:\\Users\\me\\new-project'`,
+    );
+  }
 }
 
 const TOKEN = str("DISCORD_BOT_TOKEN");
@@ -330,18 +352,22 @@ const ALLOW_RISKY_WORKING_DIR = bool("ALLOW_RISKY_WORKING_DIR", false);
 const REMOTE = bool("REMOTE", false);
 const REMOTE_MAX_HOSTS = 20;
 
-const BOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const unlockGate = new UnlockGate({ secret: TOTP_SECRET, unlockMs: UNLOCK_HOURS * 3600_000 });
 // 봇 자신의 토큰과 TOTP 비밀값은 모양과 상관없이 그대로 찾아 가린다
 const OWN_SECRETS = [TOKEN, TOTP_SECRET].filter((v) => v && v.length >= 12);
-const R = (t) => {
-  if (!REDACT_SECRETS || typeof t !== "string") return t;
+const redactText = (t) => {
   let out = redactSecrets(t);
   for (const v of OWN_SECRETS) out = out.split(v).join("[가림: 봇 비밀값]");
   return out;
 };
+/** 디스코드에 올리기 전에 비밀값을 가린다. 글과 카드(제목·본문·항목·꼬리말)에 모두 적용한다. */
+const R = (t) => {
+  if (!REDACT_SECRETS) return t;
+  if (isCard(t)) return t.map(redactText);
+  return typeof t === "string" ? redactText(t) : t;
+};
 
-const STATE_DIR = path.resolve(expandHome(str("STATE_DIR", ".")));
+export const STATE_DIR = path.resolve(CONFIG_DIR, expandHome(str("STATE_DIR", ".")));
 const SESSIONS_FILE = path.join(STATE_DIR, "sessions.json");
 const SCHEDULES_FILE = path.join(STATE_DIR, "schedules.json");
 const HOSTS_FILE = path.join(STATE_DIR, "hosts.json");
@@ -426,7 +452,7 @@ if (TOTP_SECRET) {
 }
 
 {
-  const envFile = path.join(BOT_DIR, ".env");
+  const envFile = path.join(CONFIG_DIR, ".env");
   const problems = workingDirProblems(WORKING_DIR, {
     botDir: BOT_DIR,
     stateDir: STATE_DIR,
@@ -454,7 +480,13 @@ if (SANDBOX && IS_WIN) {
   );
 }
 const SANDBOX_SETTINGS = SANDBOX
-  ? JSON.stringify(sandboxSettings({ allowedDomains: SANDBOX_ALLOWED_DOMAINS, denyRead: [BOT_DIR, STATE_DIR, ...SANDBOX_DENY_READ] }))
+  ? JSON.stringify(
+      sandboxSettings({
+        allowedDomains: SANDBOX_ALLOWED_DOMAINS,
+        // .env를 봇 폴더가 아닌 곳에서 읽었으면 그 파일도 읽지 못하게 한다
+        denyRead: [BOT_DIR, STATE_DIR, ...(CONFIG_DIR === BOT_DIR ? [] : [path.join(CONFIG_DIR, ".env")]), ...SANDBOX_DENY_READ],
+      }),
+    )
   : "";
 
 /**
@@ -462,24 +494,40 @@ const SANDBOX_SETTINGS = SANDBOX
  * PATH에 없으면 공식 설치 프로그램의 기본 위치(홈 폴더의 .local/bin)도 찾는다.
  * (설치 직후 PATH가 아직 반영되지 않은 창에서 봇을 켜는 경우가 많음)
  */
-function which(cmd) {
+export function which(cmd, { win = IS_WIN, env = E, home = os.homedir() } = {}) {
   const hasSep = cmd.includes("/") || cmd.includes("\\");
-  const exts = IS_WIN ? ["", ...(E.PATHEXT || ".EXE;.CMD;.BAT").split(";")] : [""];
-  const dirs = hasSep ? [""] : [...(E.PATH || "").split(path.delimiter), path.join(os.homedir(), ".local", "bin")];
-  for (const dir of dirs) {
-    if (!hasSep && !dir) continue; // PATH의 빈 항목은 현재 폴더를 뜻하므로 건너뜀
-    for (const ext of exts) {
-      const full = hasSep ? expandHome(cmd) + ext : path.join(dir, cmd + ext);
-      try {
-        if (!fs.statSync(full).isFile()) continue;
-        if (!IS_WIN) fs.accessSync(full, fs.constants.X_OK);
-        return full;
-      } catch {
-        /* 다음 후보 */
+  const dirs = hasSep ? [""] : [...(env.PATH || env.Path || "").split(win ? ";" : path.delimiter), path.join(home, ".local", "bin")];
+  const isFile = (full) => {
+    try {
+      if (!fs.statSync(full).isFile()) return false;
+      if (!win) fs.accessSync(full, fs.constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const find = (exts) => {
+    for (const dir of dirs) {
+      if (!hasSep && !dir) continue; // PATH의 빈 항목은 현재 폴더를 뜻하므로 건너뜀
+      for (const ext of exts) {
+        const full = hasSep ? expandHome(cmd) + ext : path.join(dir, cmd + ext);
+        if (isFile(full)) return full;
       }
     }
-  }
-  return null;
+    return null;
+  };
+  if (!win) return find([""]);
+  if (path.extname(cmd)) return find([""]); // 확장자까지 적었으면 그대로
+  // 윈도우: 확장자 없는 파일은 실행할 수 없다. npm으로 설치한 Claude Code는 같은 폴더에
+  // claude(셸 스크립트), claude.cmd, claude.ps1을 두는데, 그중 확장자 없는 것을 집으면 모든 요청이 실패한다.
+  // 그래서 실행 파일(.exe)을 PATH 전체에서 먼저 찾고, 없을 때만 배치 파일을 본다.
+  const exe = find([".exe", ".com"]);
+  if (exe) return exe;
+  const batch = find([".cmd", ".bat"]);
+  if (!batch) return hasSep ? find([""]) : null;
+  // npm이 만든 배치 파일이면 그 옆에 진짜 실행 파일이 있다
+  const real = path.join(path.dirname(batch), "node_modules", "@anthropic-ai", "claude-code", "bin", `${path.basename(batch, path.extname(batch))}.exe`);
+  return isFile(real) ? real : batch;
 }
 
 const CLAUDE_PATH = which(CLAUDE_BIN);
@@ -500,7 +548,7 @@ fs.mkdirSync(WORKING_DIR, { recursive: true });
 fs.mkdirSync(STATE_DIR, { recursive: true });
 
 // 토큰이 든 .env와 상태 파일을 이 PC의 다른 사용자가 읽지 못하게 권한을 좁힌다 (macOS·Linux)
-const ENV_FILE = path.join(BOT_DIR, ".env");
+const ENV_FILE = path.join(CONFIG_DIR, ".env");
 {
   const fixed = tightenFiles([
     ENV_FILE,
@@ -558,7 +606,27 @@ function saveJson(file, data) {
   const tmp = file.replace(/\.json$/, "") + ".tmp";
   // 대화 세션·예약 내용은 나만 읽을 수 있게 저장한다 (윈도우에서는 이 권한 값이 무시됨)
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: "utf8", mode: 0o600 });
-  fs.renameSync(tmp, file);
+  replaceFile(tmp, file);
+}
+
+/**
+ * tmp를 file 자리로 옮긴다.
+ * 윈도우에서는 백신·검색 색인·동기화 프로그램이 파일을 잠깐 열고 있으면 옮기기가 거부된다(EPERM).
+ * 잠깐씩 쉬며 몇 번 다시 해 보고, 그래도 안 되면 내용을 그대로 덮어쓴다.
+ */
+export function replaceFile(tmp, file, { tries = 5, waitMs = 60 } = {}) {
+  for (let i = 0; ; i++) {
+    try {
+      fs.renameSync(tmp, file);
+      return;
+    } catch (e) {
+      if (!["EPERM", "EBUSY", "EACCES"].includes(e.code)) throw e;
+      if (i >= tries) break;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs * (i + 1)); // 잠깐 쉼
+    }
+  }
+  fs.copyFileSync(tmp, file);
+  fs.rmSync(tmp, { force: true });
 }
 
 // sessions[channel] = { id: 세션ID, runs: 실행 횟수, carry: 이전 세션 요약 }
@@ -628,16 +696,19 @@ function lockFor(cid) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ── 프로세스 ──────────────────────────────────────────
+const TASKKILL = path.join(E.SystemRoot || E.windir || "C:\\Windows", "System32", "taskkill.exe");
+
 function signalProc(child, force) {
   if (child.exitCode !== null || child.signalCode !== null) return;
   try {
     if (!IS_WIN) {
       // detached로 띄웠으므로 음수 PID = 프로세스 그룹 전체 (Bash 도구가 띄운 자식 포함)
       process.kill(-child.pid, force ? "SIGKILL" : "SIGTERM");
-    } else if (force) {
-      spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
     } else {
-      child.kill();
+      // 윈도우에는 '정상 종료 부탁'이 없다. child.kill()도 강제 종료인데, 그것은 Claude만 끝내서
+      // Claude가 띄운 테스트·서버가 뒤에 남는다. 그래서 처음부터 Claude와 그 아래 프로세스를 함께 끝낸다.
+      // (Claude가 먼저 끝나 버리면 그 아래 프로세스를 찾을 수 없으므로 반드시 첫 단계에서 해야 한다.)
+      spawn(TASKKILL, ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }).on("error", () => child.kill());
     }
   } catch {
     /* 이미 끝난 프로세스 */
@@ -652,6 +723,26 @@ export async function stopProc(child, graceMs = 5000) {
     signalProc(child, true);
     await Promise.race([child.exited, sleep(5000)]);
   }
+}
+
+/** 채널에서 돌고 있는 작업을 멈춘다. 멈출 작업이 없었으면 false. (!중단 명령과 [중단] 버튼이 함께 쓴다) */
+export async function cancelRun(cid) {
+  const child = running.get(cid);
+  if (!child) return false;
+  cancelled.add(cid);
+  await stopProc(child);
+  return true;
+}
+
+/**
+ * 돌고 있는 모든 작업을 멈추고, 멈춘 개수를 돌려준다. 봇을 끌 때 쓴다.
+ * 리눅스·macOS에서는 Claude를 별도 프로세스 그룹으로 띄우므로, 봇만 꺼지면 하던 작업이 뒤에 남는다.
+ */
+export async function stopAllRuns(graceMs = 3000) {
+  const all = [...running.entries()];
+  for (const [cid] of all) cancelled.add(cid);
+  await Promise.all(all.map(([, child]) => stopProc(child, graceMs)));
+  return all.length;
 }
 
 /**
@@ -704,7 +795,20 @@ function spawnCollect(cmd, args, { cwd, env, input, onSpawn, timeoutMs = 0, onLi
       resolve({
         timedOut, code, stdout: Buffer.concat(out).toString("utf8"), stderr: Buffer.concat(err).toString("utf8") });
     };
-    child.exited = new Promise((r) => child.once("close", r));
+    let markExited;
+    child.exited = new Promise((r) => (markExited = r));
+    child.once("close", () => markExited());
+    // 프로세스는 끝났는데 그것이 띄워 놓은 다른 프로세스가 출력 통로를 붙잡고 있으면 close가 오지 않는다.
+    // 그대로 두면 이 채널이 영영 '작업 중'으로 남으므로, 잠깐만 기다렸다가 통로를 닫고 마무리한다.
+    child.once("exit", (code, sig) => {
+      setTimeout(() => {
+        if (settled) return;
+        child.stdout.destroy();
+        child.stderr.destroy();
+        markExited();
+        finish(code ?? (sig ? 128 : 0));
+      }, 5000).unref();
+    });
     if (timeoutMs) {
       timer = setTimeout(() => {
         timedOut = true;
@@ -781,8 +885,19 @@ function recordUsage(data, role) {
   // 30일 지난 기록은 정리
   const cutoff = daysBefore(today(), 30);
   for (const d of Object.keys(usage)) if (d < cutoff) delete usage[d];
-  saveJson(USAGE_FILE, usage);
+  trySave(USAGE_FILE, usage);
   return rec;
+}
+
+/** 저장에 실패해도 하던 일(이미 받은 Claude의 답을 올리는 것)은 계속한다. 실패는 로그에 남긴다. */
+function trySave(file, data) {
+  try {
+    saveJson(file, data);
+    return true;
+  } catch (e) {
+    log.error(`상태 저장 실패: ${path.basename(file)}`, e);
+    return false;
+  }
 }
 
 const runsToday = () => usage[today()]?.runs || 0;
@@ -867,6 +982,16 @@ const fmtElapsed = (ms) => {
   return sec % 60 ? `${Math.floor(sec / 60)}분 ${sec % 60}초` : `${sec / 60}분`;
 };
 
+/** 상태 카드의 [중단] 버튼 ID. 누르면 그 채널에서 하던 작업을 멈춘다. */
+export const STOP_BUTTON_ID = "bot:stop";
+
+/** '읽기: src/a.js' 같은 단계 한 줄에서 뒷부분(경로·명령)을 코드 글씨로 감싼다. 별표·밑줄이 꾸밈으로 읽히지 않게 한다. */
+function stepMarkdown(step) {
+  const i = step.indexOf(": ");
+  const detail = i < 0 ? "" : step.slice(i + 2).trim();
+  return detail ? `${step.slice(0, i)}: \`${detail}\`` : step.replace(/([*_~|>#])/g, "\\$1");
+}
+
 /**
  * 상태 메시지 하나를 올려 두고, 단계가 늘 때마다 고친다 (새 메시지를 계속 보내지 않음).
  * 도구를 처음 쓸 때 올리므로, 도구 없이 바로 답하는 요청에는 나타나지 않는다.
@@ -892,17 +1017,29 @@ export function makeProgress(ui, { interval = PROGRESS_INTERVAL_MS, reportEvery 
   let reportedCount = -1;
   let reportedSaid = "";
   let chain = Promise.resolve();
-  const render = () =>
-    `⚙️ **${doing}** · ${count}단계 · ${fmtElapsed(Date.now() - t0)}\n` + steps.map((x) => `-# ${x}`).join("\n");
+  const icon = who === "reviewer" ? "🔍" : who === "arbiter" ? "⚖️" : "⚙️";
+  // 상태 카드: 역할마다 색이 다르고, 지난 단계는 ✓, 지금 하는 단계는 ▸로 보여준다. 아래에 [중단] 버튼이 달린다.
+  // 카드를 쓸 수 없는 곳에서는 예전처럼 글(text)로 올린다.
+  const render = () => {
+    const meta = `${count}단계 · ${fmtElapsed(Date.now() - t0)}`;
+    return new Card({
+      tone: who === "reviewer" || who === "arbiter" ? who : "owner",
+      title: `${icon} ${doing}`,
+      body: steps.map((x, i) => `${i === steps.length - 1 ? "▸" : "✓"} ${stepMarkdown(x)}`).join("\n"),
+      footer: meta,
+      buttons: [{ id: STOP_BUTTON_ID, label: "중단", style: "danger", emoji: "🛑" }],
+      text: `⚙️ **${doing}** · ${meta}\n` + steps.map((x) => `-# ${x}`).join("\n"),
+    });
+  };
   const flush = () => {
     timer = null;
     last = Date.now();
     chain = chain.then(async () => {
       if (closed) return;
       try {
-        const text = render();
-        if (handle) await handle.edit(text);
-        else if (ui.status) handle = await ui.status(text);
+        const view = render();
+        if (handle) await handle.edit(view);
+        else if (ui.status) handle = await ui.status(view);
       } catch (e) {
         log.warn(`진행 상황 표시 실패: ${e?.message}`);
       }
@@ -917,7 +1054,7 @@ export function makeProgress(ui, { interval = PROGRESS_INTERVAL_MS, reportEvery 
       `📣 **작업 진행 상황**${whoTag} · ${fmtElapsed(Date.now() - t0)} 경과 · ${count}단계\n` +
       (fresh
         ? (said ? `> ${said}\n` : "") + (steps.length ? `-# 최근 한 일: ${steps.slice(-3).join(" · ")}` : "-# 아직 도구를 쓰지 않고 생각하는 중이에요.")
-        : "-# 지난 보고 뒤로 새 단계 없이 같은 작업을 계속하고 있어요. 너무 오래 걸리면 `!cancel`로 멈출 수 있어요.");
+        : "-# 지난 보고 뒤로 새 단계 없이 같은 작업을 계속하고 있어요. 너무 오래 걸리면 상태 카드의 [중단] 버튼이나 `!중단`으로 멈출 수 있어요.");
     chain = chain.then(async () => {
       if (closed) return;
       try {
@@ -1284,7 +1421,7 @@ export async function runClaude(cid, prompt, opts = {}) {
 
   if (cancelled.has(cid)) {
     cancelled.delete(cid);
-    return { text: "🛑 중단됨", ok: false, rec: null };
+    return { text: "🛑 중단됨", ok: false, rec: null, cancelled: true };
   }
   if (timedOut && !resultEv) {
     return { text: `⏱️ ${TIMEOUT_SEC}초 시간 초과로 중단했어요.`, ok: false, rec: null };
@@ -1329,7 +1466,7 @@ export async function runClaude(cid, prompt, opts = {}) {
     delete s.carry;
     delete s.carry_keep;
     if (note && !data.is_error && s.note === note) clearNote(s); // 전달 완료
-    saveJson(SESSIONS_FILE, sessions);
+    trySave(SESSIONS_FILE, sessions);
   }
 
   let text = data.result || "";
@@ -1355,20 +1492,23 @@ function contextHint(cid) {
   const pct = (ctx / limit) * 100;
   if (pct < CONTEXT_WARN_PCT) return "";
   return (
-    `\n-# 🌊 컨텍스트 ${fmtK(ctx)} (자동 압축 기준의 ${pct.toFixed(0)}%). ` +
-    "`!compact 남길 내용`으로 정리하면 다음 요청이 가볍고 정확해져요."
+    `\n-# 🌊 대화가 길어졌어요: ${fmtK(ctx)} (자동 요약 기준의 ${pct.toFixed(0)}%). ` +
+    "`!요약 남길 내용`으로 정리하면 다음 요청이 가볍고 정확해져요."
   );
 }
 
-function usageLine(rec) {
-  if (!rec) return "";
-  let out = "";
-  if (rec.denied?.length) out += `\n-# 🚫 권한이 없어 거부된 도구: ${rec.denied.join(", ")}`;
-  if (SHOW_USAGE) {
-    out += `\n-# 입력 ${fmtK(contextTokens(rec))} (캐시 ${fmtK(rec.cache_read)}) · 출력 ${fmtK(rec.output)} · ${rec.turns}턴`;
-  }
+/** 실행 한 번의 뒷이야기: 거부된 도구와 사용량 */
+function usageParts(rec) {
+  if (!rec) return [];
+  const out = [];
+  if (rec.denied?.length) out.push(`🚫 권한이 없어 거부된 도구: ${rec.denied.join(", ")}`);
+  if (SHOW_USAGE) out.push(`입력 ${fmtK(contextTokens(rec))} (캐시 ${fmtK(rec.cache_read)}) · 출력 ${fmtK(rec.output)} · ${rec.turns}턴`);
   return out;
 }
+/** 글 아래에 작은 글씨로 붙이는 꼴 */
+const usageLine = (rec) => usageParts(rec).map((x) => `\n-# ${x}`).join("");
+/** 카드의 꼬리말에 넣는 꼴 */
+const usageFooter = (rec) => usageParts(rec).join(" · ");
 
 // ── 세션 자동 압축 ────────────────────────────────────
 const SUMMARY_PROMPT = `지금까지의 대화를 다음 세션이 이어받을 수 있게 요약해라.
@@ -1395,19 +1535,19 @@ const estTokens = (text) => Math.floor(text.length / 2.5);
  */
 export async function compact(cid, keep = "", { show = false } = {}) {
   const s = sessions[cid] || {};
-  if (!s.id) return "압축할 세션이 없어요.";
+  if (!s.id) return "요약할 대화가 없어요. (이어지는 대화가 있을 때 쓸 수 있어요)";
   const before = s.last_ctx || 0;
   let prompt = SUMMARY_PROMPT;
   if (keep) prompt += `\n\n[사용자 지시 — 이 기준을 최우선으로]\n${keep}`;
   // 요약은 오너와 똑같은 모델·도구 설정으로 실행한다.
   // 모델이나 도구 구성을 바꾸면 프롬프트 캐시가 깨져서, 가장 긴 대화를 통째로 다시 읽게 된다.
   const { text: summary, ok } = await runClaude(cid, prompt, { resume: true, maxTurns: "1", role: "summary" });
-  if (!ok) return `요약에 실패해서 세션을 유지했어요.\n${summary}`;
+  if (!ok) return `요약에 실패해서 대화를 그대로 두었어요.\n${summary}`;
   sessions[cid] = { carry: summary.slice(0, 4000), runs: 0, carry_keep: keep };
   if (s.note) Object.assign(sessions[cid], noteFields(s)); // 아직 전하지 못한 메모는 새 세션으로 넘김
   saveJson(SESSIONS_FILE, sessions);
   log.info(`세션 압축: channel=${cid} keep=${JSON.stringify(keep.slice(0, 100))}`);
-  let msg = `🗜️ 세션을 요약해서 새로 시작해요. (약 ${fmtK(before)} → 요약 ${fmtK(estTokens(summary))})`;
+  let msg = `🗜️ 대화를 요약해서 새로 이어가요. (약 ${fmtK(before)} → 요약 ${fmtK(estTokens(summary))})`;
   if (show) msg += `\n\`\`\`\n${summary.slice(0, 1500)}\n\`\`\``;
   return msg;
 }
@@ -1418,24 +1558,35 @@ function bar(pct, width = 20) {
   return "█".repeat(filled) + "░".repeat(width - filled);
 }
 
+/** !맥락: 지금 대화가 얼마나 길어졌는지 카드로 보여준다. */
 export function contextReport(cid) {
   const s = sessions[cid] || {};
-  const lines = ["**📊 컨텍스트 상태**"];
+  const fields = [];
+  let body;
+  let tone = "info";
+  let advice = "";
 
   if (s.id) {
     const ctx = s.last_ctx || 0;
-    const win = windowOf(cid);
     const limit = compactLimit(cid);
     const pct = limit ? (ctx / limit) * 100 : 0;
-    lines.push(`\`${bar(pct)}\` ${fmtK(ctx)} / 자동 압축 기준 ${fmtK(limit)} (${pct.toFixed(0)}%)`);
-    lines.push(
-      `모델 컨텍스트 창 ${fmtK(win)} · 세션 실행 ${s.runs || 0}회` +
-        (COMPACT_AFTER_RUNS ? ` (자동 압축 ${COMPACT_AFTER_RUNS}회)` : ""),
-    );
+    body = `\`${bar(pct)}\` **${pct.toFixed(0)}%**\n${fmtK(ctx)} / 자동 요약 기준 ${fmtK(limit)}`;
+    fields.push({ name: "모델이 한 번에 읽을 수 있는 양", value: fmtK(windowOf(cid)), inline: true });
+    fields.push({
+      name: "이 대화에서 실행한 횟수",
+      value: `${s.runs || 0}회` + (COMPACT_AFTER_RUNS ? ` (${COMPACT_AFTER_RUNS}회가 되면 자동 요약)` : ""),
+      inline: true,
+    });
+    if (pct >= 70) {
+      tone = "warn";
+      advice = "꽤 찼어요. 주제를 바꾸기 전이라면 `!요약 결정 사항과 수정한 파일만 남겨`를 추천해요.";
+    } else if (pct >= 40) {
+      advice = "아직 여유 있어요. 작업 단위가 끝나면 `!요약`으로 정리하세요.";
+    }
   } else if (s.carry) {
-    lines.push(`새 세션 대기 중 · 이전 요약 약 ${fmtK(estTokens(s.carry))} 토큰을 이어받음`);
+    body = `새 대화를 기다리는 중이에요. 이전 대화의 요약(약 ${fmtK(estTokens(s.carry))} 토큰)을 이어받아요.`;
   } else {
-    lines.push("세션 없음 (다음 요청이 새로 시작)");
+    body = "이어지는 대화가 없어요. 다음 요청이 새 대화로 시작돼요.";
   }
 
   // 매 요청마다 자동으로 읽히는 파일
@@ -1452,29 +1603,25 @@ export function contextReport(cid) {
     }
   });
   if (mdFiles.length) {
-    lines.push("\n**매 요청마다 읽히는 지침 파일**");
-    for (const p of mdFiles) {
-      const t = estTokens(fs.readFileSync(p, "utf8"));
-      lines.push(`- \`${p}\` 약 ${fmtK(t)}${t > 3000 ? " ⚠️ 길어요" : ""}`);
-    }
+    fields.push({
+      name: "매 요청마다 읽히는 지침 파일",
+      value: mdFiles
+        .map((p) => {
+          const t = estTokens(fs.readFileSync(p, "utf8"));
+          return `\`${p}\` 약 ${fmtK(t)}${t > 3000 ? " ⚠️ 길어요" : ""}`;
+        })
+        .join("\n"),
+    });
   }
+  if (advice) fields.push({ name: "💡 추천", value: advice });
 
-  // 조언
-  if (s.id) {
-    const limit = compactLimit(cid);
-    const pct = limit ? ((s.last_ctx || 0) / limit) * 100 : 0;
-    if (pct >= 70) {
-      lines.push("\n💡 꽤 찼어요. 주제를 바꾸기 전이라면 `!compact 결정 사항과 수정한 파일만 남겨`를 추천해요.");
-    } else if (pct >= 40) {
-      lines.push("\n💡 아직 여유 있어요. 작업 단위가 끝나면 `!compact`로 정리하세요.");
-    }
-  }
-
-  lines.push(
-    "\n-# 크기는 Claude Code가 보고한 마지막 호출의 입력 토큰 수예요. " +
-      "항목별 내역은 터미널의 `/context`에서만 볼 수 있어요.",
-  );
-  return lines.join("\n");
+  return new Card({
+    title: "📊 대화 길이",
+    tone,
+    body,
+    fields,
+    footer: "크기는 Claude Code가 알려준 마지막 호출의 입력 토큰 수예요. 항목별 내역은 터미널의 /context에서만 볼 수 있어요.",
+  });
 }
 
 // ── 오너 · 리뷰어 · 중재자 ────────────────────────────
@@ -1668,9 +1815,61 @@ export const rulingOf = (text) => lastMatch(text, /RULING:\s*(ACCEPT|FIX|ESCALAT
 export const checkOf = (text) => lastMatch(text, /CHECK:\s*(NOT_DONE|DONE)/g);
 export const progressOf = (text) => lastMatch(text, /PROGRESS:\s*(YES|NO)/g);
 
+// 판정을 사람이 읽는 말과 카드 색으로: [표시할 말, 색]
+const VERDICT_VIEW = { APPROVED: ["✅ 승인", "ok"], CHANGES_REQUESTED: ["✏️ 수정 요청", "warn"], UNKNOWN: ["❔ 판정 없음", "muted"] };
+const RULING_VIEW = { ACCEPT: ["오너 작업 확정", "ok"], FIX: ["수정 지시", "warn"], ESCALATE: ["사람이 결정", "warn"], UNKNOWN: ["판정 없음", "muted"] };
+const CHECK_VIEW = { DONE: ["반영됨", "ok"], NOT_DONE: ["덜 반영됨", "warn"], UNKNOWN: ["확인하지 못함", "muted"] };
+
+/**
+ * 답변 끝에 붙은 판정 줄(VERDICT: …, PROGRESS: …, RULING: …, CHECK: …)을 떼어 낸다.
+ * 봇이 읽으라고 쓰는 줄이라, 사람에게는 제목에 한국어로 보여주고 본문에서는 뺀다.
+ */
+export function stripProtocol(text) {
+  const lines = String(text ?? "").trimEnd().split("\n");
+  while (lines.length && /^\s*(VERDICT|PROGRESS|RULING|CHECK):\s*[A-Z_]+\s*$/.test(lines.at(-1))) {
+    lines.pop();
+    while (lines.length && !lines.at(-1).trim()) lines.pop();
+  }
+  return lines.join("\n");
+}
+
+/**
+ * 리뷰어·중재자의 판정을 카드로 만든다. 색으로 결과를 알 수 있다 (초록 = 통과, 노랑 = 고칠 것 있음, 회색 = 판정 없음).
+ * 본문이 카드 한 장에 다 들어가지 않으면 예전처럼 글로 올린다 (여러 메시지로 나뉨).
+ */
+function judgeCard({ title, tone, text, rec, warn = "", note = "" }) {
+  const body = (note ? `${note}\n\n` : "") + stripProtocol(text) + warn;
+  const plain = `**${title}**\n${body}${usageLine(rec)}`;
+  if (body.length > 3800) return plain;
+  return new Card({ title, tone, body, footer: usageFooter(rec), text: plain });
+}
+
 const clip = (text, n = REPORT_MAX_CHARS) => (text.length <= n ? text : text.slice(0, n) + "\n…(생략)");
 
-const GIT_SAFE = gitSafety();
+/**
+ * 내 git의 줄바꿈 설정만 적은 파일을 만들어 그 위치를 돌려준다 (옮길 설정이 없거나 git이 없으면 undefined).
+ * 설정은 홈 폴더에서 읽는다: 작업 폴더에 심어 둔 설정이 여기에 끼어들지 못한다.
+ */
+function userGitConfigFile() {
+  const read = (key) => {
+    try {
+      const r = spawnSync("git", ["config", "--get", key], { cwd: os.homedir(), encoding: "utf8", windowsHide: true, timeout: 10_000, env: childEnv(process.env) });
+      return r.status === 0 ? r.stdout.trim() : "";
+    } catch {
+      return "";
+    }
+  };
+  const text = gitLineEndingConfig({ autocrlf: read("core.autocrlf"), eol: read("core.eol") });
+  if (!text) return undefined;
+  const file = path.join(STATE_DIR, "gitconfig");
+  try {
+    fs.writeFileSync(file, text, { encoding: "utf8", mode: 0o600 });
+    return file;
+  } catch {
+    return undefined;
+  }
+}
+const GIT_SAFE = gitSafety(undefined, { globalConfig: userGitConfigFile() });
 /**
  * git 실행. git이 없으면 code -1.
  * 작업 폴더는 Claude가 고칠 수 있는 곳이라, 거기 있는 설정이나 파일이 봇 권한으로 실행되지 않게 한다:
@@ -1789,6 +1988,7 @@ function ownerRun(cid, prompt, { resume, model, task = "" }) {
  *   stop      : 확인할 수 없거나 확인을 꺼 둠 (더 진행하지 않음)
  */
 async function verifyFinalFix(cid, ruling, fix, snap, post) {
+  if (fix.cancelled) return { state: "stop", cancelled: true };
   if (!fix.ok) {
     await post("⚠️ **최종 수정 확인** 오너의 최종 수정이 실패해서 판정이 반영되지 않았어요. 직접 확인해 주세요.");
     return { state: "stop" };
@@ -1805,9 +2005,14 @@ async function verifyFinalFix(cid, ruling, fix, snap, post) {
     verifyPrompt({ ruling: clip(ruling), report: clip(fix.text), changes: await gitChangesText() }),
     { tools: ARBITER_TOOLS, model: ARBITER_MODEL, maxTurns: ARBITER_MAX_TURNS, role: "verify" },
   );
+  if (res.cancelled) return { state: "stop", cancelled: true };
   const c = res.ok ? checkOf(res.text) : "UNKNOWN";
   log.info(`최종 수정 확인: channel=${cid} check=${c}`);
-  await post(`${c === "DONE" ? "✅" : "⚠️"} **최종 수정 확인** (${c})\n${res.text}${usageLine(res.rec)}${res.warn}`, "arbiter");
+  const [label, tone] = res.ok ? CHECK_VIEW[c] : ["확인 실패", "error"];
+  await post(
+    judgeCard({ title: `${c === "DONE" ? "✅" : "⚠️"} 최종 수정 확인 · ${label}`, tone, text: res.text, rec: res.rec, warn: res.warn }),
+    "arbiter",
+  );
   if (c === "DONE") return { state: "done" };
   if (c === "NOT_DONE") return { state: "not_done", text: res.text };
   return { state: "stop", unknown: true };
@@ -1827,8 +2032,9 @@ async function finalFixLoop(cid, ruling, post, { resume, model, task }) {
   for (let n = 1; ; n++) {
     const snap = await gitSnapshot();
     const fix = await ownerRun(cid, prompt, { resume, model, task });
-    await post(`🛠️ **최종 수정${n > 1 ? ` ${n}차` : ""}**\n${fix.text}${usageLine(fix.rec)}`, "owner");
+    if (!fix.cancelled) await post(`🛠️ **최종 수정${n > 1 ? ` ${n}차` : ""}**\n${fix.text}${usageLine(fix.rec)}`, "owner");
     const v = await verifyFinalFix(cid, ruling, fix, snap, post);
+    if (v.cancelled) return "cancelled";
     if (v.state === "done") return "fixed";
     if (v.state === "stop") {
       if (v.unknown) await post(hint);
@@ -1836,7 +2042,7 @@ async function finalFixLoop(cid, ruling, post, { resume, model, task }) {
     }
     if (v.state === "unchanged") {
       await post(
-        `⚠️ **최종 수정 확인** (NOT_DONE)\n오너가 파일을 하나도 바꾸지 않았어요. ` +
+        `⚠️ **최종 수정 확인 · 반영 안 됨**\n오너가 파일을 하나도 바꾸지 않았어요. ` +
           `${n > 1 ? "남은 항목이 반영되지 않았어요." : "중재 판정이 반영되지 않았어요."}\n${hint}`,
       );
       if (resume) {
@@ -1875,7 +2081,7 @@ export async function arbitrate(cid, task, report, review, reason, post, { resum
     return "no_arbiter";
   }
 
-  const { text, ok, rec, warn } = await runReadonly(
+  const res = await runReadonly(
     cid,
     arbiterPrompt({
       reason,
@@ -1886,8 +2092,11 @@ export async function arbitrate(cid, task, report, review, reason, post, { resum
     }),
     { tools: ARBITER_TOOLS, model: ARBITER_MODEL, maxTurns: ARBITER_MAX_TURNS, role: "arbiter" },
   );
+  if (res.cancelled) return "cancelled";
+  const { text, ok, rec, warn } = res;
   const r = ok ? rulingOf(text) : "UNKNOWN";
-  await post(`⚖️ **중재** (${r}) · 사유: ${reason}\n${text}${usageLine(rec)}${warn}`, "arbiter");
+  const [label, tone] = ok ? RULING_VIEW[r] : ["중재 실패", "error"];
+  await post(judgeCard({ title: `⚖️ 중재 · ${label}`, tone, text, rec, warn, note: `**중재를 부른 이유** ${reason}` }), "arbiter");
   log.info(`중재: channel=${cid} reason=${reason} ruling=${r}`);
   const told = resume ? " 판정 내용은 다음 작업 때 오너에게 전달돼요." : "";
 
@@ -1914,27 +2123,46 @@ export async function arbitrate(cid, task, report, review, reason, post, { resum
 }
 
 /**
- * 검토 흐름이 어떻게 끝났는지 한 줄로 밝힌다.
+ * 검토 흐름이 어떻게 끝났는지 밝힌다.
  * 중재로 끝났다고 해서 작업이 끝난 것은 아니므로, 완료인지 아닌지를 여기서 분명히 구분한다.
  * '완료'는 리뷰어가 승인했거나, 중재자가 확정했거나, 중재 판정대로 고쳐진 것이 확인된 경우뿐이다.
  */
+const TODO = " 직접 확인해 주세요.";
+// 결과 코드 → [카드 색, 그림, 제목, 설명]
+const OUTCOMES = {
+  approved: ["ok", "✅", "작업 완료", "리뷰어가 승인했어요."],
+  accepted: ["ok", "✅", "작업 완료", "중재자가 오너의 작업을 그대로 확정했어요. (리뷰어의 남은 지적은 받아들이지 않음)"],
+  fixed: ["ok", "✅", "작업 완료", "중재 판정대로 고쳐진 것을 확인했어요."],
+  escalated: ["warn", "🙋", "작업 미완료 · 결정이 필요해요", "중재자가 결론을 내리지 않고 사람의 결정에 맡겼어요. 위 쟁점을 보고 어떻게 할지 알려 주세요."],
+  no_ruling: ["warn", "⚠️", "작업 미완료", "중재자가 판정을 내리지 못했어요. 리뷰어의 지적이 해결되지 않은 채로 남아 있어요." + TODO],
+  no_arbiter: ["warn", "⚠️", "작업 미완료", "리뷰어의 지적이 해결되지 않은 채로 멈췄어요." + TODO],
+  not_fixed: ["warn", "⚠️", "작업 미완료", "중재자가 고치라고 한 항목이 아직 다 반영되지 않았어요."],
+  fix_failed: ["error", "⚠️", "작업 미완료", "중재 판정에 따른 수정이 실패했어요." + TODO],
+  unverified: ["warn", "⚠️", "완료 여부 확인 안 됨", "중재 판정대로 고쳤다고 하지만, 확인을 끝내지 못했어요." + TODO],
+  unchecked: ["warn", "⚠️", "완료 여부 확인 안 됨", "중재 판정에 따라 고쳤지만 확인은 하지 않았어요 (VERIFY_FINAL_FIX=false)." + TODO],
+  owner_failed: ["error", "⚠️", "작업 미완료", "오너의 작업이 실패해서 중단했어요."],
+  review_failed: ["warn", "⚠️", "완료 여부 확인 안 됨", "리뷰어가 검토를 끝내지 못했어요. 오너의 작업은 검토받지 않은 상태예요." + TODO],
+  cancelled: ["muted", "🛑", "작업 중단", "요청에 따라 멈췄어요. 그때까지 바뀐 파일은 그대로 남아 있어요."],
+};
+
+/** 한 줄 글로 (카드를 쓸 수 없는 곳에서 씀). 검토를 생략했으면 빈 글. */
 export function outcomeLine(code) {
-  const todo = " 직접 확인해 주세요.";
-  switch (code) {
-    case "approved": return "✅ **작업 완료** · 리뷰어가 승인했어요.";
-    case "accepted": return "✅ **작업 완료** · 중재자가 오너의 작업을 그대로 확정했어요. (리뷰어의 남은 지적은 받아들이지 않음)";
-    case "fixed": return "✅ **작업 완료** · 중재 판정대로 고쳐진 것을 확인했어요.";
-    case "escalated": return "🙋 **작업 미완료 · 결정이 필요해요** · 중재자가 결론을 내리지 않고 사람의 결정에 맡겼어요. 위 쟁점을 보고 어떻게 할지 알려 주세요.";
-    case "no_ruling": return "⚠️ **작업 미완료** · 중재자가 판정을 내리지 못했어요. 리뷰어의 지적이 해결되지 않은 채로 남아 있어요." + todo;
-    case "no_arbiter": return "⚠️ **작업 미완료** · 리뷰어의 지적이 해결되지 않은 채로 멈췄어요." + todo;
-    case "not_fixed": return "⚠️ **작업 미완료** · 중재자가 고치라고 한 항목이 아직 다 반영되지 않았어요.";
-    case "fix_failed": return "⚠️ **작업 미완료** · 중재 판정에 따른 수정이 실패했어요." + todo;
-    case "unverified": return "⚠️ **완료 여부 확인 안 됨** · 중재 판정대로 고쳤다고 하지만, 확인을 끝내지 못했어요." + todo;
-    case "unchecked": return "⚠️ **완료 여부 확인 안 됨** · 중재 판정에 따라 고쳤지만 확인은 하지 않았어요 (VERIFY_FINAL_FIX=false)." + todo;
-    case "owner_failed": return "⚠️ **작업 미완료** · 오너의 작업이 실패해서 중단했어요.";
-    case "review_failed": return "⚠️ **완료 여부 확인 안 됨** · 리뷰어가 검토를 끝내지 못했어요. 오너의 작업은 검토받지 않은 상태예요." + todo;
-    default: return "";
-  }
+  const o = OUTCOMES[code];
+  return o ? `${o[1]} **${o[2]}** · ${o[3]}` : "";
+}
+
+/**
+ * 결과 카드. 색으로 완료(초록)·미완료(노랑)·실패(빨강)·중단(회색)을 구분한다.
+ * stats = { reviews: 검토 횟수, fixes: 오너가 고치거나 반박한 횟수, ms: 걸린 시간 }
+ */
+export function outcomeCard(code, stats = {}) {
+  const o = OUTCOMES[code];
+  if (!o) return null;
+  const parts = [];
+  if (stats.reviews) parts.push(`검토 ${stats.reviews}회`);
+  if (stats.fixes) parts.push(`수정 ${stats.fixes}회`);
+  if (stats.ms) parts.push(`걸린 시간 ${fmtElapsed(stats.ms)}`);
+  return new Card({ tone: o[0], title: `${o[1]} ${o[2]}`, body: o[3], footer: parts.join(" · "), text: outcomeLine(code) });
 }
 
 /** 작업 폴더 상태의 짧은 지문 (같은 상태로 되돌아왔는지 비교하는 데 씀) */
@@ -1955,20 +2183,23 @@ const stateKey = (snap) => (snap === null ? null : createHash("sha1").update(sna
  * 이르면 중재로 넘긴다. 중재 판정은 1회, 그 뒤 최종 수정은 최대 FINAL_FIX_ROUNDS회.
  */
 async function runWithReview(cid, task, post, opts) {
-  const code = await reviewLoop(cid, task, post, opts);
-  const line = outcomeLine(code);
+  const t0 = Date.now();
+  const stats = { reviews: 0, fixes: 0 };
+  const code = await reviewLoop(cid, task, post, { ...opts, stats });
   log.info(`검토 종료: channel=${cid} 결과=${code || "검토 생략"}`);
-  if (line) await post(line);
+  const card = outcomeCard(code, { ...stats, ms: Date.now() - t0 });
+  if (card) await post(card);
 }
 
 /** 검토 흐름 본체. 어떻게 끝났는지를 돌려준다 (outcomeLine 참고, 검토를 생략했으면 ""). */
-async function reviewLoop(cid, task, post, { resume, model, explicit = false }) {
+async function reviewLoop(cid, task, post, { resume, model, explicit = false, stats = { reviews: 0, fixes: 0 } }) {
   {
     const unsafe = await gitUnsafeKeys();
     if (unsafe.length) await post(`⚠️ ${GIT_UNSAFE_TEXT(unsafe)}\n-# 그래서 이번 검토는 변경 내역 없이 진행하고, 반박·되돌아감 감지는 동작하지 않아요.`);
   }
   const before = await gitSnapshot();
   let owner = await ownerRun(cid, task, { resume, model });
+  if (owner.cancelled) return "cancelled"; // 사용자가 멈춤: 결과 카드에서 한 번만 알린다
   await post(`🛠️ **오너 작업 결과**\n${owner.text}${usageLine(owner.rec)}`, "owner");
   if (!owner.ok) return "owner_failed";
 
@@ -2018,9 +2249,12 @@ async function reviewLoop(cid, task, post, { resume, model, explicit = false }) 
       maxTurns: REVIEW_MAX_TURNS,
       role: "review",
     });
+    if (review.cancelled) return "cancelled";
+    stats.reviews += 1;
     const v = verdict(review.text);
-    const title = isReply ? `리뷰어 답변 ${rnd}차 (오너의 반박에 대해)` : `리뷰어 검토 ${rnd}차`;
-    await post(`🔍 **${title}** (${v})\n${review.text}${usageLine(review.rec)}${review.warn}`, "reviewer");
+    const [label, tone] = review.ok ? VERDICT_VIEW[v] : ["검토 실패", "error"];
+    const title = isReply ? `🔍 리뷰어 답변 ${rnd}차 (오너의 반박에 대해)` : `🔍 리뷰어 검토 ${rnd}차`;
+    await post(judgeCard({ title: `${title} · ${label}`, tone, text: review.text, rec: review.rec, warn: review.warn }), "reviewer");
     if (!review.ok) return "review_failed";
     if (v === "APPROVED") return "approved";
 
@@ -2041,7 +2275,9 @@ async function reviewLoop(cid, task, post, { resume, model, explicit = false }) 
       ? "이번 요청의 결과물은 파일이 아니라 네 답변이다. 타당한 지적은 반영해서 답변 전체를 고쳐 다시 써라.\n\n"
       : "";
     owner = await ownerRun(cid, answerNote + fix({ review: clip(review.text) }), { resume, model, task });
+    if (owner.cancelled) return "cancelled";
     fixes += 1;
+    stats.fixes = fixes;
     // 오너가 파일을 고치지 않았으면 '수정'이 아니라 '반박'
     const after = await gitSnapshot();
     // 결과물이 답변인 요청에서는 파일이 안 바뀌는 것이 정상이므로 '반박'으로 보지 않는다
@@ -2174,14 +2410,14 @@ export function handleHostCmd(authorId, arg) {
   if (!REMOTE) return REMOTE_OFF_TEXT;
   const [sub, name, target, ...noteWords] = arg.split(/\s+/);
   const usage =
-    "사용법\n`!host add 이름 사용자@주소[:포트] [설명]` 등록 (예: `!host add 작업PC me@100.101.102.103 우분투 작업용`)\n`!host del 이름` 삭제\n`!hosts` 목록과 상태";
+    "사용법\n`!기기 추가 이름 사용자@주소[:포트] [설명]` 등록 (예: `!기기 추가 작업PC me@100.101.102.103 우분투 작업용`)\n`!기기 삭제 이름` 삭제\n`!기기` 목록과 상태";
   if (sub === "add") {
     if (!name || !target) return usage;
     const bad = hostNameProblem(name);
     if (bad) return bad;
     const t = parseTarget(target);
     if (t.error) return t.error;
-    if (hosts.some((h) => h.name === name)) return `\`${name}\`은(는) 이미 있어요. 바꾸려면 먼저 \`!host del ${name}\` 하세요.`;
+    if (hosts.some((h) => h.name === name)) return `\`${name}\`은(는) 이미 있어요. 바꾸려면 먼저 \`!기기 삭제 ${name}\` 하세요.`;
     if (hosts.some((h) => h.user === t.user && h.addr === t.addr)) return "같은 사용자와 주소의 기기가 이미 등록돼 있어요.";
     if (hosts.length >= REMOTE_MAX_HOSTS) return `기기는 ${REMOTE_MAX_HOSTS}대까지 등록할 수 있어요.`;
     const note = noteWords.join(" ").replace(/[\`\n]/g, " ").slice(0, 60);
@@ -2190,13 +2426,13 @@ export function handleHostCmd(authorId, arg) {
     log.info(`기기 등록: ${name} ${t.user}@${t.addr}:${t.port} by=${authorId}`);
     return (
       `🖥️ \`${name}\` (\`${t.user}@${t.addr}${t.port !== 22 ? `:${t.port}` : ""}\`)을(를) 등록했어요.\n` +
-      "봇이 접속하려면 이 봇이 돌아가는 PC의 ssh 키가 그 기기에 등록돼 있어야 해요. `!hosts`로 접속이 되는지 확인해 보세요.\n" +
+      "봇이 접속하려면 이 봇이 돌아가는 PC의 ssh 키가 그 기기에 등록돼 있어야 해요. `!기기`로 접속이 되는지 확인해 보세요.\n" +
       "-# 기기를 등록·삭제하면 Claude에게 알려주는 내용이 바뀌어서, 이어지던 대화는 다음 요청 때 한 번 처음부터 다시 읽어요."
     );
   }
   if (sub === "del" || sub === "delete" || sub === "rm") {
     const i = hosts.findIndex((h) => h.name === name);
-    if (i < 0) return `\`${name || ""}\`(이)라는 기기가 없어요. \`!hosts\`로 확인하세요.`;
+    if (i < 0) return `\`${name || ""}\`(이)라는 기기가 없어요. \`!기기\`로 확인하세요.`;
     const [h] = hosts.splice(i, 1);
     saveJson(HOSTS_FILE, hosts);
     log.info(`기기 삭제: ${h.name} by=${authorId}`);
@@ -2207,9 +2443,11 @@ export function handleHostCmd(authorId, arg) {
 
 /** !hosts: 이 봇이 돌아가는 곳과, 등록한 기기들의 상태를 보여준다 (조회만 하는 정해진 명령을 봇이 직접 실행). */
 export async function hostsReport() {
-  const me = `🏠 **내가 돌아가는 곳** · ${SELF.hostname} (사용자 ${SELF.user}${SELF.addrs.length ? ` · ${SELF.addrs.join(", ")}` : ""})`;
-  if (!REMOTE) return `${me}\n${REMOTE_OFF_TEXT}`;
-  if (!hosts.length) return `${me}\n등록한 기기가 없어요. \`!host add 이름 사용자@주소\`로 등록하세요.`;
+  const here = `${SELF.hostname} (사용자 ${SELF.user}${SELF.addrs.length ? ` · ${SELF.addrs.join(", ")}` : ""})`;
+  const card = (body, tone = "info", footer = "") =>
+    new Card({ title: "🖥️ 기기", tone, body, fields: [{ name: "🏠 봇이 돌아가는 곳", value: here }], footer });
+  if (!REMOTE) return card(REMOTE_OFF_TEXT, "muted");
+  if (!hosts.length) return card("등록한 기기가 없어요. `!기기 추가 이름 사용자@주소`로 등록하세요.", "muted");
   const rows = await Promise.all(
     hosts.map(async (h) => {
       // 셸을 거치지 않고 ssh를 직접 실행한다. 처음 보는 기기(호스트 키를 모르는 기기)에는 접속하지 않는다.
@@ -2223,12 +2461,17 @@ export async function hostsReport() {
       });
       const where = `\`${targetOf(h)}${h.port !== 22 ? `:${h.port}` : ""}\``;
       const note = h.note ? ` · ${h.note}` : "";
-      if (r.code === 0) return `🟢 **${h.name}** ${where}${note}\n-# ${oneLine(summarizeStatus(r.stdout), 200)} · 응답 ${Date.now() - t0}ms`;
+      if (r.code === 0) return { up: true, text: `🟢 **${h.name}** ${where}${note}\n${oneLine(summarizeStatus(r.stdout), 200)} · 응답 ${Date.now() - t0}ms` };
       const why = oneLine((r.stderr || "").split("\n").filter(Boolean).at(-1) || "응답 없음", 160);
-      return `🔴 **${h.name}** ${where}${note}\n-# 접속 실패: ${why}`;
+      return { up: false, text: `🔴 **${h.name}** ${where}${note}\n접속 실패: ${why}` };
     }),
   );
-  return `${me}\n\n${rows.join("\n")}\n-# 기기에 일을 시키려면 그냥 말로 하세요. 예: \`${hosts[0].name}에 htop 설치해줘\``;
+  const down = rows.filter((x) => !x.up).length;
+  return card(
+    rows.map((x) => x.text).join("\n\n"),
+    down === 0 ? "ok" : down === rows.length ? "error" : "warn",
+    `기기에 일을 시키려면 그냥 말로 하세요. 예: ${hosts[0].name}에 htop 설치해줘`,
+  );
 }
 
 /** !schedule 명령 처리. 답장할 문자열을 돌려준다. */
@@ -2236,7 +2479,14 @@ const MAX_SCHEDULES = 50; // 예약이 끝없이 쌓여 사용량을 다 쓰지 
 export function handleScheduleCmd(cid, authorId, arg) {
   if (arg === "" || arg === "list") {
     const mine = schedules.filter((s) => String(s.channel_id) === cid);
-    return mine.map(describe).join("\n") || "예약된 작업이 없어요.";
+    if (!mine.length) return "예약된 작업이 없어요.";
+    const body = mine.map(describe).join("\n");
+    if (body.length > 3900) return body; // 카드 한 장에 다 안 들어가면 글로 (여러 메시지로 나뉘어 올라감)
+    return new Card({
+      title: `⏰ 예약 목록 (${mine.length}개)`,
+      body,
+      footer: `지우려면 !예약 삭제 번호 · 시간대 ${TIMEZONE}${schedulesPaused ? " · 잠금으로 멈춰 있음" : ""}`,
+    });
   }
   if (arg.startsWith("del")) {
     const target = arg.slice(3).trim().replace(/^#+/, "");
@@ -2251,11 +2501,11 @@ export function handleScheduleCmd(cid, authorId, arg) {
   const parsed = parseSchedule(arg);
   if (!parsed) {
     return (
-      "형식: `!schedule [매일|평일|주말|월,수,금] HH:MM 작업`\n" +
-      "예: `!schedule 평일 09:00 테스트 돌리고 실패한 것만 알려줘`"
+      "형식: `!예약 [매일|평일|주말|월,수,금] HH:MM 할 일`\n" +
+      "예: `!예약 평일 09:00 테스트 돌리고 실패한 것만 알려줘`"
     );
   }
-  if (schedules.length >= MAX_SCHEDULES) return `예약은 ${MAX_SCHEDULES}개까지만 만들 수 있어요. \`!schedule list\`로 보고 안 쓰는 것을 지워 주세요.`;
+  if (schedules.length >= MAX_SCHEDULES) return `예약은 ${MAX_SCHEDULES}개까지만 만들 수 있어요. \`!예약 목록\`으로 보고 안 쓰는 것을 지워 주세요.`;
   const id = schedules.reduce((m, s) => Math.max(m, s.id), 0) + 1;
   const s = { id, channel_id: cid, days: parsed.days, time: parsed.time, prompt: parsed.prompt, created_by: authorId };
   schedules.push(s);
@@ -2280,17 +2530,32 @@ export function usageReport() {
 
   const now = today();
   const week = Array.from({ length: 7 }, (_, i) => daysBefore(now, i));
-  const lines = [];
+  const fields = [];
   for (const [label, days] of [["오늘", [now]], ["최근 7일", week]]) {
     const t = total(days);
     const ctx = t.input + t.cache_read + t.cache_write;
     const hit = ctx ? (t.cache_read / ctx) * 100 : 0;
-    const roles = Object.entries(t.roles).map(([k, v]) => `${k} ${v}`).join(", ") || "-";
-    lines.push(`**${label}**: ${t.runs}회 (${roles})\n입력 ${fmtK(ctx)} · 출력 ${fmtK(t.output)} · 캐시 적중 ${hit.toFixed(0)}%`);
+    const roles = Object.entries(t.roles).map(([k, v]) => `${ROLE_LABEL[k] || k} ${v}`).join(" · ");
+    fields.push({
+      name: label,
+      value: `**${t.runs}회**${roles ? ` (${roles})` : ""}\n입력 ${fmtK(ctx)} · 출력 ${fmtK(t.output)}\n캐시 적중 ${hit.toFixed(0)}%`,
+      inline: true,
+    });
   }
-  if (DAILY_RUN_LIMIT) lines.push(`하루 한도: ${runsToday()}/${DAILY_RUN_LIMIT}`);
-  return lines.join("\n");
+  if (DAILY_RUN_LIMIT) {
+    const used = runsToday();
+    fields.push({ name: "하루 한도", value: `\`${bar((used / DAILY_RUN_LIMIT) * 100, 10)}\` ${used} / ${DAILY_RUN_LIMIT}회` });
+  }
+  return new Card({
+    title: "📈 Claude 사용량",
+    tone: DAILY_RUN_LIMIT && runsToday() >= DAILY_RUN_LIMIT ? "warn" : "info",
+    fields,
+    footer: "1회 = Claude Code를 한 번 부른 것 · 캐시 적중이 높을수록 같은 대화를 가볍게 이어가는 거예요",
+  });
 }
+
+// 사용량에 적히는 역할 이름
+const ROLE_LABEL = { work: "오너", schedule: "예약", review: "리뷰어", arbiter: "중재자", verify: "수정 확인", summary: "요약" };
 
 // ── 첨부 파일: 이미지 ─────────────────────────────────
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp"]);
@@ -2513,20 +2778,25 @@ function fmtUptime(sec) {
 
 /** !system: 봇이 돌아가는 PC의 상태 */
 export async function systemReport() {
-  const lines = ["**🖥️ PC 상태**"];
+  const fields = [];
+  const meter = (pct) => `\`${bar(pct, 10)}\` ${pct.toFixed(0)}%`;
   const cpu = await cpuPercent();
   const cores = os.cpus().length;
-  lines.push(`CPU \`${bar(cpu, 10)}\` ${cpu.toFixed(0)}% (${cores}코어${IS_WIN ? "" : `, 부하 ${os.loadavg()[0].toFixed(2)}`})`);
+  // 부하 평균은 윈도우에 없는 값이라(항상 0) 리눅스·macOS에서만 보여준다
+  fields.push({ name: "CPU", value: `${meter(cpu)}\n${cores}코어${IS_WIN ? "" : ` · 부하 ${os.loadavg()[0].toFixed(2)}`}`, inline: true });
 
   const total = os.totalmem();
   const used = total - os.freemem();
-  lines.push(`메모리 \`${bar((used / total) * 100, 10)}\` ${gb(used)} / ${gb(total)}`);
+  const memPct = total ? (used / total) * 100 : 0;
+  fields.push({ name: "메모리", value: `${meter(memPct)}\n${gb(used)} / ${gb(total)}`, inline: true });
 
+  let diskPct = 0;
   try {
     const st = fs.statfsSync(WORKING_DIR);
     const dTotal = st.blocks * st.bsize;
     const dFree = st.bavail * st.bsize;
-    lines.push(`디스크 \`${bar(((dTotal - dFree) / dTotal) * 100, 10)}\` ${gb(dTotal - dFree)} / ${gb(dTotal)} (작업 폴더 기준)`);
+    diskPct = dTotal ? ((dTotal - dFree) / dTotal) * 100 : 0;
+    fields.push({ name: "디스크 (작업 폴더)", value: `${meter(diskPct)}\n${gb(dTotal - dFree)} / ${gb(dTotal)}`, inline: true });
   } catch {
     /* 지원하지 않는 환경 */
   }
@@ -2538,17 +2808,44 @@ export async function systemReport() {
     { cwd: BOT_DIR, env: childEnv(), timeoutMs: 5000 },
   );
   if (smi.code === 0) {
-    for (const row of smi.stdout.trim().split("\n").filter(Boolean)) {
+    for (const row of smi.stdout.trim().split(/\r?\n/).filter(Boolean)) {
       const [name, util, mUsed, mTotal, temp] = row.split(",").map((x) => x.trim());
-      lines.push(`GPU ${name}: ${util}% · ${(mUsed / 1024).toFixed(1)}GB / ${(mTotal / 1024).toFixed(1)}GB · ${temp}°C`);
+      const pct = Number(util);
+      fields.push({
+        name: `그래픽카드 ${name}`,
+        value: `${Number.isFinite(pct) ? meter(pct) : `${util}%`}\n${(mUsed / 1024).toFixed(1)}GB / ${(mTotal / 1024).toFixed(1)}GB · ${temp}°C`,
+        inline: true,
+      });
     }
   }
 
-  lines.push(`가동 시간: PC ${fmtUptime(os.uptime())} · 봇 ${fmtUptime(process.uptime())}`);
-  lines.push(`봇: 메모리 ${(process.memoryUsage().rss / 1024 ** 2).toFixed(0)}MB · 실행 중인 작업 ${running.size}개 · 예약 ${schedules.length}개`);
-  lines.push(`-# ${os.hostname()} · ${os.type()} ${os.release()} · Node ${process.version}`);
-  if (BESZEL_URL) lines.push(`자세한 기록과 그래프: ${BESZEL_URL}`);
-  return lines.join("\n");
+  fields.push({ name: "켜져 있던 시간", value: `PC ${fmtUptime(os.uptime())} · 봇 ${fmtUptime(process.uptime())}` });
+  fields.push({
+    name: "봇",
+    value: `메모리 ${(process.memoryUsage().rss / 1024 ** 2).toFixed(0)}MB · 실행 중인 작업 ${running.size}개 · 예약 ${schedules.length}개`,
+  });
+  if (BESZEL_URL) fields.push({ name: "자세한 기록과 그래프", value: BESZEL_URL });
+  return new Card({
+    title: "🖥️ PC 상태",
+    tone: memPct >= 90 || diskPct >= 90 ? "warn" : "info",
+    fields,
+    footer: `${os.hostname()} · ${osLabel()} · Node ${process.version}`,
+  });
+}
+
+/** 사람이 알아보기 쉬운 운영체제 이름 (예: Windows 11 Pro, Ubuntu 24.04.1 LTS) */
+export function osLabel() {
+  try {
+    if (process.platform === "win32") return os.version();
+    if (process.platform === "linux") {
+      const m = /^PRETTY_NAME="?([^"\n]+)"?/m.exec(fs.readFileSync("/etc/os-release", "utf8"));
+      if (m) return m[1];
+    }
+    if (process.platform === "darwin") return `macOS (Darwin ${os.release()})`;
+  } catch {
+    /* 아래의 기본 표기를 쓴다 */
+  }
+  return `${os.type()} ${os.release()}`;
 }
 
 // ── 한국어 명령어 ─────────────────────────────────────
@@ -2650,17 +2947,48 @@ export function slashToText(name, opt, sub = null) {
 }
 
 // ── 디스코드 봇 ───────────────────────────────────────
-const HELP_TEXT = `**명령어** · 디스코드에서 \`/\`를 치면 목록에서 고를 수 있어요
-\`(메시지)\` Claude에게 일 맡기기
-\`!검토 할 일\` 오너가 작업 → 리뷰어가 검토 → (의견이 갈리면) 중재자가 판정
-\`!예약 [매일|평일|주말|월,수,금] HH:MM 할 일\` 예약하기 · \`!예약 목록\` · \`!예약 삭제 번호\`
-\`!상태\` 설정과 작업 상태 · \`!중단\` 하던 작업 멈추기 · \`!사용량\` Claude 사용량
-\`!맥락\` 대화 길이 · \`!요약 [남길 내용]\` 대화를 요약하고 새로 이어가기
-\`!초기화\` 대화 처음부터 · \`!초기화 전체\` 중재 내용까지 지우기
-\`!시스템\` PC 상태 · \`!보안\` 보안 점검 · \`!도움말\` 이 목록
-**첨부** 이미지를 보내면 Claude가 열어 봐요${REMOTE ? "\n**다른 기기** `!기기` 목록과 상태 · `!기기 추가 이름 사용자@주소` 등록 · `!기기 삭제 이름` 삭제 · 일은 말로 시키면 돼요 (명령마다 승인)" : ""}${TOTP_SECRET ? `\n**잠금** \`!잠금해제 인증앱코드\` 풀기 (${UNLOCK_HOURS}시간, \`!unlock\`도 됨) · \`!잠금\` 바로 잠그기` : ""}
-**작업 중** 지금 하는 일을 상태 메시지로 보여주고, 끝나면 지워요${PROGRESS && PROGRESS_REPORT_SEC ? ` · 길어지면 ${fmtElapsed(PROGRESS_REPORT_SEC * 1000)}마다 작업 진행 상황을 올려요` : ""}${APPROVALS ? "\n**승인** 허용 목록에 없는 명령은 [허용] [거부] 버튼으로 물어봐요" : ""}
--# 영어 명령어(!help, !review, !schedule 등)도 그대로 돼요.`;
+/** !도움말: 명령어 목록 카드. 켜 둔 기능에 따라 항목이 달라진다. */
+const HELP_CARD = new Card({
+  title: "📖 명령어",
+  body: "그냥 메시지를 보내면 Claude가 일을 해요. 입력창에 `/`를 치면 아래 명령어를 목록에서 고를 수 있어요.",
+  fields: [
+    {
+      name: "🛠️ 일 맡기기",
+      value:
+        "`!검토 할 일` 오너가 작업 → 리뷰어가 검토 → (의견이 갈리면) 중재자가 판정\n" +
+        "`!중단` 하던 작업 멈추기 (작업 중 카드의 [중단] 버튼과 같아요)\n" +
+        "이미지를 첨부하면 Claude가 열어 봐요",
+    },
+    { name: "⏰ 예약", value: "`!예약 [매일|평일|주말|월,수,금] HH:MM 할 일` 예약하기\n`!예약 목록` · `!예약 삭제 번호`" },
+    {
+      name: "💬 대화",
+      value: "`!맥락` 대화 길이 · `!요약 [남길 내용]` 요약하고 새로 이어가기\n`!초기화` 대화 처음부터 · `!초기화 전체` 중재 내용까지 지우기",
+    },
+    { name: "📋 확인", value: "`!상태` 설정과 작업 상태 · `!사용량` Claude 사용량\n`!시스템` PC 상태 · `!보안` 보안 점검 · `!도움말` 이 목록" },
+    ...(TOTP_SECRET
+      ? [{ name: "🔒 잠금", value: `\`!잠금해제 인증앱코드\` 풀기 (${UNLOCK_HOURS}시간, \`!unlock\`도 됨) · \`!잠금\` 바로 잠그기` }]
+      : []),
+    ...(REMOTE
+      ? [{ name: "🖥️ 다른 기기", value: "`!기기` 목록과 상태 · `!기기 추가 이름 사용자@주소` 등록 · `!기기 삭제 이름` 삭제\n일은 말로 시키면 돼요 (명령마다 승인)" }]
+      : []),
+    ...(PROGRESS || APPROVALS
+      ? [
+          {
+            name: "⚙️ 작업하는 동안",
+            value: [
+              PROGRESS
+                ? `지금 하는 일을 상태 카드로 보여주고, 끝나면 지워요${PROGRESS_REPORT_SEC ? ` · 길어지면 ${fmtElapsed(PROGRESS_REPORT_SEC * 1000)}마다 진행 상황을 올려요` : ""}`
+                : "",
+              APPROVALS ? "허용 목록에 없는 명령은 [허용] [거부] 버튼으로 물어봐요" : "",
+            ]
+              .filter(Boolean)
+              .join("\n"),
+          },
+        ]
+      : []),
+  ],
+  footer: "영어 명령어(!help, !review, !schedule 등)도 그대로 돼요.",
+});
 
 /** 디스코드 글자 수 제한에 맞게 나눈다. 이모지 같은 2칸짜리 문자는 쪼개지 않는다. */
 export function chunk(text, size = 1900) {
@@ -2676,25 +3004,57 @@ export function chunk(text, size = 1900) {
   return parts.length ? parts : [""];
 }
 
-function statusText(cid) {
+/** !상태: 지금 설정과 이 채널의 작업 상태를 카드로 보여준다. */
+export function statusReport(cid) {
   const s = sessions[cid] || {};
   const n = schedules.filter((x) => String(x.channel_id) === cid).length;
-  return (
-    `세션: \`${s.id || "없음"}\` (${s.runs || 0}회, 마지막 입력 ${fmtK(s.last_ctx || 0)})` +
-    `${s.carry ? " · 요약 대기 중" : ""}${s.note ? " · 오너에게 전할 중재 결과 있음" : ""}\n` +
-    `실행 중: ${running.has(cid) ? "예" : "아니오"}\n` +
-    `작업 폴더: \`${WORKING_DIR}\`\n허용 도구: \`${ALLOWED_TOOLS}\`\n` +
-    `모델: 오너 \`${MODEL || "기본"}\` · 리뷰어 \`${REVIEW_MODEL || "기본"}\`\n` +
-    `검토 모드: \`${REVIEW_MODE}\` (진전이 있는 동안 계속 · 안전 상한: 수정 ${REVIEW_ROUNDS}회, 최종 수정 ${FINAL_FIX_ROUNDS}회) · ` +
-    `중재자 \`${ARBITER_MODE}\` (\`${ARBITER_MODEL || "기본"}\`)\n` +
-    `중재 조건: ${[...ARBITER_WHEN].map((k) => ({ no_progress: "진전 없음", rebuttal: "반박 되풀이", loop: "되돌아감" })[k]).concat("안전 상한").join(" · ")}\n` +
-    `권한: 오너 쓰기 가능 · 리뷰어·중재자 읽기 전용\n` +
-    `역할별 이름 표시: \`${PERSONAS ? `on (${PERSONA.owner.name} · ${PERSONA.reviewer.name} · ${PERSONA.arbiter.name})` : "off"}\`\n` +
-    `진행 상황 표시: \`${PROGRESS ? "on" : "off"}\`${PROGRESS ? ` (작업 진행 상황 알림 ${PROGRESS_REPORT_SEC ? `${PROGRESS_REPORT_SEC}초마다` : "끔"})` : ""} · 채팅 승인: \`${APPROVALS ? `on (${APPROVAL_TIMEOUT_SEC}초)` : "off"}\`\n` +
-    `예약: ${n}개 (겹치면 \`${SCHEDULE_OVERLAP === "skip" ? "건너뜀" : "차례로 실행"}\`)\n` +
-    `보안: 코드 잠금 \`${TOTP_SECRET ? `on${APPROVAL_TOTP && APPROVALS ? ", 승인에도 코드" : ""}` : "off"}\` · ` +
-    `비밀값 가리기 \`${REDACT_SECRETS ? "on" : "off"}\` · 샌드박스 \`${SANDBOX ? "on" : "off"}\``
-  );
+  const onOff = (v) => (v ? "켬" : "끔");
+  const busy = running.has(cid);
+  const talk = s.id
+    ? `이어가는 중 · ${s.runs || 0}회 · 마지막 입력 ${fmtK(s.last_ctx || 0)}`
+    : s.carry
+      ? "요약을 이어받아 새로 시작할 예정"
+      : "없음 (다음 요청이 새 대화로 시작)";
+  const reviewMode = { command: "`!검토`를 붙였을 때만", always: "항상", off: "끔" }[REVIEW_MODE] || REVIEW_MODE;
+  const when = [...ARBITER_WHEN]
+    .map((k) => ({ no_progress: "진전 없음", rebuttal: "반박 되풀이", loop: "되돌아감" })[k])
+    .concat("안전 상한")
+    .join(" · ");
+  return new Card({
+    title: "📋 현재 상태",
+    tone: busy ? "ok" : "info",
+    fields: [
+      { name: "작업", value: busy ? "🟢 실행 중" : "⚪ 쉬는 중", inline: true },
+      {
+        name: "예약",
+        value: `${n}개 · 겹치면 ${SCHEDULE_OVERLAP === "skip" ? "건너뜀" : "차례로 실행"}${schedulesPaused ? "\n잠금으로 멈춰 있음" : ""}`,
+        inline: true,
+      },
+      { name: "대화", value: talk + (s.note ? "\n오너에게 전할 중재 결과가 있어요" : "") },
+      { name: "작업 폴더", value: `\`${WORKING_DIR}\`` },
+      { name: "허용 도구", value: `\`${ALLOWED_TOOLS}\`` },
+      { name: "모델", value: `오너 \`${MODEL || "기본"}\` · 리뷰어 \`${REVIEW_MODEL || "기본"}\` · 중재자 \`${ARBITER_MODEL || "기본"}\`` },
+      {
+        name: "검토",
+        value:
+          `검토 모드: ${reviewMode} · 중재자 ${ARBITER_MODE === "off" ? "끔" : "켬"}\n` +
+          `중재 조건: ${when}\n` +
+          `안전 상한: 수정 ${REVIEW_ROUNDS}회 · 최종 수정 ${FINAL_FIX_ROUNDS}회 (진전이 있는 동안에는 계속 이어가요)`,
+      },
+      {
+        name: "알림",
+        value:
+          `진행 상황 표시 ${onOff(PROGRESS)}${PROGRESS ? ` (진행 상황 알림 ${PROGRESS_REPORT_SEC ? `${PROGRESS_REPORT_SEC}초마다` : "끔"})` : ""}\n` +
+          `역할별 이름 표시 ${PERSONAS ? `켬 (${PERSONA.owner.name} · ${PERSONA.reviewer.name} · ${PERSONA.arbiter.name})` : "끔"}\n` +
+          `채팅 승인 ${APPROVALS ? `켬 (${APPROVAL_TIMEOUT_SEC}초 안에 응답)` : "끔"}`,
+      },
+      {
+        name: "보안",
+        value: `코드 잠금 ${TOTP_SECRET ? `켬${APPROVAL_TOTP && APPROVALS ? " (승인에도 코드)" : ""}` : "끔"} · 비밀값 가리기 ${onOff(REDACT_SECRETS)} · 샌드박스 ${onOff(SANDBOX)}`,
+      },
+    ],
+    footer: `오너만 파일을 고칠 수 있고, 리뷰어·중재자는 읽기만 해요${s.id ? ` · 세션 ${s.id}` : ""}`,
+  });
 }
 
 /** 봇을 켰을 때 터미널에 보여주는 설정 요약. 비밀값은 넣지 않는다. */
@@ -2714,15 +3074,14 @@ export function settingsSummary() {
   ].join("\n");
 }
 
-/** 지금 켜져 있는 보호 장치와 최근 수상한 일을 점검해서 보여준다 (!security). */
+/** 지금 켜져 있는 보호 장치와 최근 수상한 일을 점검해서 카드로 보여준다 (!보안). */
 export function securityReport(now = Date.now()) {
   const ok = (v, good, bad) => `${v ? "✅" : "⚠️"} ${v ? good : bad}`;
   const tools = splitTools(ALLOWED_TOOLS);
   const anyBash = tools.includes("Bash");
   const hasShell = anyBash || tools.some((t) => t.startsWith("Bash(")) || APPROVALS;
   const loose = isLooseFile(ENV_FILE);
-  const lines = [
-    "🛡️ **보안 점검**",
+  const checks = [
     ok(unlockGate.enabled, `인증 앱 코드 잠금: 켜짐 (풀면 ${UNLOCK_HOURS}시간 유지)`, "인증 앱 코드 잠금: 꺼짐. 디스코드 계정이 도용되면 그 사람이 봇을 쓸 수 있어요. `npm run totp-setup`으로 켜세요."),
     ok(REDACT_SECRETS, "비밀값 가리기: 켜짐", "비밀값 가리기: 꺼짐. 토큰이나 키가 답변에 그대로 올라올 수 있어요."),
     APPROVALS
@@ -2735,7 +3094,7 @@ export function securityReport(now = Date.now()) {
         ? `⚠️ 샌드박스: 꺼짐${process.platform === "win32" ? " (윈도우에서는 쓸 수 없음. WSL2에서 실행하면 쓸 수 있어요)" : ". 셸 명령을 허용했다면 `SANDBOX=true`를 권해요."}`
         : "➖ 샌드박스: 꺼짐 (셸 명령을 허용하지 않아 필요 없음)",
     !fs.existsSync(ENV_FILE)
-      ? "➖ .env 파일: 봇 폴더에 없음 (환경 변수로 설정한 경우)"
+      ? "➖ .env 파일: 없음 (환경 변수로 설정한 경우)"
       : loose === null
         ? "➖ .env 파일 권한: 윈도우에서는 확인하지 않음. 이 PC의 계정을 다른 사람과 같이 쓰지 마세요."
         : ok(!loose, ".env 파일 권한: 나만 읽을 수 있음", ".env 파일 권한: 다른 사용자도 읽을 수 있음. `chmod 600 .env`를 실행하세요."),
@@ -2750,6 +3109,8 @@ export function securityReport(now = Date.now()) {
   } catch {
     /* 로그가 아직 없음 */
   }
+  const fields = [];
+  let suspicious = false;
   if (alerts) {
     const items = [
       [alerts.stranger, "허용되지 않은 사람이 봇에 말을 건 횟수"],
@@ -2758,14 +3119,23 @@ export function securityReport(now = Date.now()) {
       [alerts.approvalFail, "승인 버튼·코드 거부"],
     ];
     const hit = items.filter(([n]) => n > 0);
-    lines.push(
-      hit.length
-        ? `\n**최근 24시간** · ${hit.map(([n, label]) => `${label} ${n}회`).join(" · ")}\n-# 본인이 한 일이 아니라면 \`!lock\`으로 잠그고 디스코드 비밀번호를 바꾸세요. 자세한 기록은 \`audit.log\`에 있어요.`
-        : "\n**최근 24시간** · 수상한 시도 없음",
-    );
+    suspicious = hit.length > 0;
+    fields.push({
+      name: "최근 24시간",
+      value: suspicious
+        ? `${hit.map(([n, label]) => `${label} ${n}회`).join(" · ")}\n` +
+          `본인이 한 일이 아니라면 ${unlockGate.enabled ? "`!잠금`으로 잠그고 " : ""}디스코드 비밀번호를 바꾸세요. 자세한 기록은 \`audit.log\`에 있어요.`
+        : "수상한 시도 없음",
+    });
   }
-  lines.push("-# 이 점검은 봇 설정만 봅니다. PC의 악성코드나 디스코드 계정 자체의 보안은 확인하지 못해요.");
-  return lines.join("\n");
+  const warns = checks.filter((line) => line.startsWith("⚠️")).length;
+  return new Card({
+    title: "🛡️ 보안 점검",
+    tone: warns || suspicious ? "warn" : "ok",
+    body: checks.join("\n"),
+    fields,
+    footer: `${warns ? `확인할 항목 ${warns}개 · ` : "모두 정상 · "}이 점검은 봇 설정만 봅니다. PC의 악성코드나 디스코드 계정 자체의 보안은 확인하지 못해요.`,
+  });
 }
 
 /**
@@ -2785,9 +3155,13 @@ export async function handleMessage(msg) {
       (attachments.length ? ` 첨부=${attachments.length}` : ""),
   );
 
-  if (text === "!help" || text === "!도움말") return msg.reply(HELP_TEXT);
+  if (text === "!help" || text === "!도움말") return msg.reply(HELP_CARD);
 
   // ── 인증 앱 코드 잠금 ──
+  if (!unlockGate.enabled && (text === "!lock" || text === "!unlock" || text.startsWith("!unlock "))) {
+    // 잠금을 쓰지 않는데 잠금 명령이 오면, Claude에게 작업으로 넘기지 않고 켜는 법을 알려준다
+    return msg.reply("인증 앱 코드 잠금을 쓰고 있지 않아요. 켜려면 봇 폴더에서 `npm run totp-setup`을 실행한 뒤 봇을 다시 켜세요.");
+  }
   if (unlockGate.enabled) {
     if (text === "!lock") {
       unlockGate.lockAll(); // 계정 도용이 의심될 때 바로 쓰는 명령이라, 허용된 모든 사용자를 잠근다
@@ -2800,7 +3174,7 @@ export async function handleMessage(msg) {
       setSchedulesPaused(true, msg.authorId); // 예약 작업도 다시 풀 때까지 멈춘다
       log.info(`잠금: user=${msg.authorId} (하던 작업 ${stopped}개 중단, 예약 작업 멈춤)`);
       return msg.reply(
-        `🔒 잠갔어요.${stopped ? ` 하던 작업 ${stopped}개도 멈췄어요.` : ""} 예약 작업도 다시 풀 때까지 실행하지 않아요. 다시 쓰려면 \`!unlock 인증앱코드\`를 보내세요.`,
+        `🔒 잠갔어요.${stopped ? ` 하던 작업 ${stopped}개도 멈췄어요.` : ""} 예약 작업도 다시 풀 때까지 실행하지 않아요. 다시 쓰려면 \`!잠금해제 인증앱코드\`를 보내세요.`,
       );
     }
     if (text === "!unlock" || text.startsWith("!unlock ")) {
@@ -2813,9 +3187,9 @@ export async function handleMessage(msg) {
         const wasPaused = schedulesPaused;
         setSchedulesPaused(false, msg.authorId);
         return msg.reply(
-          `🔓 ${UNLOCK_HOURS}시간 동안 풀었어요. 다 쓰면 \`!lock\`으로 바로 잠글 수 있어요.` +
+          `🔓 ${UNLOCK_HOURS}시간 동안 풀었어요. 다 쓰면 \`!잠금\`으로 바로 잠글 수 있어요.` +
             (wasPaused && schedules.length
-              ? `\n-# 멈춰 있던 예약 작업 ${schedules.length}개가 다시 실행돼요. 본인이 만든 것이 맞는지 \`!schedule list\`로 확인하세요.`
+              ? `\n-# 멈춰 있던 예약 작업 ${schedules.length}개가 다시 실행돼요. 본인이 만든 것이 맞는지 \`!예약 목록\`으로 확인하세요.`
               : ""),
         );
       }
@@ -2824,11 +3198,11 @@ export async function handleMessage(msg) {
         return msg.reply(`⛔ 코드를 여러 번 틀려서 ${Math.ceil(r.retryMs / 60000)}분 뒤에 다시 시도할 수 있어요. 직접 시도한 게 아니라면 디스코드 계정이 털린 것일 수 있으니 비밀번호를 바꾸세요.`);
       }
       if (r.reason === "reused") return msg.reply("이미 쓴 코드예요. 인증 앱에 새 코드가 나오면 그걸로 다시 보내세요.");
-      return msg.reply("코드가 맞지 않아요. 인증 앱의 6자리 코드를 `!unlock 123456`처럼 보내세요.");
+      return msg.reply("코드가 맞지 않아요. 인증 앱의 6자리 코드를 `!잠금해제 123456`처럼 보내세요.");
     }
     if (!unlockGate.isUnlocked(msg.authorId)) {
       log.warn(`잠긴 상태에서 요청 거부: user=${msg.authorId} channel=${cid}`);
-      return msg.reply("🔒 봇이 잠겨 있어요. 인증 앱의 6자리 코드를 `!unlock 123456`처럼 보내서 풀어 주세요.");
+      return msg.reply("🔒 봇이 잠겨 있어요. 인증 앱의 6자리 코드를 `!잠금해제 123456`처럼 보내서 풀어 주세요.");
     }
   }
 
@@ -2841,20 +3215,16 @@ export async function handleMessage(msg) {
     saveJson(SESSIONS_FILE, sessions);
     return msg.reply(
       keep
-        ? "🔄 세션을 초기화했어요. 아직 결정하지 않은 중재 내용은 남겨 두었고, 다음 요청 때 오너에게 전달돼요. 그것까지 버리려면 `!reset all`을 보내세요."
-        : "🔄 세션을 초기화했어요.",
+        ? "🔄 대화를 초기화했어요. 아직 결정하지 않은 중재 내용은 남겨 두었고, 다음 요청 때 오너에게 전달돼요. 그것까지 버리려면 `!초기화 전체`를 보내세요."
+        : "🔄 대화를 초기화했어요. 다음 요청은 새 대화로 시작돼요.",
     );
   }
   if (text === "!cancel") {
-    const child = running.get(cid);
-    if (!child) return msg.reply("실행 중인 작업이 없어요.");
-    cancelled.add(cid);
-    await stopProc(child);
-    return msg.reply("🛑 작업을 중단했어요.");
+    return msg.reply((await cancelRun(cid)) ? "🛑 작업을 중단했어요." : "실행 중인 작업이 없어요.");
   }
   if (text === "!usage") return msg.reply(usageReport());
   if (text === "!context") return msg.reply(contextReport(cid));
-  if (text === "!status") return msg.reply(statusText(cid));
+  if (text === "!status") return msg.reply(statusReport(cid));
   if (text === "!system") return msg.reply(await systemReport());
   if (text === "!security") return msg.reply(securityReport());
   if (text === "!hosts" || text === "!host" || text.startsWith("!host ")) {
@@ -2894,8 +3264,9 @@ export async function handleMessage(msg) {
   // ping이 참이면, 역할 이름으로 올릴 때 마지막 조각에서 요청한 사람을 불러 알림이 가게 한다
   // (봇 이름으로 올릴 때는 답장 형태라 원래 알림이 간다).
   let post = async (out, who, { ping = false } = {}) => {
-    // 조각으로 나누기 전에 가린다 (토큰·개인 키가 조각 경계에 걸리면 못 잡으므로)
-    const parts = chunk(R(out));
+    // 조각으로 나누기 전에 가린다 (토큰·개인 키가 조각 경계에 걸리면 못 잡으므로). 카드는 나누지 않고 한 장으로 올린다
+    const safe = R(out);
+    const parts = isCard(safe) ? [safe] : chunk(safe);
     for (let i = 0; i < parts.length; i++) {
       const mention = ping && i === parts.length - 1 ? msg.authorId : null;
       if (PERSONAS && who && msg.sendAs && (await msg.sendAs(who, parts[i], mention))) {
@@ -3015,7 +3386,8 @@ async function runScheduledLocked(s, cid, send, typing, status, mine, sendAs) {
     const post = async (text, who) => {
       stopTyping.pause?.(); // 보내는 동안에는 표시를 갱신하지 않음
       try {
-        const parts = chunk(R(text)); // 나누기 전에 가린다
+        const safe = R(text); // 나누기 전에 가린다 (카드는 나누지 않는다)
+        const parts = isCard(safe) ? [safe] : chunk(safe);
         for (let i = 0; i < parts.length; i++) {
           if (!(PERSONAS && who && sendAs && (await sendAs(who, parts[i])))) await send(parts[i]);
           if (i < parts.length - 1) await stopTyping.now?.(); // 다음 조각이 남아 있으면 표시 유지
@@ -3059,7 +3431,7 @@ async function start() {
   const {
     Client, GatewayIntentBits, Partials, Events, ChannelType,
     ActionRowBuilder, ButtonBuilder, ButtonStyle, ComponentType, MessageFlags,
-    ModalBuilder, TextInputBuilder, TextInputStyle,
+    ModalBuilder, TextInputBuilder, TextInputStyle, PermissionFlagsBits, ActivityType,
   } = await import("discord.js");
 
   const client = new Client({
@@ -3073,6 +3445,7 @@ async function start() {
     // Claude의 답장에 @everyone 같은 글자가 있어도 실제 멘션이 되지 않게 함
     allowedMentions: { parse: [], repliedUser: true },
   });
+  let closing = false; // 끄는 중 (종료 신호를 받은 뒤)
 
   /**
    * 채널에 '○○ 님이 입력하고 있어요' 표시를 켠다. 돌려주는 함수를 부르면 멈춘다.
@@ -3114,10 +3487,54 @@ async function start() {
     return stop;
   };
 
-  /** 진행 상황 메시지를 올린다. 돌려주는 것으로 고치거나 지운다. */
-  const sendStatus = async (channel, text) => {
-    const m = await channel.send(R(text));
-    return { edit: (t) => m.edit(R(t)), remove: () => m.delete() };
+  /**
+   * 이 채널에 카드(임베드)를 올릴 수 있는지.
+   * 서버 채널에서 봇에 '링크 첨부' 권한이 없으면 카드가 보이지 않으므로, 그런 곳에서는 같은 내용을 글로 올린다.
+   */
+  const canEmbed = (channel) => {
+    try {
+      if (!channel?.guild) return true; // DM
+      return channel.permissionsFor(client.user)?.has(PermissionFlagsBits.EmbedLinks) ?? true;
+    } catch {
+      return true;
+    }
+  };
+
+  // 카드를 받아 주지 않을 때 디스코드가 돌려주는 오류: 빈 메시지(카드가 떨어져 나감), 권한 없음, 형식 오류
+  const CARD_REFUSED = new Set([50006, 50013, 50035]);
+  /**
+   * 글이나 카드를 올린다. deliver(payload)가 실제로 보내는 함수다.
+   * 비밀값을 가린 뒤 보내고, 카드를 쓸 수 없으면(권한이 없거나 디스코드가 거절) 같은 내용을 글로 올린다.
+   * mention(사용자 ID)이 있으면 마지막 조각에서 그 사람을 부른다.
+   */
+  const sendOut = async (deliver, out, { embed = true, mention = null } = {}) => {
+    const safe = R(out);
+    if (!isCard(safe)) return deliver(toDiscord(safe, { mention }));
+    if (embed) {
+      try {
+        return await deliver(toDiscord(safe, { mention }));
+      } catch (e) {
+        if (!CARD_REFUSED.has(e?.code)) throw e;
+        log.warn(`카드로 올리지 못해 글로 올립니다 (${e.code}): ${e.message}`);
+      }
+    }
+    const parts = chunk(String(safe));
+    let last;
+    for (let i = 0; i < parts.length; i++) {
+      last = await deliver(toDiscord(parts[i], { mention: i === parts.length - 1 ? mention : null }));
+    }
+    return last;
+  };
+
+  /** 진행 상황 메시지(상태 카드)를 올린다. 돌려주는 것으로 고치거나 지운다. */
+  const sendStatus = async (channel, view) => {
+    const embed = canEmbed(channel);
+    const m = await sendOut((p) => channel.send(p), view, { embed });
+    return {
+      // 글과 카드를 오가며 고쳐도 앞의 것이 남지 않게, 고칠 때는 카드와 버튼을 먼저 비운다
+      edit: (v) => sendOut((p) => m.edit({ embeds: [], components: [], ...p }), v, { embed }),
+      remove: () => m.delete(),
+    };
   };
 
   /**
@@ -3242,20 +3659,21 @@ async function start() {
     return hook;
   };
   /** 역할(owner·reviewer·arbiter)의 이름으로 글을 올린다. 올렸으면 true, 못 올렸으면 false. */
-  const sendAs = async (channel, who, text, mention = null) => {
+  const sendAs = async (channel, who, out, mention = null) => {
     const persona = PERSONA[who];
     if (!PERSONAS || !persona) return false;
     const hook = await hookFor(channel);
     if (!hook) return false;
     try {
-      await hook.send({
-        // mention이 있으면 요청한 사람만 불러서 알림이 가게 한다 (그 밖의 멘션은 모두 막음)
-        content: mention ? `${R(text)}\n-# <@${mention}>` : R(text),
+      const base = {
         username: persona.name,
         ...(persona.avatar ? { avatarURL: persona.avatar } : {}),
+        // mention이 있으면 요청한 사람만 불러서 알림이 가게 한다 (그 밖의 멘션은 모두 막음)
         allowedMentions: mention ? { parse: [], users: [String(mention)] } : { parse: [] },
         ...(channel.isThread?.() ? { threadId: channel.id } : {}),
-      });
+      };
+      // 웹훅으로 올리는 글에는 버튼을 달지 않는다 (빈 버튼 줄도 보내지 않음)
+      await sendOut(({ components, ...p }) => hook.send({ ...base, ...p }), out, { mention });
       return true;
     } catch (e) {
       // 웹훅이 지워졌을 수 있으니 다음에 다시 찾게 하고, 이번 글은 봇 이름으로 올린다
@@ -3273,6 +3691,12 @@ async function start() {
     );
     log.info(`스케줄러 시작 (${TIMEZONE})`);
     console.log(settingsSummary());
+    // 봇 이름 아래에 사용법 한 줄을 보여준다 (못 해도 동작에는 영향 없음)
+    try {
+      c.user.setPresence({ status: "online", activities: [{ name: "도움말", type: ActivityType.Custom, state: "메시지를 보내면 일을 시작해요 · /도움말" }] });
+    } catch (e) {
+      log.warn(`봇 상태 글을 올리지 못했어요: ${e?.message}`);
+    }
     // 슬래시(/) 명령어 등록. 모든 서버와 DM에서 보인다 (바뀐 내용이 디스코드에 보이기까지 조금 걸릴 수 있음).
     c.application.commands
       .set(slashCommands())
@@ -3280,10 +3704,17 @@ async function start() {
       .catch((e) => log.warn(`슬래시 명령어를 등록하지 못했어요 (느낌표 명령어는 그대로 됩니다): ${e.message}`));
     setInterval(() => {
       const batch = Symbol("batch"); // 같은 시각에 걸린 예약들은 한 묶음으로 차례로 실행
-      for (const s of dueSchedules()) {
+      let due = [];
+      try {
+        due = dueSchedules();
+      } catch (e) {
+        // 예약 파일을 저장하지 못한 경우 등. 여기서 오류가 새면 봇 전체가 꺼지므로 기록만 하고 다음 차례에 다시 본다.
+        log.error("예약 확인 중 오류", e);
+      }
+      for (const s of due) {
         (async () => {
           const channel = await client.channels.fetch(String(s.channel_id));
-          await runScheduled(s, (t) => channel.send(R(t)), () => startTyping(channel), {
+          await runScheduled(s, (t) => sendOut((p) => channel.send(p), t, { embed: canEmbed(channel) }), () => startTyping(channel), {
             status: (t) => sendStatus(channel, t),
             sendAs: (who, t) => sendAs(channel, who, t),
             batch,
@@ -3295,6 +3726,7 @@ async function start() {
 
   client.on(Events.MessageCreate, async (message) => {
     try {
+      if (closing) return; // 끄는 중에는 새 요청을 받지 않는다
       // 봇과 웹훅이 올린 글은 명령으로 받지 않는다 (역할 이름으로 올린 글 포함)
       if (message.author.bot || message.webhookId) return;
 
@@ -3316,8 +3748,8 @@ async function start() {
           contentType: a.contentType,
           download: () => downloadAttachment(a.url),
         })),
-        reply: (t) => message.reply(R(t)),
-        send: (t) => message.channel.send(R(t)),
+        reply: (t) => sendOut((p) => message.reply(p), t, { embed: canEmbed(message.channel) }),
+        send: (t) => sendOut((p) => message.channel.send(p), t, { embed: canEmbed(message.channel) }),
         // !unlock 코드가 채팅에 남지 않게 (서버 채널에서 '메시지 관리' 권한이 있을 때만 됨)
         deleteSource: () => (message.inGuild() ? message.delete() : Promise.resolve()),
         typing: () => startTyping(message.channel),
@@ -3330,10 +3762,31 @@ async function start() {
     }
   });
 
+  /** 상태 카드의 [중단] 버튼: 누른 채널에서 하던 작업을 멈춘다 (!중단과 같다). */
+  const onStopButton = async (it) => {
+    if (!ALLOWED_USER_IDS.has(it.user.id)) {
+      log.warn(`중단 버튼 거부: user=${it.user.id} channel=${it.channelId}`);
+      return it.reply({ content: "이 버튼은 봇 사용이 허용된 사람만 누를 수 있어요.", flags: MessageFlags.Ephemeral });
+    }
+    if (unlockGate.enabled && !unlockGate.isUnlocked(it.user.id)) {
+      log.warn(`중단 버튼 거부(잠김): user=${it.user.id} channel=${it.channelId}`);
+      return it.reply({ content: "봇이 잠겨 있어요. `!잠금해제 코드`로 푼 뒤 다시 누르세요.", flags: MessageFlags.Ephemeral });
+    }
+    await it.deferUpdate(); // 눌렀다는 것만 알린다. 상태 카드는 작업이 멈추면서 지워진다
+    log.info(`중단 버튼: user=${it.user.id} channel=${it.channelId}`);
+    if (!(await cancelRun(it.channelId))) {
+      await it.followUp({ content: "이미 끝난 작업이에요.", flags: MessageFlags.Ephemeral }).catch(() => {});
+    }
+  };
+
   // 슬래시(/) 명령: 같은 뜻의 느낌표 명령으로 바꿔서 메시지와 똑같이 처리한다
   client.on(Events.InteractionCreate, async (it) => {
+    if (it.isButton() && it.customId === STOP_BUTTON_ID) {
+      return onStopButton(it).catch((e) => log.error("중단 버튼 처리 중 오류", e));
+    }
     if (!it.isChatInputCommand()) return;
     try {
+      if (closing) return await it.reply({ content: "봇을 끄는 중이에요. 다시 켜진 뒤에 보내 주세요.", flags: MessageFlags.Ephemeral });
       if (!ALLOWED_USER_IDS.has(it.user.id)) {
         log.warn(`거부(슬래시): user=${it.user.id} channel=${it.channelId}`);
         return await it.reply({ content: "이 봇을 쓸 권한이 없어요.", flags: MessageFlags.Ephemeral });
@@ -3346,22 +3799,23 @@ async function start() {
       const isTask = it.commandName === "작업" || it.commandName === "검토";
       await it.deferReply(secret ? { flags: MessageFlags.Ephemeral } : {});
       const channel = it.channel ?? (await client.channels.fetch(it.channelId).catch(() => null));
+      const embed = channel ? canEmbed(channel) : true;
       // 슬래시 명령의 답장 창구는 15분만 쓸 수 있다. 오래 걸리는 작업은 먼저 받았다고 답하고, 결과는 채널에 올린다.
       const started = Date.now();
       let first = true;
       if (isTask) {
         first = false;
-        await it.editReply(R(`📝 **${it.commandName === "검토" ? "검토 요청" : "요청"}** ${clip(String(opt("내용")), 1800)}`));
+        const what = it.commandName === "검토" ? "🔍 검토 요청" : "📝 요청";
+        await it.editReply(R(`**${what}**\n>>> ${clip(String(opt("내용")), 1800)}`));
       }
       const out = async (t) => {
-        const content = R(t);
         if (first && Date.now() - started < 14 * 60_000) {
           first = false;
-          return it.editReply(content);
+          return sendOut((p) => it.editReply(p), t); // 슬래시 답장에는 권한과 상관없이 카드를 쓸 수 있다
         }
         first = false;
-        if (secret) return it.followUp({ content, flags: MessageFlags.Ephemeral });
-        return channel ? channel.send(content) : it.followUp(content);
+        if (secret) return sendOut((p) => it.followUp({ ...p, flags: MessageFlags.Ephemeral }), t);
+        return channel ? sendOut((p) => channel.send(p), t, { embed }) : sendOut((p) => it.followUp(p), t);
       };
       await handleMessage({
         text,
@@ -3383,17 +3837,145 @@ async function start() {
       if (first) await it.editReply("✅").catch(() => {});
     } catch (e) {
       log.error("슬래시 명령 처리 중 오류", e);
+      // 답을 못 한 채로 두면 디스코드에 '생각 중…'이 계속 남는다
+      const fail = { content: "❌ 명령을 처리하지 못했어요. 잠시 뒤 다시 해 보세요." };
+      await (it.deferred || it.replied ? it.editReply(fail) : it.reply({ ...fail, flags: MessageFlags.Ephemeral })).catch(() => {});
     }
   });
 
+  // 끄라는 신호(Ctrl+C, 창 닫기, systemd나 작업 관리자의 종료)를 받으면 하던 Claude 작업을 먼저 멈추고 끈다.
+  // 리눅스·macOS에서는 Claude를 별도 프로세스 그룹으로 띄우므로, 그냥 꺼지면 하던 작업이 뒤에 남아 계속 돈다.
+  const shutdown = async (sig) => {
+    if (closing) return;
+    closing = true;
+    setTimeout(() => process.exit(0), 10_000).unref(); // 어떤 경우에도 10초 안에는 끈다
+    log.info(`종료 신호(${sig}): ${running.size ? `하던 작업 ${running.size}개를 멈추고 ` : ""}봇을 끕니다.`);
+    try {
+      const stopped = await stopAllRuns();
+      // 멈춘 작업이 상태 카드를 지우고 '중단됨'을 올릴 시간을 잠깐 준다
+      if (stopped) {
+        const until = Date.now() + 3000;
+        while (Date.now() < until && [...locks.values()].some((m) => m.locked)) await sleep(100);
+      }
+      await client.destroy();
+    } catch (e) {
+      log.error("종료 처리 중 오류", e);
+    }
+    process.exit(0);
+  };
+  for (const sig of shutdownSignals()) process.on(sig, () => shutdown(sig));
+  writePidFile();
+
   client.on(Events.Error, (e) => log.error("디스코드 연결 오류", e));
+  // PC를 켜자마자 자동으로 켜지면 인터넷이 아직 안 잡혀 있을 수 있다. 꺼지지 말고 잡힐 때까지 기다린다.
+  await waitForDiscord({ stop: () => closing });
+  if (closing) return;
   await client.login(TOKEN);
 }
 
-// 직접 실행했을 때만 디스코드에 접속 (시험에서 import할 때는 접속하지 않음)
-if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
+/**
+ * 관리 도구(manage.bat, manage.sh)가 "이 폴더의 봇"을 알아보도록 프로세스 번호를 봇 폴더의 bot.pid에 적어 둔다.
+ * 봇 폴더에서 `node bot.js`로 켜면 명령줄만으로는 어느 폴더의 봇인지 알 수 없기 때문이다. 끝날 때 지운다.
+ */
+export function writePidFile(file = path.join(BOT_DIR, "bot.pid")) {
+  try {
+    fs.writeFileSync(file, `${process.pid}\n`);
+    process.on("exit", () => {
+      try {
+        if (fs.readFileSync(file, "utf8").trim() === String(process.pid)) fs.rmSync(file, { force: true });
+      } catch {
+        /* 이미 없음 */
+      }
+    });
+    return true;
+  } catch {
+    return false; // 봇 폴더에 쓸 수 없으면 없이 돈다
+  }
+}
+
+/**
+ * 봇을 끄라는 뜻으로 받아들일 신호들.
+ * SIGINT: Ctrl+C, SIGTERM: systemd·kill의 종료, SIGHUP: 터미널·창을 닫음, SIGBREAK: 윈도우의 Ctrl+Break.
+ * nohup처럼 "이 신호는 무시하고 계속 돌아라"로 켠 경우에는 그 뜻을 따른다.
+ * 무시 여부는 리눅스에서만 알 수 있어서, 다른 유닉스(macOS 등)에서는 SIGHUP을 건드리지 않는다.
+ */
+export function shutdownSignals(ignored = IS_WIN ? new Set() : ignoredSignals()) {
+  return ["SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"].filter((s) => (ignored ? !ignored.has(s) : s !== "SIGHUP"));
+}
+
+/** 켤 때부터 무시하게 돼 있던 신호들 (리눅스: /proc에서 읽음). 알 수 없으면 null. */
+export function ignoredSignals(statusFile = "/proc/self/status") {
+  try {
+    const m = fs.readFileSync(statusFile, "utf8").match(/^SigIgn:\s*([0-9a-f]+)/im);
+    if (!m) return null;
+    const mask = BigInt(`0x${m[1]}`);
+    return new Set(Object.entries(os.constants.signals).filter(([, n]) => (mask >> BigInt(n - 1)) & 1n).map(([name]) => name));
+  } catch {
+    return null;
+  }
+}
+
+/** 디스코드에 닿는지 본다 (토큰 없이 누구나 볼 수 있는 주소). 응답이 오기만 하면 인터넷은 되는 것이다. */
+async function probeDiscord() {
+  await fetch("https://discord.com/api/v10/gateway", { signal: AbortSignal.timeout(10_000) });
+}
+
+/**
+ * 디스코드에 닿을 때까지 기다린다 (5초, 10초, 20초… 최대 1분 간격으로 다시 시도).
+ * 돌려주는 값: 다시 시도한 횟수. stop()이 true를 돌려주면(끄는 중) 그만둔다.
+ */
+export async function waitForDiscord({ probe = probeDiscord, pause = sleep, stop = () => false } = {}) {
+  let tries = 0;
+  for (let wait = 5; !stop(); wait = Math.min(wait * 2, 60)) {
+    try {
+      await probe();
+      if (tries) log.info("디스코드에 연결됐습니다.");
+      return tries;
+    } catch (e) {
+      tries++;
+      const why = e?.cause?.code || e?.code || e?.name || "알 수 없는 오류";
+      log.warn(`디스코드에 연결하지 못했습니다 (${why}). 인터넷 연결을 확인하세요. ${wait}초 뒤 다시 시도합니다.`);
+      await pause(wait * 1000);
+    }
+  }
+  return tries;
+}
+
+/** 켜다가 난 오류가 흔한 원인이면 무엇을 하면 되는지 알려준다. 모르는 오류면 "". */
+export function startHint(e) {
+  const text = `${e?.code ?? ""} ${e?.status ?? ""} ${e?.message ?? ""}`;
+  if (/Cannot find (package|module) '?discord\.js/i.test(text)) return "필요한 패키지가 설치돼 있지 않습니다. 봇 폴더에서 npm install 을 한 뒤 다시 켜세요.";
+  if (/TokenInvalid|invalid token|\b401\b/i.test(text)) {
+    return "디스코드가 봇 토큰을 거부했습니다. 개발자 포털(Bot → Reset Token)에서 토큰을 새로 받아, 봇 폴더에서 npm run setup 으로 다시 넣으세요.";
+  }
+  if (/DisallowedIntents|disallowed intents|\b4014\b/i.test(text)) {
+    return "Message Content Intent가 꺼져 있습니다. 개발자 포털 → Bot → Privileged Gateway Intents에서 Message Content Intent를 켠 뒤 다시 켜세요.";
+  }
+  return "";
+}
+
+/**
+ * 이 파일을 직접 실행했는지 (시험에서 import할 때는 아니다).
+ * pm2는 자기 실행기에서 이 파일을 불러오므로(pm_exec_path), 그것도 직접 실행으로 본다.
+ * 그렇게 하지 않으면 `pm2 start bot.js`가 아무 말 없이 바로 끝난다.
+ */
+function isMainModule() {
+  for (const entry of [process.argv[1], process.env.pm_exec_path]) {
+    if (!entry) continue;
+    try {
+      if (import.meta.url === pathToFileURL(fs.realpathSync(entry)).href) return true;
+    } catch {
+      /* 없는 경로 */
+    }
+  }
+  return false;
+}
+
+// 직접 실행했을 때만 디스코드에 접속
+if (isMainModule()) {
   start().catch((e) => {
-    log.error("시작 실패", e);
+    const hint = startHint(e);
+    log.error(hint ? `시작 실패: ${hint}` : "시작 실패", e);
     process.exit(1);
   });
 }

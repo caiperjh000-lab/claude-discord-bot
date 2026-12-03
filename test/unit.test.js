@@ -50,7 +50,7 @@ test("시간대 계산", () => {
 test("예약 등록·발동·삭제", () => {
   const cid = "123456789012345678901"; // 숫자로 바꾸면 깨지는 길이의 ID
   assert.match(bot.handleScheduleCmd(cid, "1", "평일 09:00 점검해"), /예약했어요/);
-  assert.match(bot.handleScheduleCmd(cid, "1", "list"), /평일 09:00/);
+  assert.match(String(bot.handleScheduleCmd(cid, "1", "list")), /평일 09:00/);
   assert.equal(bot.handleScheduleCmd("999", "1", "list"), "예약된 작업이 없어요.");
   // 화요일 09:00 서울 = 00:00 UTC
   const at = new Date("2026-11-24T00:00:10Z");
@@ -158,7 +158,8 @@ test("승인 요청 문구", () => {
 
 test("진행 상황 메시지는 하나만 올리고 고친다", async () => {
   const ev = [];
-  const ui = { status: async (t) => (ev.push(["status", t]), { edit: async (x) => ev.push(["edit", x]), remove: async () => ev.push(["remove"]) }) };
+  // 상태는 카드로 온다. 카드를 쓸 수 없는 곳에 올리는 글(String)로 확인한다
+  const ui = { status: async (t) => (ev.push(["status", String(t)]), { edit: async (x) => ev.push(["edit", String(x)]), remove: async () => ev.push(["remove"]) }) };
   const p = bot.makeProgress(ui, { interval: 30 });
   p.step("하나");
   await new Promise((r) => setTimeout(r, 15));
@@ -256,7 +257,7 @@ test("리뷰어·중재자가 일하는 동안의 상태 표시와 첫 마디", 
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const ev = [];
   const ui = {
-    status: async (t) => (ev.push(["status", t]), { edit: async () => {}, remove: async () => ev.push(["remove"]) }),
+    status: async (t) => (ev.push(["status", String(t)]), { edit: async () => {}, remove: async () => ev.push(["remove"]) }),
     intro: async (t, who) => ev.push(["intro", t, who]),
   };
   const p = bot.makeProgress(ui, { interval: 10, reportEvery: 0, who: "reviewer" });
@@ -267,14 +268,14 @@ test("리뷰어·중재자가 일하는 동안의 상태 표시와 첫 마디", 
   assert.deepEqual(ev[0], ["intro", "실제 파일로 확인하겠습니다.", "reviewer"], "첫 마디가 상태 메시지보다 먼저, 누구의 말인지와 함께");
   assert.match(ev[1][1], /리뷰어 검토 중/);
   const ev2 = [];
-  const q = bot.makeProgress({ status: async (t) => (ev2.push(t), { edit: async () => {}, remove: async () => {} }) }, { interval: 10, reportEvery: 0, who: "arbiter" });
+  const q = bot.makeProgress({ status: async (t) => (ev2.push(String(t)), { edit: async () => {}, remove: async () => {} }) }, { interval: 10, reportEvery: 0, who: "arbiter" });
   q.intro("첫 마디 수단이 없으면 조용히 넘어감");
   q.step("읽기: b.js");
   await wait(40);
   await q.done();
   assert.match(ev2[0], /중재자 확인 중/);
   const ev3 = [];
-  const o = bot.makeProgress({ status: async (t) => (ev3.push(t), { edit: async () => {}, remove: async () => {} }) }, { interval: 10, reportEvery: 0 });
+  const o = bot.makeProgress({ status: async (t) => (ev3.push(String(t)), { edit: async () => {}, remove: async () => {} }) }, { interval: 10, reportEvery: 0 });
   o.step("읽기: c.js");
   await wait(40);
   await o.done();

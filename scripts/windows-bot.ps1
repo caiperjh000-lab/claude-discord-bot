@@ -18,7 +18,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$BotDir = Split-Path -Parent $PSScriptRoot
+$BotDir = [System.IO.Path]::GetDirectoryName($PSScriptRoot)
 $BotJs = Join-Path $BotDir 'bot.js'
 $LogDir = Join-Path $BotDir 'logs'
 $OutLog = Join-Path $LogDir 'bot.log'
@@ -30,31 +30,49 @@ function Get-NodeExe {
   $cmd = Get-Command node.exe -ErrorAction SilentlyContinue
   if ($cmd) { return $cmd.Source }
   $fallback = Join-Path $env:ProgramFiles 'nodejs\node.exe'
-  if (Test-Path $fallback) { return $fallback }
+  if (Test-Path -LiteralPath $fallback) { return $fallback }
   throw 'Node.js(node.exe)를 찾을 수 없습니다. Node.js를 설치한 뒤 다시 하세요.'
 }
 
 # 이 폴더의 봇(node bot.js)이 돌고 있는 프로세스를 찾는다.
-# 창으로 켠 봇(npm start)은 명령줄이 'node bot.js'라 폴더를 알 수 없으므로, 그런 것도 함께 찾는다.
+# 봇 폴더에서 'node bot.js'(npm start)로 켠 봇은 명령줄에 폴더가 없다. 봇이 켜질 때 적어 두는 번호(bot.pid)로 알아본다.
+# 번호가 맞을 때만 이 봇으로 친다: 이름이 같은 다른 프로그램의 bot.js를 이 봇으로 잘못 알고 끄지 않게.
 function Get-BotProcess {
   $escaped = [regex]::Escape($BotJs)
+  $known = ''
+  $pidFile = Join-Path $BotDir 'bot.pid'
+  if (Test-Path -LiteralPath $pidFile) { $known = "$(Get-Content -LiteralPath $pidFile -TotalCount 1)".Trim() }
   Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object {
     $cl = $_.CommandLine
-    $cl -and ($cl -match $escaped -or $cl -match '(^|[\s"])bot\.js"?\s*$')
+    $cl -and ($cl -match $escaped -or ($known -and "$($_.ProcessId)" -eq $known -and $cl -match '(^|[\s"])bot\.js"?\s*$'))
   }
 }
 
-function Get-BotTask {
+# 자동 시작 등록을 찾는다. 등록은 PC에 하나뿐이라, 다른 폴더의 봇이 등록한 것이면 내 것으로 치지 않는다.
+function Get-AnyBotTask {
   Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+}
+
+function Test-MyTask($Task) {
+  foreach ($a in @($Task.Actions)) {
+    if ($a.Arguments -and $a.Arguments.IndexOf($Self, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+  }
+  return $false
+}
+
+function Get-BotTask {
+  $task = Get-AnyBotTask
+  if ($task -and (Test-MyTask $task)) { return $task }
+  return $null
 }
 
 function Test-EnvReady {
   $envFile = Join-Path $BotDir '.env'
-  if (-not (Test-Path $envFile)) {
+  if (-not (Test-Path -LiteralPath $envFile)) {
     Write-Host '.env가 없습니다. 먼저 봇 폴더에서 npm run setup 으로 설정하세요.' -ForegroundColor Yellow
     return $false
   }
-  if (-not (Test-Path (Join-Path $BotDir 'node_modules\discord.js'))) {
+  if (-not (Test-Path -LiteralPath (Join-Path $BotDir 'node_modules\discord.js'))) {
     Write-Host '패키지가 설치돼 있지 않습니다. 먼저 봇 폴더에서 npm install 을 하세요.' -ForegroundColor Yellow
     return $false
   }
@@ -74,11 +92,13 @@ function Write-BotState {
       Write-Host '⚠ 봇이 두 개 이상 켜져 있습니다. 같은 메시지에 두 번 답할 수 있으니 stop 후 다시 켜세요.' -ForegroundColor Red
     }
   }
-  $task = Get-BotTask
-  if ($task) {
+  $task = Get-AnyBotTask
+  if (-not $task) {
+    Write-Host '자동 시작: 등록 안 됨'
+  } elseif (Test-MyTask $task) {
     Write-Host '자동 시작: 등록됨 (로그인하면 창 없이 켜짐)'
   } else {
-    Write-Host '자동 시작: 등록 안 됨'
+    Write-Host '자동 시작: 다른 폴더의 봇이 등록돼 있음 (이 폴더의 봇은 등록 안 됨)'
   }
 }
 
@@ -86,8 +106,8 @@ function Show-Log([int]$Lines = 30) {
   foreach ($f in @($OutLog, $ErrLog)) {
     Write-Host ''
     Write-Host "── $(Split-Path -Leaf $f) (마지막 $($Lines)줄) ──"
-    if (Test-Path $f) {
-      Get-Content $f -Tail $Lines -Encoding UTF8
+    if (Test-Path -LiteralPath $f) {
+      Get-Content -LiteralPath $f -Tail $Lines -Encoding UTF8
     } else {
       Write-Host '(아직 없음)'
     }
@@ -97,14 +117,9 @@ function Show-Log([int]$Lines = 30) {
 # 작업 스케줄러가 부르는 본체: 로그를 남기며 봇을 켜고, 봇이 끝날 때까지 기다린다.
 function Invoke-Run {
   if (@(Get-BotProcess).Count -gt 0) { return }  # 이미 켜져 있으면 하나 더 켜지 않음
-  New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
-  foreach ($f in @($OutLog, $ErrLog)) {
-    if (Test-Path $f) { Move-Item $f ($f -replace '\.log$', '.prev.log') -Force }
-  }
-  $node = Get-NodeExe
-  $p = Start-Process -FilePath $node -ArgumentList ('"{0}"' -f $BotJs) -WorkingDirectory $BotDir `
-    -RedirectStandardOutput $OutLog -RedirectStandardError $ErrLog -WindowStyle Hidden -PassThru
-  $p.WaitForExit()
+  # 봇을 켜고 로그 파일에 남기는 일은 run-logged.cjs가 한다.
+  # (PowerShell의 Start-Process는 폴더 이름에 [ ] 가 있으면 로그 파일을 만들지 못한다.)
+  & (Get-NodeExe) (Join-Path $BotDir 'scripts\run-logged.cjs')
 }
 
 function Start-Bot {
@@ -124,7 +139,7 @@ function Start-Bot {
   # 디스코드에 접속하는 데 몇 초 걸린다
   for ($i = 0; $i -lt 20; $i++) {
     Start-Sleep -Seconds 1
-    if ((Test-Path $OutLog) -and (Select-String -Path $OutLog -Pattern '로그인:' -Quiet -Encoding UTF8)) { break }
+    if ((Test-Path -LiteralPath $OutLog) -and (Select-String -LiteralPath $OutLog -Pattern '로그인:' -Quiet -Encoding UTF8)) { break }
     if ($i -gt 3 -and @(Get-BotProcess).Count -eq 0) { break }
   }
   if (@(Get-BotProcess).Count -gt 0) {
@@ -157,6 +172,12 @@ function Stop-Bot {
 function Install-BotTask {
   if (-not (Test-EnvReady)) { return }
   $null = Get-NodeExe
+  $old = Get-AnyBotTask
+  if ($old -and -not (Test-MyTask $old)) {
+    # 자동 시작은 한 폴더만 등록된다. 전에 등록한 폴더의 봇은 끄고 이 폴더로 바꾼다.
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    Write-Host '전에 다른 폴더의 봇이 등록돼 있었습니다. 이 폴더의 봇으로 바꿔 등록합니다.' -ForegroundColor Yellow
+  }
   $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
   $arg = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" run' -f $Self
   $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg -WorkingDirectory $BotDir
@@ -198,7 +219,7 @@ function Invoke-Foreground {
     return
   }
   if (-not (Test-EnvReady)) { return }
-  Set-Location $BotDir
+  Set-Location -LiteralPath $BotDir
   & (Get-NodeExe) $BotJs
 }
 
@@ -219,7 +240,7 @@ function Invoke-SelfTest {
     $yes = Read-Host '실제 Claude 시험은 Claude 사용량이 듭니다 (실행 5~8회). 계속할까요? [y/N]'
     if ($null -eq $yes -or $yes.Trim() -notmatch '^[yY]') { return }
   }
-  Push-Location $BotDir
+  Push-Location -LiteralPath $BotDir
   try {
     & (Get-NodeExe) (Join-Path $BotDir 'tools\selftest.mjs') $m
   } finally {

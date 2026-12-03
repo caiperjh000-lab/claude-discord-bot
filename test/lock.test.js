@@ -28,8 +28,8 @@ function fakeMsg(text, authorId = "1") {
       text,
       channelId: "c1",
       authorId,
-      reply: async (t) => replies.push(t),
-      send: async (t) => replies.push(t),
+      reply: async (t) => replies.push(String(t)), // 카드로 오는 답은 글로 바꿔서 확인
+      send: async (t) => replies.push(String(t)),
       typing: () => () => {},
       deleteSource() {
         this.deleted = true;
@@ -69,7 +69,7 @@ test("틀린 코드는 거부, 맞는 코드면 풀리고 !lock 하면 다시 �
 
   const status = fakeMsg("!status");
   await bot.handleMessage(status.msg);
-  assert.match(status.replies[0], /코드 잠금 `on/);
+  assert.match(status.replies[0], /코드 잠금 켬/);
 
   const lock = fakeMsg("!lock");
   await bot.handleMessage(lock.msg);
@@ -84,13 +84,13 @@ test("!security: 잠겨 있으면 보여주지 않고, 풀면 점검 결과를 �
   assert.match(locked.replies[0], /잠겨 있어요/);
   assert.doesNotMatch(locked.replies.join("\n"), /보안 점검/);
 
-  const report = bot.securityReport();
+  const report = String(bot.securityReport());
   assert.match(report, /✅ 인증 앱 코드 잠금: 켜짐/);
   assert.match(report, /✅ 비밀값 가리기: 켜짐/);
   assert.match(report, /✅ 채팅 승인: 꺼짐/);
   assert.match(report, /✅ 허용된 사용자: 1명/);
   assert.match(report, /➖ 샌드박스: 꺼짐 \(셸 명령을 허용하지 않아 필요 없음\)/);
-  assert.match(report, /최근 24시간.*잠긴 상태에서 온 요청 \d+회/, "방금 거부된 요청이 집계됨");
+  assert.match(report, /최근 24시간[^]*잠긴 상태에서 온 요청 \d+회/, "방금 거부된 요청이 집계됨");
   assert.doesNotMatch(report, new RegExp(SECRET), "비밀값은 나오지 않음");
   assert.doesNotMatch(report, /test-token/);
 });
