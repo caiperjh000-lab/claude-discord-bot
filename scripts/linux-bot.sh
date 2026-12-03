@@ -461,6 +461,8 @@ menu() {
 
 # 설치 도우미(linux-setup.sh)가 위의 함수들을 가져다 쓸 때는 여기서 멈춘다
 if [ "${BOT_LIB_ONLY:-}" = 1 ]; then
+  # 가져다 쓰는 쪽(source)에서는 return으로 멈추고, 직접 실행했을 때는 return이 안 되므로 exit로 끝낸다
+  # shellcheck disable=SC2317
   return 0 2>/dev/null || exit 0
 fi
 

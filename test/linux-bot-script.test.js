@@ -53,7 +53,7 @@ test("관리자 권한을 쓰지 않고, 받아 온 글을 실행하지 않고, 
   assert.doesNotMatch(code, /\b(cat|source|grep|sed|awk|head|tail)\b[^\n]*\.env\b/, ".env는 있는지만 확인");
 });
 
-test("설치 스크립트: 정해진 곳에서만 받고, 받기 전에 묻고, 관리자 권한은 git을 설치할 때만 쓴다", () => {
+test("설치 스크립트: 정해진 곳에서만 받고, 받기 전에 묻고, 관리자 권한은 꼭 필요한 배포판 패키지(git, Node.js가 쓰는 라이브러리)를 설치할 때만 쓴다", () => {
   const helperCode = codeOf(helper);
   const installCode = codeOf(installer);
   // 받아 오는 주소는 이 목록에 있는 것뿐이다 (안내 글에 나오는 주소 포함)
@@ -80,10 +80,32 @@ test("설치 스크립트: 정해진 곳에서만 받고, 받기 전에 묻고, 
   assert.doesNotMatch(helperCode, /\beval\b/);
   assert.doesNotMatch(installCode, /\beval\b/);
 
-  assert.doesNotMatch(helperCode, /(^|[;&|(]\s*)sudo\s/m, "설치 도우미는 sudo를 실행하지 않음 (안내 글에만 나옴)");
-  const sudoLines = installCode.split("\n").filter((l) => /(^|[;&|(]\s*|then\s+)sudo\s/.test(l)).map((l) => l.trim());
-  assert.deepEqual(sudoLines, ['if [ -n "$sudo" ]; then sudo sh -c "$cmd"; else sh -c "$cmd"; fi'], "sudo는 git 설치 한 곳에서만");
-  assert.match(installer, /if ! confirm 'git을 설치할까요\?'; then[^]*?\n    fi\n    if \[ -n "\$sudo" \]; then sudo sh -c "\$cmd"/, "git도 물어본 뒤에 설치");
+  // sudo를 실행하는 곳은 파일마다 한 곳뿐이고, 실행할 명령을 보여주고 물어본 뒤에 쓴다 (그 밖에는 안내 글에만 나옴)
+  const sudoLines = (text) => text.split("\n").filter((l) => /(^|[;&|(]\s*|then\s+)sudo\s/.test(l)).map((l) => l.trim());
+  const runAsAdmin = 'if [ -n "$sudo" ]; then sudo sh -c "$cmd"; else sh -c "$cmd"; fi';
+  assert.deepEqual(sudoLines(installCode), [runAsAdmin], "install.sh: sudo는 git 설치 한 곳에서만");
+  assert.match(installer, /say "다음 명령으로 설치합니다: {2}\$\{sudo\}sh -c '\$cmd'"\n[^]*?if ! confirm 'git을 설치할까요\?'; then[^]*?\n    fi\n    if \[ -n "\$sudo" \]; then sudo sh -c "\$cmd"/, "git도 명령을 보여주고 물어본 뒤에 설치");
+  assert.deepEqual(sudoLines(helperCode), [runAsAdmin], "설치 도우미: sudo는 Node.js가 쓰는 라이브러리 설치 한 곳에서만");
+  assert.match(
+    helper,
+    /say " {2}다음 명령으로 설치합니다: {2}\$\{sudo\}sh -c '\$cmd'"\n[^]*?if ! confirm '빠진 라이브러리를 설치할까요\?' Y; then[^]*?\n {2}fi\n {2}if \[ -n "\$sudo" \]; then sudo sh -c "\$cmd"/,
+    "라이브러리도 명령을 보여주고 물어본 뒤에 설치",
+  );
+  // 관리자 권한으로 실행하는 명령은 정해 둔 것뿐이다 (받아 온 글이나 변수로 만든 명령이 아님)
+  const adminCmds = (text) => [...text.matchAll(/^\s*cmd='([^'\n]*)'$/gm)].map((m) => m[1]);
+  assert.deepEqual(adminCmds(helper), ["apt-get update && apt-get install -y libatomic1", "dnf install -y libatomic", "yum install -y libatomic"]);
+  assert.deepEqual(adminCmds(installer), [
+    "apt-get update && apt-get install -y git",
+    "dnf install -y git",
+    "yum install -y git",
+    "pacman -Sy --noconfirm git",
+    "zypper --non-interactive install git",
+    "apk add git",
+  ]);
+  // 켜지지 않는 Node.js는 까닭을 보여준다: 빠진 라이브러리 이름을 알려주고, 모르는 오류는 그대로 보여준다
+  assert.match(helper, /lib=\$\(printf '%s\\n' "\$out" \| sed -n 's\/\.\*error while loading shared libraries: \\\(\[\^:\]\*\\\):\.\*\/\\1\/p' \| head -n 1\)/);
+  assert.match(helper, /err "Node\.js를 켜는 데 필요한 라이브러리\(\$lib\)가 이 컴퓨터에 없습니다\."/);
+  assert.match(helper, /err "Node\.js가 켜지지 않습니다: \$node"\n\s+printf '%s\\n' "\$out" \| head -n 5/);
 
   // 물어볼 수 없으면 아무것도 받지 않는다: 답을 못 받으면 "아니오"
   assert.match(helper, /none\)\n\s+# 물어볼 수 없으면 아무것도 받거나 바꾸지 않는다[^]*?return 1\n\s+;;/);

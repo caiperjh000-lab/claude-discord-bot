@@ -78,7 +78,12 @@ test("윈도우 설치 도우미: 보안 설정을 바꾸지 않고, 정해진 �
   // 받아서 실행하는 곳은 Claude Code 공식 설치 프로그램 한 곳뿐이고, 바로 앞에서 묻는다 ($OneLiner는 화면에 보여주는 글이다)
   const runs = code.split("\n").filter((l) => /\biex\b|Invoke-Expression/i.test(l) && !l.startsWith("$OneLiner = "));
   assert.equal(runs.length, 1, runs.join("\n"));
-  assert.match(code, /Confirm-Ask 'Claude Code를 설치할까요\?' \$true\)\) \{[^]*?return\n\s+\}\n\s+\$command = '[^'\n]*irm https:\/\/claude\.ai\/install\.ps1 \| iex'/);
+  // 그 명령은 따로 띄운 PowerShell의 입력으로 넘긴다. 실행 줄에 "받아서 바로 실행"을 적어 띄우면 백신이 막는 일이 있다.
+  assert.match(
+    code,
+    /Confirm-Ask 'Claude Code를 설치할까요\?' \$true\)\) \{[^]*?return\n\s+\}\n\s+\$command = '[^'\n]*irm https:\/\/claude\.ai\/install\.ps1 \| iex'\n\s+\$command \| & powershell\.exe -NoProfile -Command -\n/,
+  );
+  assert.doesNotMatch(code, /powershell(\.exe)?\b[^\n]*\s-(Command|c|EncodedCommand|e|ec)\s+[^-\s]/i, "명령을 실행 줄에 적어서 PowerShell을 띄우지 않는다");
   // Git과 Node.js는 윈도우의 설치 도구(winget)로, 이름이 정확히 맞는 것만, 물어본 뒤에
   assert.match(code, /& \$winget install --id \$Id --exact --source winget /);
   assert.deepEqual(code.match(/Install-WithWinget '[^']+'/g), ["Install-WithWinget 'Git.Git'", "Install-WithWinget 'OpenJS.NodeJS.LTS'"]);
@@ -234,7 +239,8 @@ test("문서: 적혀 있는 명령어는 봇이 실제로 알아듣는 명령어
 // ── 실제로 돌려 보기 (윈도우) ─────────────────────────
 const isWin = process.platform === "win32";
 const skip = isWin ? false : "윈도우에서만";
-const tmp = isWin ? fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "bot-install-"))) : "";
+// .native: 줄여 쓴 폴더 이름(RUNNER~1 같은 8.3 이름)을 원래 이름으로 푼다. 스크립트가 화면에 보여주는 경로와 견주려면 같아야 한다.
+const tmp = isWin ? fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "bot-install-"))) : "";
 const fakeBin = isWin ? path.join(tmp, "fake-bin") : "";
 if (isWin) {
   fs.mkdirSync(fakeBin);
@@ -494,14 +500,18 @@ test("한 줄 설치(윈도우): 'irm … | iex' 한 줄이 도우미를 받아 
   });
   await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
   const base = `http://127.0.0.1:${server.address().port}`;
+  // 사람이 PowerShell 창에 붙여 넣는 것처럼, 한 줄 명령을 PowerShell의 입력으로 넘긴다. 이어서 한 줄을 더 넘겨 창이 살아 있는지도 본다.
+  // (실행 줄에 'irm … | iex'를 적어서 띄우지 않는다: 백신이 악성 프로그램의 수법으로 잘못 보고 막는 일이 있다)
   const oneLine = (more) =>
     new Promise((done) => {
-      const child = spawn("cmd.exe", ["/d", "/s", "/c", `"chcp 65001 >nul & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm ${base}/install.ps1 | iex""`], {
-        stdio: ["ignore", "pipe", "pipe"],
+      const child = spawn("cmd.exe", ["/d", "/s", "/c", `"chcp 65001 >nul & powershell.exe -NoProfile -Command -"`], {
+        stdio: ["pipe", "pipe", "pipe"],
         windowsVerbatimArguments: true,
         windowsHide: true,
         env: childEnv({ CLAUDE_BOT_RAW: base, CLAUDE_BOT_DIR: dir, CLAUDE_BOT_REPO: up, TEMP: temp, TMP: temp, ...more }),
       });
+      child.stdin.on("error", () => {}); // 먼저 끝나 버려도(입력을 다 읽기 전에) 시험이 죽지 않게
+      child.stdin.end(`irm ${base}/install.ps1 | iex\r\nWrite-Output 'window-still-open'\r\n`);
       let out = "";
       for (const s of [child.stdout, child.stderr]) {
         s.setEncoding("utf8");
@@ -517,12 +527,14 @@ test("한 줄 설치(윈도우): 'irm … | iex' 한 줄이 도우미를 받아 
     assert.match(r.out, /설정\(봇 토큰 등\)은 물음에 답해야 해서 여기서는 할 수 없습니다\./);
     assert.ok(fs.existsSync(path.join(dir, ".git")));
     assert.deepEqual(fs.readdirSync(temp).filter((f) => f.startsWith("claude-discord-bot-setup-")), [], "받아 둔 도우미 파일을 지움");
+    assert.match(r.out, /window-still-open\n$/, "설치가 끝난 뒤에도 붙여 넣은 창은 닫히지 않는다");
 
     // 도우미를 받지 못하면(인터넷 문제 등) 이유를 알려주고 끝난다. 붙여 넣은 창은 닫히지 않는다.
     broken = true;
     const failed = await oneLine();
     assert.match(failed.out, /Install failed: /);
     assert.match(failed.out, /Check your internet connection and run the same line again\./);
+    assert.match(failed.out, /window-still-open\n$/, "실패해도 붙여 넣은 창은 닫히지 않는다");
     assert.deepEqual(fs.readdirSync(temp).filter((f) => f.startsWith("claude-discord-bot-setup-")), []);
   } finally {
     await new Promise((ok) => server.close(ok));

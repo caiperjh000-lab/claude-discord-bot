@@ -169,6 +169,7 @@ jobs:
           out=$(bash < /tmp/repo/install.sh 2>&1); code=$?
           echo "$out"; echo "끝난 값: $code"
           case "$out" in *"Claude Code를 설치하지 못했습니다"*) exit 91 ;; esac
+          case "$out" in *"빠진 라이브러리를 설치할까요? → 예"*) echo "(참고: 이 우분투에는 받아 온 Node.js가 쓰는 라이브러리가 없어서, 도우미가 설치한 뒤 이어 갔다)" ;; esac
           [ "$code" = 3 ] || fail "설정 직전(3)에서 멈춰야 하는데 $code 로 끝남"
           has "git을 설치할까요? → 예 (묻지 않고 진행)"
           has "봇을 내려받습니다: /tmp/repo"

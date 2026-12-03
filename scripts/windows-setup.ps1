@@ -224,9 +224,11 @@ function Step-Claude {
       Write-Host '  직접 설치하려면 https://code.claude.com/docs/ko/setup 의 안내를 따르세요. 설치한 뒤 다시 실행하면 이어서 합니다.'
       return
     }
-    # 설치 프로그램이 이 창의 설정을 바꾸지 않게, 따로 띄운 PowerShell에서 실행한다
+    # 설치 프로그램이 이 창의 설정을 바꾸지 않게, 따로 띄운 PowerShell에서 실행한다.
+    # 명령은 그 PowerShell의 입력으로 넘긴다 (PowerShell 창에 붙여 넣는 것과 같다).
+    # 실행 줄에 "받아서 바로 실행"하는 명령을 적어서 띄우면, 백신이 악성 프로그램의 수법으로 잘못 보고 막는 일이 있다.
     $command = '[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; irm https://claude.ai/install.ps1 | iex'
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command $command
+    $command | & powershell.exe -NoProfile -Command -
     Update-ProcessPath
     $script:Claude = Find-Claude
     if (-not $script:Claude) {

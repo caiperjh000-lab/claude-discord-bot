@@ -8,7 +8,9 @@
 # 인터넷에서 프로그램을 받아 설치하는 일은 이 파일만 합니다.
 #   · Node.js: nvm(https://github.com/nvm-sh/nvm)으로 내 계정에만 설치
 #   · Claude Code: 공식 설치 프로그램(https://claude.ai/install.sh)으로 내 계정에만 설치
-# 받기 전에 무엇을 받는지 알려주고 물어봅니다. 관리자 권한(sudo)은 쓰지 않습니다.
+# 받기 전에 무엇을 받는지 알려주고 물어봅니다.
+# 관리자 권한(sudo)은 한 곳에서만 씁니다: 받아 온 Node.js가 켜지는 데 필요한 라이브러리(libatomic)가
+# 이 컴퓨터에 없을 때, 실행할 명령을 보여주고 물어본 뒤 배포판의 패키지로 설치합니다 (repair_node).
 #
 # 환경변수로 바꿀 수 있는 것
 #   CLAUDE_BOT_YES=1        묻지 않고 기본 답으로 진행 (물어볼 수 없는 자동 실행용)
@@ -91,10 +93,70 @@ version_ge() {
 }
 
 # ── 1. Node.js ───────────────────────────────────────
+node_runs() { "$1" --version >/dev/null 2>&1; }
+
+# 있지만 켜지지 않는 Node.js를 고친다:  repair_node 경로
+# 서버·컨테이너처럼 최소로 설치한 리눅스에는, 받아 온 Node.js가 쓰는 라이브러리(libatomic)가 없어서 켜지지 않을 수 있다.
+# 그때는 배포판의 패키지로 그 라이브러리를 설치한다. 관리자 권한(sudo)을 쓰는 곳은 이 파일에서 여기 하나뿐이고,
+# 실행할 명령을 보여주고 물어본 뒤에 쓴다.
+# 돌려주는 값: 0 = 이제 켜진다 · 1 = 아직 켜지지 않는다 (까닭과 할 일을 알려줬다)
+repair_node() {
+  local node=$1 out lib cmd="" sudo=""
+  out=$("$node" --version 2>&1) && return 0
+  lib=$(printf '%s\n' "$out" | sed -n 's/.*error while loading shared libraries: \([^:]*\):.*/\1/p' | head -n 1)
+  if [ -z "$lib" ]; then
+    err "Node.js가 켜지지 않습니다: $node"
+    printf '%s\n' "$out" | head -n 5
+    say '위의 오류를 해결한 뒤 다시 실행하면 이어서 합니다.'
+    return 1
+  fi
+  err "Node.js를 켜는 데 필요한 라이브러리($lib)가 이 컴퓨터에 없습니다."
+  case "$lib" in
+  libatomic.so.*)
+    if have apt-get; then
+      cmd='apt-get update && apt-get install -y libatomic1'
+    elif have dnf; then
+      cmd='dnf install -y libatomic'
+    elif have yum; then
+      cmd='yum install -y libatomic'
+    fi
+    ;;
+  esac
+  if [ -z "$cmd" ]; then
+    say "  배포판의 패키지 관리자로 $lib 이 든 패키지를 설치한 뒤 다시 실행하면 이어서 합니다."
+    return 1
+  fi
+  if [ "$(id -u)" != 0 ]; then
+    if ! have sudo; then
+      say "  관리자 계정으로 다음을 실행한 뒤 다시 실행하면 이어서 합니다:  $cmd"
+      return 1
+    fi
+    sudo="sudo "
+  fi
+  say "  다음 명령으로 설치합니다:  ${sudo}sh -c '$cmd'"
+  if [ -n "$sudo" ]; then say '  (관리자 권한이 필요해서 비밀번호를 물을 수 있습니다. 이 라이브러리 설치에만 씁니다.)'; fi
+  if ! confirm '빠진 라이브러리를 설치할까요?' Y; then
+    say '  위의 명령으로 직접 설치한 뒤 다시 실행하면 이어서 합니다.'
+    return 1
+  fi
+  if [ -n "$sudo" ]; then sudo sh -c "$cmd"; else sh -c "$cmd"; fi
+  if node_runs "$node"; then return 0; fi
+  err '라이브러리를 설치하지 못했거나, 설치한 뒤에도 Node.js가 켜지지 않습니다. 위의 명령을 직접 실행해 본 뒤 다시 실행하세요.'
+  return 1
+}
+
 ensure_node() {
   if NODE=$(find_node) && node_ok "$NODE"; then
     ok "✓ Node.js $("$NODE" --version) ($NODE)"
     return 0
+  fi
+  # 있지만 켜지지 않는 Node.js (전에 받아 둔 것에 필요한 라이브러리가 없는 경우 등): 새로 받아도 같으므로 그것부터 고친다
+  if [ -n "${NODE:-}" ] && ! node_runs "$NODE"; then
+    repair_node "$NODE" || return 1
+    if node_ok "$NODE"; then
+      ok "✓ Node.js $("$NODE" --version) ($NODE)"
+      return 0
+    fi
   fi
   if [ -n "${NODE:-}" ]; then
     warn "설치된 Node.js($("$NODE" --version 2>/dev/null))는 너무 오래돼서 봇을 돌릴 수 없습니다 (20.12 이상 필요)."
@@ -137,6 +199,14 @@ ensure_node() {
   if NODE=$(find_node) && node_ok "$NODE"; then
     ok "✓ Node.js $("$NODE" --version) 설치됨 ($NODE)"
     return 0
+  fi
+  # 받기는 했지만 켜지지 않는 경우 (필요한 라이브러리가 없는 최소 설치 환경)
+  if [ -n "${NODE:-}" ] && ! node_runs "$NODE"; then
+    repair_node "$NODE" || return 1
+    if node_ok "$NODE"; then
+      ok "✓ Node.js $("$NODE" --version) 설치됨 ($NODE)"
+      return 0
+    fi
   fi
   err '설치했지만 Node.js를 찾지 못했습니다. 터미널을 새로 열고 ./manage.sh setup 을 다시 실행해 보세요.'
   return 1
