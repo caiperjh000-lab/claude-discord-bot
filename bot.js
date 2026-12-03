@@ -457,12 +457,17 @@ const SANDBOX_SETTINGS = SANDBOX
   ? JSON.stringify(sandboxSettings({ allowedDomains: SANDBOX_ALLOWED_DOMAINS, denyRead: [BOT_DIR, STATE_DIR, ...SANDBOX_DENY_READ] }))
   : "";
 
-/** PATH에서 실행 파일 찾기 */
+/**
+ * PATH에서 실행 파일 찾기.
+ * PATH에 없으면 공식 설치 프로그램의 기본 위치(홈 폴더의 .local/bin)도 찾는다.
+ * (설치 직후 PATH가 아직 반영되지 않은 창에서 봇을 켜는 경우가 많음)
+ */
 function which(cmd) {
   const hasSep = cmd.includes("/") || cmd.includes("\\");
   const exts = IS_WIN ? ["", ...(E.PATHEXT || ".EXE;.CMD;.BAT").split(";")] : [""];
-  const dirs = hasSep ? [""] : (E.PATH || "").split(path.delimiter);
+  const dirs = hasSep ? [""] : [...(E.PATH || "").split(path.delimiter), path.join(os.homedir(), ".local", "bin")];
   for (const dir of dirs) {
+    if (!hasSep && !dir) continue; // PATH의 빈 항목은 현재 폴더를 뜻하므로 건너뜀
     for (const ext of exts) {
       const full = hasSep ? expandHome(cmd) + ext : path.join(dir, cmd + ext);
       try {
@@ -479,7 +484,10 @@ function which(cmd) {
 
 const CLAUDE_PATH = which(CLAUDE_BIN);
 if (!CLAUDE_PATH) {
-  fail(`'${CLAUDE_BIN}' 실행 파일을 찾을 수 없습니다. Claude Code를 설치하거나 CLAUDE_BIN에 전체 경로를 넣으세요.`);
+  fail(
+    `'${CLAUDE_BIN}' 실행 파일을 PATH와 ${path.join(os.homedir(), ".local", "bin")}에서 찾을 수 없습니다. ` +
+      "Claude Code를 설치하거나 CLAUDE_BIN에 전체 경로를 넣으세요.",
+  );
 }
 if (IS_WIN && /\.(cmd|bat)$/i.test(CLAUDE_PATH)) {
   fail(

@@ -64,6 +64,8 @@ PowerShell에서 실행합니다. 관리자 권한은 필요 없습니다. Claud
 
 ```powershell
 # 1. Node.js, Git 설치 (이미 있으면 건너뛰기). 설치 후 PowerShell을 새로 여세요.
+#    첫 줄은 npm 같은 스크립트가 실행 정책에 막히지 않게 하는 설정입니다 (내 계정에만 적용, 한 번만)
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 winget install OpenJS.NodeJS.LTS
 winget install Git.Git
 
@@ -90,7 +92,8 @@ npm start
 `로그인: 봇이름`이 보이면 성공입니다. 디스코드에서 봇에게 DM으로 `!help`를 보내 보세요.
 
 - `npm install -g`로 설치한 Claude Code는 `claude.cmd` 배치 파일이라 봇이 직접 실행하지 못합니다. 그 경우 `.env`의 `CLAUDE_BIN`에 `claude.exe`의 전체 경로를 넣으세요. (`where.exe claude`로 확인)
-- `npm`이 실행 정책 때문에 막히면 한 번만 실행: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`
+- 봇은 `claude`를 PATH에서 먼저 찾고, 없으면 공식 설치 위치인 `%USERPROFILE%\.local\bin\claude.exe`도 찾습니다. 그래서 설치 직후 PATH가 아직 반영되지 않은 창에서 켜도 됩니다.
+- 1번의 `Set-ExecutionPolicy`를 건너뛰었다가 `npm`이 "스크립트를 실행할 수 없다"며 막히면, 그 줄을 한 번 실행한 뒤 다시 하세요.
 - WSL을 쓴다면 아래 **Linux** 방법을 WSL 터미널 안에서 그대로 따르세요.
 
 </details>
@@ -182,6 +185,10 @@ npm run setup
 저장할까요? [Y/n]
 ```
 
+- **토큰을 붙여넣을 때**
+  - 붙여넣어도 화면에 아무것도 안 보이는 게 정상입니다. 안 들어간 것 같아도 다시 붙여넣지 마세요.
+  - **한 번만** 붙여넣고 엔터를 누르세요. 두 번 붙여넣으면 토큰이 이어 붙어 틀린 값이 됩니다.
+  - 붙여넣기는 `Ctrl+V`입니다. 옛날 PowerShell 창(파란 창)이나 명령 프롬프트에서 `Ctrl+V`가 안 되면 **마우스 오른쪽 클릭**이 붙여넣기입니다.
 - 항목마다 **무엇인지, 어디서 구하는지, 켜면 어떤 위험이 있는지**를 먼저 설명하고 묻습니다.
 - 묻는 것: 봇 토큰, 쓸 수 있는 사람, 작업 폴더, 멘션 없이 답할 채널, 작업 진행 상황 알림 간격, 검토 방식, 역할별 이름, 인증 앱 코드 잠금, 채팅 승인, 다른 기기 관리.
 - 엔터만 누르면 `[ ]` 안의 값을 그대로 씁니다. 잘못 넣으면 이유를 알려주고 다시 묻습니다.
