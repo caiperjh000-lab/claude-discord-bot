@@ -48,17 +48,28 @@ jobs:
             node --check "$f"
           done
       # Node 25.5 이상은 시험이 스스로 묶는다 (tools/fake-bin.mjs). 그보다 낮은 버전에서만 여기서 묶어 준다.
+      # 묶는 도구(postject)를 npm에서 받아 오므로, 받는 쪽이 느리거나 막히면 5분 뒤 그만두고 넘어간다.
+      # 그때는 가짜 Claude를 쓰는 시험만 이 버전에서 건너뛴다 (Node 26에서는 그대로 돈다).
       - name: 가짜 Claude를 윈도우 실행 파일로 묶기 (가짜 Claude를 쓰는 시험도 윈도우에서 돌리려고)
+        id: fake
         if: runner.os == 'Windows' && matrix.node < 25
+        timeout-minutes: 5
+        continue-on-error: true
         shell: bash
         run: |
           echo '{"main":"tools/fake-claude.cjs","output":"sea.blob","disableExperimentalSEAWarning":true}' > sea.json
           node --experimental-sea-config sea.json
           mkdir -p "$RUNNER_TEMP/fake"
           cp "$(node -p process.execPath)" "$RUNNER_TEMP/fake/fake-claude.exe"
-          npx --yes postject "$RUNNER_TEMP/fake/fake-claude.exe" NODE_SEA_BLOB sea.blob --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2 --overwrite
+          npx --yes postject@1.0.0-alpha.6 "$RUNNER_TEMP/fake/fake-claude.exe" NODE_SEA_BLOB sea.blob --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2 --overwrite
           rm sea.json sea.blob
           echo "FAKE_CLAUDE_BIN=$(cygpath -w "$RUNNER_TEMP/fake/fake-claude.exe")" >> "$GITHUB_ENV"
+      - name: 가짜 Claude를 묶지 못했으면 알림
+        if: steps.fake.outcome == 'failure'
+        shell: bash
+        run: |
+          rm -f sea.json sea.blob
+          echo "::warning title=가짜 Claude 묶기 실패::묶는 도구를 받지 못했습니다 (이 저장소 밖의 문제). 이 버전에서는 가짜 Claude를 쓰는 시험을 건너뜁니다."
       - name: 리눅스 - systemd 사용자 서비스를 쓸 수 있게 준비 (자동 시작 등록을 실제로 시험하려고)
         if: runner.os == 'Linux'
         run: |
