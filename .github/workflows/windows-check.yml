@@ -159,19 +159,46 @@ jobs:
           if ($out -match "Unrecognized|unknown (option|command)") { exit 1 }
           if (Test-Path C:\ar-test\.runner) { Write-Host "registered with a fake token?"; exit 1 }
           exit 0
+      # Claude Code 설치 프로그램은 이 저장소 밖의 것이라, 받는 쪽 사정으로 가끔 실패한다 (예: Checksum verification failed).
+      # 그래서 세 번까지 다시 해 보고, 그래도 안 되면 이 저장소의 문제가 아니므로 경고만 남기고 아래 확인을 건너뛴다.
       - name: 진짜 Claude Code 설치 (윈도우)
         if: always() && runner.os == 'Windows' && env.FULL == 'true'
         shell: powershell
+        # 이 칸의 글은 영어로만 적는다 (윈도우 PowerShell 5.1이 한글이 든 임시 스크립트를 잘못 읽음)
         run: |
-          irm https://claude.ai/install.ps1 | iex
-          "$env:USERPROFILE\.local\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $exe = "$env:USERPROFILE\.local\bin\claude.exe"
+          $ok = $false
+          foreach ($n in 1..3) {
+            # a separate process, so that an "exit" inside the installer cannot end this step
+            powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://claude.ai/install.ps1 | iex"
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $exe)) { $ok = $true; break }
+            Write-Host "install attempt $n failed (exit code $LASTEXITCODE)"
+            if ($n -lt 3) { Start-Sleep -Seconds 30 }
+          }
+          if ($ok) {
+            "$env:USERPROFILE\.local\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            "CLAUDE_READY=true" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } else {
+            Write-Host "::warning title=Claude Code install failed::The official Claude Code installer failed 3 times (a problem outside this repository). The real Claude Code check was skipped in this run."
+          }
+          exit 0
       - name: 진짜 Claude Code 설치 (우분투)
         if: always() && runner.os == 'Linux' && env.FULL == 'true'
         run: |
-          curl -fsSL https://claude.ai/install.sh | bash
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          ok=
+          for n in 1 2 3; do
+            if curl -fsSL https://claude.ai/install.sh | bash && [ -x "$HOME/.local/bin/claude" ]; then ok=1; break; fi
+            echo "설치 시도 $n 실패"
+            if [ "$n" -lt 3 ]; then sleep 30; fi
+          done
+          if [ -n "$ok" ]; then
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+            echo "CLAUDE_READY=true" >> "$GITHUB_ENV"
+          else
+            echo "::warning title=Claude Code 설치 실패::공식 설치 프로그램이 3번 실패했습니다 (이 저장소 밖의 문제). 이번에는 진짜 Claude Code 확인을 건너뜁니다."
+          fi
       - name: 봇이 진짜 Claude Code를 실행할 수 있는지 (로그인 없이)
-        if: always() && env.FULL == 'true'
+        if: always() && env.FULL == 'true' && env.CLAUDE_READY == 'true'
         shell: bash
         run: |
           claude --version
