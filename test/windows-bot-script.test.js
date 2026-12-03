@@ -43,7 +43,12 @@ test("관리자 권한 없이, 내 계정으로만, 두 개가 켜지지 않게 
   assert.match(ps, /function Invoke-Run \{\s*\r?\n\s*if \(@\(Get-BotProcess\)\.Count -gt 0\) \{ return \}/, "이미 켜져 있으면 하나 더 켜지 않음");
   assert.match(ps, /function Invoke-Foreground \{\s*\r?\n\s*if \(@\(Get-BotProcess\)\.Count -gt 0\)/, "창으로 켤 때도 확인");
   assert.match(ps, /taskkill\.exe \/PID \$p\.ProcessId \/T \/F/, "끌 때 Claude 작업까지 함께 끝냄");
-  assert.match(ps, /-RedirectStandardOutput \$OutLog -RedirectStandardError \$ErrLog/, "창 없이 돌 때 로그를 남김");
+  assert.match(ps, /& \(Get-NodeExe\) \(Join-Path \$BotDir 'scripts\\run-logged\.cjs'\) \$BotJs/, "창 없이 돌 때는 로그를 남기는 실행기로 켜고, 봇의 경로를 넘겨줌");
+  const runner = read("scripts/run-logged.cjs").toString("utf8");
+  assert.match(runner, /stdio: \["ignore", out, err\]/, "봇이 내는 글을 로그 파일에 남김");
+  assert.match(runner, /process\.argv\[2\] \? path\.resolve\(process\.argv\[2\]\)/, "관리 도구가 넘겨준 경로 그대로 켬 (링크로 연 폴더에서도 이 폴더의 봇으로 알아봄)");
+  assert.match(runner, /spawn\(process\.execPath, \[botJs\]/, "봇을 전체 경로로 켬");
+  assert.doesNotMatch(ps, /(Test-Path|Get-Content|Select-String -Path|Move-Item|Set-Location|Push-Location) \$/, "경로의 [ ] 를 와일드카드로 읽지 않게 -LiteralPath를 씀");
 });
 
 test("보안 설정을 바꾸거나 받아 온 글을 실행하지 않는다", () => {

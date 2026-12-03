@@ -9,9 +9,13 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { parseEnv } from "node:util";
+import util from "node:util";
 import { spawnSync, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { childEnv } from "../security.js";
+import { requireNode } from "../version.js";
+
+requireNode();
 
 const BOT_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const IS_WIN = process.platform === "win32";
@@ -31,23 +35,37 @@ const section = (m) => console.log(`\n■ ${m}`);
 
 // .env 읽기 (봇과 같은 규칙: 이미 있는 환경변수가 우선)
 const envFile = path.join(BOT_DIR, ".env");
-const fileEnv = fs.existsSync(envFile) ? parseEnv(fs.readFileSync(envFile, "utf8")) : null;
+const fileEnv = fs.existsSync(envFile) ? util.parseEnv(fs.readFileSync(envFile, "utf8")) : null;
 const cfg = (k, d = "") => process.env[k] ?? fileEnv?.[k] ?? d;
 const expandHome = (p) => (p.startsWith("~") ? path.join(os.homedir(), p.slice(1)) : p);
 
 function findClaude() {
   const bin = cfg("CLAUDE_BIN", "claude");
   if (bin.includes("/") || bin.includes("\\")) return fs.existsSync(expandHome(bin)) ? expandHome(bin) : null;
-  const exts = IS_WIN ? ["", ...(process.env.PATHEXT || ".EXE;.CMD;.BAT").split(";")] : [""];
   const dirs = [...(process.env.PATH || "").split(path.delimiter).filter(Boolean), path.join(os.homedir(), ".local", "bin")];
-  for (const d of dirs) for (const e of exts) {
-    const f = path.join(d, bin + e);
+  const isFile = (f) => {
     try {
-      if (fs.statSync(f).isFile()) return f;
-    } catch {}
-  }
-  return null;
+      return fs.statSync(f).isFile();
+    } catch {
+      return false;
+    }
+  };
+  const find = (exts) => {
+    for (const d of dirs) for (const e of exts) if (isFile(path.join(d, bin + e))) return path.join(d, bin + e);
+    return null;
+  };
+  if (!IS_WIN || path.extname(bin)) return find([""]);
+  // 봇과 같은 순서: 실행 파일(.exe)을 먼저 찾고, npm이 만든 배치 파일뿐이면 그 옆의 진짜 실행 파일을 쓴다
+  const exe = find([".exe", ".com"]);
+  if (exe) return exe;
+  const batch = find([".cmd", ".bat"]);
+  if (!batch) return null;
+  const real = path.join(path.dirname(batch), "node_modules", "@anthropic-ai", "claude-code", "bin", `${bin}.exe`);
+  return isFile(real) ? real : batch;
 }
+
+// Claude를 봇이 실행할 때와 같은 환경으로 실행한다 (.env에 넣은 CLAUDE_CODE_OAUTH_TOKEN 같은 로그인 정보 포함, 봇의 비밀값은 뺌)
+const claudeEnv = () => childEnv({ ...(fileEnv || {}), ...process.env }, { forClaude: true });
 
 async function discord(pathname, token) {
   const res = await fetch(`https://discord.com/api/v10${pathname}`, {
@@ -87,6 +105,12 @@ async function check() {
         const list = guilds.body || [];
         if (!list.length) warn("봇이 들어가 있는 서버가 없습니다. 초대 URL로 서버에 초대해야 DM도 보낼 수 있어요.");
         else ok(`서버 ${list.length}곳에 들어가 있음`);
+        // 상태·도움말·검토 결과는 색 띠가 있는 카드(임베드)로 올린다. 권한이 없으면 같은 내용을 글자로 올린다.
+        for (const g of list) {
+          const p = BigInt(g.permissions ?? 0);
+          if (p & ((1n << 3n) | (1n << 14n))) ok(`카드 표시: '${g.name}' 서버에서 링크 첨부 권한 있음`);
+          else warn(`카드 표시: '${g.name}' 서버에 링크 첨부(Embed Links) 권한이 없어 카드 대신 글자로만 올라옵니다 (서버 설정 → 역할 → 봇 역할 → 링크 첨부).`);
+        }
         if (/^(1|true|yes|on)$/i.test(cfg("PERSONAS"))) {
           for (const g of list) {
             const p = BigInt(g.permissions ?? 0);
@@ -103,10 +127,10 @@ async function check() {
   const claude = findClaude();
   if (!claude) bad(`Claude Code(${cfg("CLAUDE_BIN", "claude")})를 찾을 수 없습니다.`);
   else {
-    const v = spawnSync(claude, ["--version"], { encoding: "utf8", windowsHide: true, timeout: 30_000 });
-    if (v.status !== 0) bad(`Claude Code를 실행하지 못했습니다: ${claude}`);
+    const v = spawnSync(claude, ["--version"], { encoding: "utf8", windowsHide: true, timeout: 30_000, env: claudeEnv() });
+    if (v.status !== 0) bad(`Claude Code를 실행하지 못했습니다: ${claude}${/\.(cmd|bat)$/i.test(claude) ? " (배치 파일은 봇이 실행할 수 없습니다. 공식 설치 프로그램으로 설치하세요)" : ""}`);
     else ok(`Claude Code ${v.stdout.trim()}`);
-    const a = spawnSync(claude, ["auth", "status"], { encoding: "utf8", windowsHide: true, timeout: 30_000 });
+    const a = spawnSync(claude, ["auth", "status"], { encoding: "utf8", windowsHide: true, timeout: 30_000, env: claudeEnv() });
     try {
       const s = JSON.parse(a.stdout);
       if (s.loggedIn) ok(`Claude 로그인됨 (${s.subscriptionType || s.authMethod || "확인됨"})`);
@@ -186,7 +210,10 @@ async function real() {
 
   // 내 .env 설정(모델, 도구, 검토 방식 등)을 그대로 쓰되, 폴더만 임시로 바꾼다
   Object.assign(process.env, { WORKING_DIR: ws, STATE_DIR: path.join(tmp, "state"), PROGRESS_REPORT_SEC: "0", PROGRESS: "false", APPROVALS: "false" });
-  delete process.env.TOTP_SECRET; // 시험 중에는 코드 잠금을 쓰지 않음 (내 .env는 그대로)
+  // 시험 중에는 코드 잠금과 원격 기기 관리를 쓰지 않는다 (내 .env는 그대로).
+  // 값을 지우기만 하면 봇이 .env에서 다시 읽어 오므로, 빈 값·끔으로 적어 둔다.
+  process.env.TOTP_SECRET = "";
+  process.env.REMOTE = "off";
   let bot;
   try {
     process.chdir(BOT_DIR);
@@ -211,7 +238,7 @@ async function real() {
     });
     return { posts, all: posts.map((p) => p.t).join("\n") };
   };
-  const failed = (t) => /❌ 실행 실패|봇 내부 오류|ENOENT|Not logged in|run \/login/i.test(t);
+  const failed = (t) => /❌ 실행 실패|봇 내부 오류|ENOENT|Not logged in|run \/login|봇이 잠겨 있어요/i.test(t);
 
   // (1) 오너 단독
   info("(1/4) 오너에게 질문하기…");
@@ -229,7 +256,7 @@ async function real() {
     ok(`오너가 작업하고 리뷰어가 검토했습니다${fixed ? " (add가 덧셈으로 고쳐짐)" : ""}`);
     const end = b.all.split("\n").filter((l) => /작업 완료|작업 미완료|확인 안 됨/.test(l)).pop();
     if (end) info(`결과: ${end.replace(/\*\*/g, "")}`);
-    if (/⚖️ \*\*중재\*\*/.test(b.all)) ok("이번에는 중재자까지 나왔습니다");
+    if (/⚖️ 중재 · /.test(b.all)) ok("이번에는 중재자까지 나왔습니다");
     if (!fixed) warn("add가 덧셈으로 바뀌지 않았습니다. 위 결과를 확인하세요.");
     if (/^(1|true|yes|on)$/i.test(cfg("PERSONAS"))) {
       const whos = new Set(b.posts.map((p) => p.who));
@@ -259,13 +286,15 @@ async function real() {
   } catch (e) {
     bad(`중재자를 실행하지 못했습니다: ${e.message}`);
   }
-  const ruling = posts.map((p) => p.t).join("\n").match(/⚖️ \*\*중재\*\* \((\w+)\)/)?.[1];
+  // 중재자의 글은 "⚖️ 중재 · 오너 작업 확정" 같은 제목으로 올라온다 (오너 작업 확정 · 수정 지시 · 사람이 결정 · 판정 없음 · 중재 실패)
+  const said = posts.map((p) => p.t).join("\n");
+  const ruling = said.match(/⚖️ 중재 · ([^*\n]+)/)?.[1]?.trim();
   if (code) {
-    if (!ruling || ruling === "UNKNOWN") bad(`중재자가 판정을 내리지 못했습니다:\n${posts.map((p) => p.t).join("\n").slice(0, 600)}`);
+    if (!ruling || /판정 없음|중재 실패/.test(ruling)) bad(`중재자가 판정을 내리지 못했습니다:\n${said.slice(0, 600)}`);
     else {
       ok(`중재자가 판정했습니다: ${ruling}`);
-      if (ruling === "ACCEPT") info("예상대로 범위 밖 지적을 기각하고 오너의 작업을 확정했어요.");
-      else warn(`예상은 ACCEPT(범위 밖 지적 기각)였지만 ${ruling}이 나왔습니다. 판정 내용을 확인해 보세요.`);
+      if (code === "accepted") info("예상대로 범위 밖 지적을 기각하고 오너의 작업을 확정했어요.");
+      else warn(`예상은 '오너 작업 확정'(범위 밖 지적 기각)이었지만 '${ruling}'이 나왔습니다. 판정 내용을 확인해 보세요.`);
       if (/^(1|true|yes|on)$/i.test(cfg("PERSONAS")) && posts.some((p) => p.who === "arbiter")) ok("중재자 이름으로 올림");
       info(`결과: ${bot.outcomeLine(code).replace(/\*\*/g, "")}`);
     }

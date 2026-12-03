@@ -1,80 +1,163 @@
 # 깃허브가 빌려주는 윈도우 PC와 우분투 PC에서 이 저장소가 실제로 도는지 확인한다.
-# 직접 실행할 때만 돈다 (Actions 탭 → 윈도우·우분투 확인 → Run workflow).
-# 비공개 저장소에서는 무료 사용 시간을 쓰므로(윈도우는 2배로 계산) 자동으로는 돌리지 않는다.
+# main에 올리거나 PR을 열면 자동으로 돌고, 직접 돌릴 수도 있다 (Actions 탭 → 윈도우·우분투 확인 → Run workflow).
+# 공개 저장소에서는 무료다. 비공개로 바꾸면 무료 사용 시간을 쓰므로(윈도우는 2배로 계산),
+# 자동 실행을 끄려면 아래 on: 에서 push와 pull_request를 지우면 된다.
 name: 윈도우·우분투 확인
 
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
+    name: ${{ matrix.os }} · Node ${{ matrix.node }}
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-24.04]
+        # 20: 이 봇이 도는 가장 낮은 버전, 26: 지금의 LTS (윈도우에서 가짜 Claude 흐름 시험까지 돈다)
+        node: [20, 26]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 20
+    env:
+      # 무거운 확인(실제 Claude Code 설치 등)은 한 버전에서만 한다
+      FULL: ${{ matrix.node == 26 }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
+          # 이 저장소에는 package-lock.json이 없으므로 받아 둔 패키지를 다시 쓰는 기능(캐시)은 끈다
+          package-manager-cache: false
       - name: 의존 패키지 설치
         run: npm install --no-audit --no-fund
       - name: 봇 코드 문법 확인
         shell: bash
         run: |
-          node --check bot.js
-          node --check security.js
-          node --check remote.js
-          node --check scripts/setup.js
+          node --version
+          for f in bot.js security.js remote.js ui.js version.js scripts/setup.js scripts/totp-setup.js tools/selftest.mjs tools/real-claude-smoke.mjs; do
+            node --check "$f"
+          done
+      # Node 25.5 이상은 시험이 스스로 묶는다 (tools/fake-bin.mjs). 그보다 낮은 버전에서만 여기서 묶어 준다.
+      # 묶는 도구(postject)를 npm에서 받아 오므로, 받는 쪽이 느리거나 막히면 5분 뒤 그만두고 넘어간다.
+      # 그때는 가짜 Claude를 쓰는 시험만 이 버전에서 건너뛴다 (Node 26에서는 그대로 돈다).
       - name: 가짜 Claude를 윈도우 실행 파일로 묶기 (가짜 Claude를 쓰는 시험도 윈도우에서 돌리려고)
-        if: runner.os == 'Windows'
+        id: fake
+        if: runner.os == 'Windows' && matrix.node < 25
+        timeout-minutes: 5
+        continue-on-error: true
         shell: bash
         run: |
           echo '{"main":"tools/fake-claude.cjs","output":"sea.blob","disableExperimentalSEAWarning":true}' > sea.json
           node --experimental-sea-config sea.json
           mkdir -p "$RUNNER_TEMP/fake"
           cp "$(node -p process.execPath)" "$RUNNER_TEMP/fake/fake-claude.exe"
-          npx --yes postject "$RUNNER_TEMP/fake/fake-claude.exe" NODE_SEA_BLOB sea.blob --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2 --overwrite
+          npx --yes postject@1.0.0-alpha.6 "$RUNNER_TEMP/fake/fake-claude.exe" NODE_SEA_BLOB sea.blob --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2 --overwrite
           rm sea.json sea.blob
           echo "FAKE_CLAUDE_BIN=$(cygpath -w "$RUNNER_TEMP/fake/fake-claude.exe")" >> "$GITHUB_ENV"
+      - name: 가짜 Claude를 묶지 못했으면 알림
+        if: steps.fake.outcome == 'failure'
+        shell: bash
+        run: |
+          rm -f sea.json sea.blob
+          echo "::warning title=가짜 Claude 묶기 실패::묶는 도구를 받지 못했습니다 (이 저장소 밖의 문제). 이 버전에서는 가짜 Claude를 쓰는 시험을 건너뜁니다."
+      - name: 리눅스 - systemd 사용자 서비스를 쓸 수 있게 준비 (자동 시작 등록을 실제로 시험하려고)
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$(id -un)"
+          uid=$(id -u)
+          echo "XDG_RUNTIME_DIR=/run/user/$uid" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" >> "$GITHUB_ENV"
+          for i in $(seq 1 30); do [ -S "/run/user/$uid/bus" ] && break; sleep 1; done
+          XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus systemctl --user show-environment > /dev/null
+          echo "systemd 사용자 서비스 사용 가능 ($(systemctl --version | head -n 1))"
+      - name: 리눅스 - 관리 스크립트 문법과 흔한 실수 확인 (shellcheck)
+        if: runner.os == 'Linux'
+        run: |
+          bash -n scripts/linux-bot.sh
+          sh -n manage.sh
+          shellcheck --version | sed -n 2p
+          shellcheck manage.sh scripts/linux-bot.sh
       - name: 시험
         if: always()
         run: npm test
       - name: 설정 도우미가 켜지는지 (설정 보기)
         if: always()
         run: npm run setup -- --show
-      - name: 실행기 설치 스크립트 문법 확인 (윈도우 PowerShell 5.1)
+      - name: 봇이 실제로 켜지는 데까지 가는지 (가짜 토큰이라 디스코드가 거부해야 정상)
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/smoke/ws"
+          set +e
+          # 이 단계에서는 Claude Code가 아직 없으므로, 실행 파일 자리에 node를 넣어 둔다 (접속 단계까지만 보므로 실행되지는 않는다)
+          out=$(DISCORD_BOT_TOKEN=aaaaaaaaaaaaaaaaaaaaaaaa.bbbbbb.cccccccccccccccccccccccccccc ALLOWED_USER_IDS=123456789012345678 \
+            CLAUDE_BIN="$(node -p process.execPath)" \
+            WORKING_DIR="$RUNNER_TEMP/smoke/ws" STATE_DIR="$RUNNER_TEMP/smoke/state" node bot.js 2>&1)
+          code=$?
+          set -e
+          echo "$out"
+          echo "끝난 값: $code"
+          [ "$code" = 1 ]
+          echo "$out" | grep -q "시작 실패: 디스코드가 봇 토큰을 거부했습니다"
+      - name: 오래된 Node.js(우분투 apt 기본 18)에서는 이유를 알려주는지
+        if: always() && runner.os == 'Linux' && env.FULL == 'true'
+        run: |
+          set +e
+          out=$(npx --yes node@18 bot.js 2>&1)
+          code=$?
+          set -e
+          echo "$out"
+          [ "$code" = 1 ]
+          echo "$out" | grep -q "20.12 이상이 필요합니다"
+          out=$(npx --yes node@18 scripts/setup.js --show 2>&1) || true
+          echo "$out" | grep -q "20.12 이상이 필요합니다"
+      - name: 윈도우 - 관리 스크립트 문법 확인 (윈도우 PowerShell 5.1)
         if: always() && runner.os == 'Windows'
         shell: powershell
         run: |
-          $errs = $null; $tokens = $null
-          [System.Management.Automation.Language.Parser]::ParseFile("$PWD\scripts\windows-runner-setup.ps1", [ref]$tokens, [ref]$errs) | Out-Null
-          if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Host "$($_.Extent.StartLineNumber): $($_.Message)" }; exit 1 }
-          Write-Host "문법 오류 없음 (PowerShell $($PSVersionTable.PSVersion))"
+          $bad = 0
+          foreach ($f in "scripts\windows-bot.ps1", "scripts\windows-runner-setup.ps1") {
+            $errs = $null; $tokens = $null
+            [System.Management.Automation.Language.Parser]::ParseFile("$PWD\$f", [ref]$tokens, [ref]$errs) | Out-Null
+            if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Host "${f}:$($_.Extent.StartLineNumber): $($_.Message)" }; $bad = 1 }
+          }
+          if ($bad) { exit 1 }
+          Write-Host "syntax ok (PowerShell $($PSVersionTable.PSVersion))"
+      - name: 윈도우 - 관리 도구가 켜지는지 (상태 보기)
+        if: always() && runner.os == 'Windows'
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-bot.ps1 status
+      # ── 아래는 직접 돌릴 때만 (받는 것이 많아 오래 걸림) ──
+      # 공개 저장소에는 실행기를 등록하지 않도록 스크립트가 막는다. 여기서는 등록하지 않고 살펴보기만 하므로 -AllowPublic 을 붙인다.
       - name: 실행기 설치 스크립트 미리보기 (드라이버 제외)
-        if: always() && runner.os == 'Windows'
+        if: always() && runner.os == 'Windows' && env.FULL == 'true' && github.event_name == 'workflow_dispatch'
         shell: cmd
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-runner-setup.ps1 -Repo ${{ github.repository }} -Tools git,node -NoDrivers -DryRun
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-runner-setup.ps1 -Repo ${{ github.repository }} -Tools git,node -NoDrivers -DryRun -AllowPublic
       - name: 실행기 설치 스크립트 미리보기 (드라이버 찾기 포함)
-        if: always() && runner.os == 'Windows'
+        if: always() && runner.os == 'Windows' && env.FULL == 'true' && github.event_name == 'workflow_dispatch'
         shell: cmd
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-runner-setup.ps1 -Repo ${{ github.repository }} -DryRun
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-runner-setup.ps1 -Repo ${{ github.repository }} -DryRun -AllowPublic
       - name: 실행기 설치 스크립트 실제 실행 (받기·해시 확인·풀기까지, 등록은 안 함)
-        if: always() && runner.os == 'Windows'
+        if: always() && runner.os == 'Windows' && env.FULL == 'true' && github.event_name == 'workflow_dispatch'
         shell: cmd
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-runner-setup.ps1 -Repo ${{ github.repository }} -NoDrivers -NoRegister -Yes -Dir C:\ar-test
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-runner-setup.ps1 -Repo ${{ github.repository }} -NoDrivers -NoRegister -Yes -AllowPublic -Dir C:\ar-test
           if errorlevel 1 exit /b 1
-          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-runner-setup.ps1 -Repo ${{ github.repository }} -NoDrivers -NoRegister -Yes -Dir C:\ar-test
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-runner-setup.ps1 -Repo ${{ github.repository }} -NoDrivers -NoRegister -Yes -AllowPublic -Dir C:\ar-test
       - name: 받은 실행기가 스크립트의 등록 옵션을 받아들이는지 (가짜 토큰이라 등록은 거절돼야 정상)
-        if: always() && runner.os == 'Windows'
+        if: always() && runner.os == 'Windows' && env.FULL == 'true' && github.event_name == 'workflow_dispatch'
         shell: powershell
         # 이 칸의 글은 영어로만 적는다 (윈도우 PowerShell 5.1이 한글이 든 임시 스크립트를 잘못 읽음)
         run: |
@@ -89,19 +172,46 @@ jobs:
           if ($out -match "Unrecognized|unknown (option|command)") { exit 1 }
           if (Test-Path C:\ar-test\.runner) { Write-Host "registered with a fake token?"; exit 1 }
           exit 0
+      # Claude Code 설치 프로그램은 이 저장소 밖의 것이라, 받는 쪽 사정으로 가끔 실패한다 (예: Checksum verification failed).
+      # 그래서 세 번까지 다시 해 보고, 그래도 안 되면 이 저장소의 문제가 아니므로 경고만 남기고 아래 확인을 건너뛴다.
       - name: 진짜 Claude Code 설치 (윈도우)
-        if: always() && runner.os == 'Windows'
+        if: always() && runner.os == 'Windows' && env.FULL == 'true'
         shell: powershell
+        # 이 칸의 글은 영어로만 적는다 (윈도우 PowerShell 5.1이 한글이 든 임시 스크립트를 잘못 읽음)
         run: |
-          irm https://claude.ai/install.ps1 | iex
-          "$env:USERPROFILE\.local\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $exe = "$env:USERPROFILE\.local\bin\claude.exe"
+          $ok = $false
+          foreach ($n in 1..3) {
+            # a separate process, so that an "exit" inside the installer cannot end this step
+            powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://claude.ai/install.ps1 | iex"
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $exe)) { $ok = $true; break }
+            Write-Host "install attempt $n failed (exit code $LASTEXITCODE)"
+            if ($n -lt 3) { Start-Sleep -Seconds 30 }
+          }
+          if ($ok) {
+            "$env:USERPROFILE\.local\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            "CLAUDE_READY=true" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } else {
+            Write-Host "::warning title=Claude Code install failed::The official Claude Code installer failed 3 times (a problem outside this repository). The real Claude Code check was skipped in this run."
+          }
+          exit 0
       - name: 진짜 Claude Code 설치 (우분투)
-        if: always() && runner.os == 'Linux'
+        if: always() && runner.os == 'Linux' && env.FULL == 'true'
         run: |
-          curl -fsSL https://claude.ai/install.sh | bash
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          ok=
+          for n in 1 2 3; do
+            if curl -fsSL https://claude.ai/install.sh | bash && [ -x "$HOME/.local/bin/claude" ]; then ok=1; break; fi
+            echo "설치 시도 $n 실패"
+            if [ "$n" -lt 3 ]; then sleep 30; fi
+          done
+          if [ -n "$ok" ]; then
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+            echo "CLAUDE_READY=true" >> "$GITHUB_ENV"
+          else
+            echo "::warning title=Claude Code 설치 실패::공식 설치 프로그램이 3번 실패했습니다 (이 저장소 밖의 문제). 이번에는 진짜 Claude Code 확인을 건너뜁니다."
+          fi
       - name: 봇이 진짜 Claude Code를 실행할 수 있는지 (로그인 없이)
-        if: always()
+        if: always() && env.FULL == 'true' && env.CLAUDE_READY == 'true'
         shell: bash
         run: |
           claude --version

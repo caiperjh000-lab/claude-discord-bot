@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { base32Encode, countAlerts, totpAt, totpCounter } from "../security.js";
+import { fakeClaudeBin } from "../tools/fake-bin.mjs";
 
 const SECRET = base32Encode(Buffer.from("hardening-test-secret"));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bot-hardening-test-"));
@@ -12,13 +13,15 @@ const WS = path.join(tmp, "ws");
 const OUTSIDE = path.join(tmp, "outside"); // 작업 폴더 밖 (지키려는 곳)
 fs.mkdirSync(OUTSIDE);
 // 가짜 Claude(tools/fake-claude.cjs): 받은 환경변수와 인자를 파일에 적고, 지시에 "HANG"이 있으면 멈춰 있는다.
-// 윈도우에서는 스크립트를 바로 실행할 수 없어서, 실행 파일로 묶은 것을 FAKE_CLAUDE_BIN으로 받는다 (확인 워크플로가 만들어 줌).
+// 윈도우에서는 스크립트를 바로 실행할 수 없어서 실행 파일로 묶어 쓴다:
+// FAKE_CLAUDE_BIN으로 받거나(확인 워크플로가 만들어 줌), Node 25.5 이상이면 여기서 직접 묶는다.
 let FAKE = process.env.FAKE_CLAUDE_BIN || "";
 if (!FAKE && process.platform !== "win32") {
   FAKE = path.join(tmp, "fake-claude.cjs");
   fs.copyFileSync(new URL("../tools/fake-claude.cjs", import.meta.url), FAKE);
   fs.chmodSync(FAKE, 0o755);
 }
+if (!FAKE) FAKE = fakeClaudeBin("fake-claude.cjs") || "";
 const hasFake = Boolean(FAKE);
 Object.assign(process.env, {
   DISCORD_BOT_TOKEN: "test-bot-token-value",
@@ -107,14 +110,22 @@ test("첨부 폴더가 링크로 바뀌어 있으면 따라가지 않는다 (작
   assert.equal(fs.readdirSync(dir).length, 1, "새 그림은 정상 저장");
 });
 
-test("!lock은 하던 작업도 멈춘다", needsFake, async () => {
+test("!lock은 하던 작업도 멈추고, 차례를 기다리던 작업도 시작하지 않는다", needsFake, async () => {
   const busy = say("HANG", { cid: "c2" });
   for (let i = 0; i < 100 && bot.running.size === 0; i++) await new Promise((r) => setTimeout(r, 30));
   assert.equal(bot.running.size, 1);
+  // 같은 채널에 하나 더 시켜 둔다. 앞의 작업이 끝나기를 기다리는 중이다.
+  const queued = say("기다리는 작업", { cid: "c2" });
   const r = await say("!lock");
   assert.match(r, /잠갔어요\. 하던 작업 1개도 멈췄어요/);
   assert.match(await busy, /중단됨/);
+  // 계정이 털렸을 때 쓰는 명령이므로, 도용한 사람이 줄 세워 둔 작업이 잠근 뒤에 시작되면 안 된다
+  const q = await queued;
+  assert.match(q, /이전 작업이 끝나면 이어서 할게요/);
+  assert.match(q, /기다리는 사이에 봇이 잠겨서 이 작업은 시작하지 않았어요/);
+  assert.doesNotMatch(q, /(^|\n)ok/, "Claude를 띄우지 않음");
   assert.equal(bot.running.size, 0);
+  assert.equal(bot.cancelled.size, 0, "중단 표시가 다음 작업으로 넘어가지 않음");
   assert.match(await say("안녕"), /잠겨 있어요/);
 });
 
@@ -156,7 +167,7 @@ test("!lock으로 잠그면 예약 작업도 멈추고, 풀면 다시 돈다 (�
   assert.equal(sent.length, n, "채널에 아무것도 올리지 않음");
   const r = await say("!unlock " + code());
   assert.match(r, /풀었어요/);
-  assert.match(r, /멈춰 있던 예약 작업 1개가 다시 실행돼요.*!schedule list/s);
+  assert.match(r, /멈춰 있던 예약 작업 1개가 다시 실행돼요.*!예약 목록/s);
   assert.equal(bot.areSchedulesPaused(), false);
   assert.equal(JSON.parse(fs.readFileSync(path.join(tmp, "state", "lock.json"), "utf8")).schedules_paused, false);
   assert.equal(await bot.runScheduled(sched, async (t) => sent.push(t)), true);

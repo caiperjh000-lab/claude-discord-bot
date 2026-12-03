@@ -50,7 +50,7 @@ test("시간대 계산", () => {
 test("예약 등록·발동·삭제", () => {
   const cid = "123456789012345678901"; // 숫자로 바꾸면 깨지는 길이의 ID
   assert.match(bot.handleScheduleCmd(cid, "1", "평일 09:00 점검해"), /예약했어요/);
-  assert.match(bot.handleScheduleCmd(cid, "1", "list"), /평일 09:00/);
+  assert.match(String(bot.handleScheduleCmd(cid, "1", "list")), /평일 09:00/);
   assert.equal(bot.handleScheduleCmd("999", "1", "list"), "예약된 작업이 없어요.");
   // 화요일 09:00 서울 = 00:00 UTC
   const at = new Date("2026-11-24T00:00:10Z");
@@ -61,6 +61,35 @@ test("예약 등록·발동·삭제", () => {
   assert.equal(saved[0].channel_id, cid, "채널 ID가 문자열 그대로 저장됨");
   assert.equal(bot.handleScheduleCmd(cid, "1", "del 1"), "🗑️ 삭제했어요.");
   assert.equal(bot.handleScheduleCmd(cid, "1", "del 1"), "해당 번호가 없어요.");
+});
+
+test("예약: '오늘 실행함' 기록을 저장하지 못해도 오늘 치는 실행한다", () => {
+  const cid = "save-fail";
+  assert.match(bot.handleScheduleCmd(cid, "1", "매일 10:00 백업해"), /예약했어요/);
+  // 저장이 실패하게 만든다: 저장할 때 쓰는 임시 파일 자리에 폴더를 둔다
+  const blocker = path.join(tmp, "state", "schedules.tmp");
+  fs.mkdirSync(blocker);
+  let due = [];
+  try {
+    due = bot.dueSchedules(new Date("2026-11-25T01:00:10Z")); // 서울 10:00
+    assert.equal(due.length, 1, "저장에 실패했다고 그날 예약이 사라지지 않음");
+    assert.equal(due[0].prompt, "백업해");
+    assert.equal(bot.dueSchedules(new Date("2026-11-25T01:00:40Z")).length, 0, "그래도 같은 날 두 번 실행되지는 않음");
+  } finally {
+    fs.rmSync(blocker, { recursive: true, force: true });
+  }
+  assert.equal(bot.handleScheduleCmd(cid, "1", `del ${due[0]?.id}`), "🗑️ 삭제했어요.");
+});
+
+test("직접 켰는지 알아보기: 'node bot'처럼 확장자 없이 켜도 알아본다", () => {
+  const repo = path.resolve(import.meta.dirname, "..");
+  assert.equal(bot.isMainModule([path.join(repo, "bot.js")]), true);
+  assert.equal(bot.isMainModule([path.join(repo, "bot")]), true, "확장자 없이 (예전에는 아무 말 없이 바로 끝났음)");
+  assert.equal(bot.isMainModule([undefined, path.join(repo, "bot.js")]), true, "pm2가 알려주는 경로");
+  assert.equal(bot.isMainModule([path.join(repo, "ui.js")]), false, "다른 파일");
+  assert.equal(bot.isMainModule([path.join(repo, "없는 파일")]), false);
+  assert.equal(bot.isMainModule([undefined, ""]), false);
+  assert.equal(bot.isMainModule(), false, "시험에서 불러온 것은 직접 켠 것이 아님");
 });
 
 test("메시지 나누기", () => {
@@ -158,7 +187,8 @@ test("승인 요청 문구", () => {
 
 test("진행 상황 메시지는 하나만 올리고 고친다", async () => {
   const ev = [];
-  const ui = { status: async (t) => (ev.push(["status", t]), { edit: async (x) => ev.push(["edit", x]), remove: async () => ev.push(["remove"]) }) };
+  // 상태는 카드로 온다. 카드를 쓸 수 없는 곳에 올리는 글(String)로 확인한다
+  const ui = { status: async (t) => (ev.push(["status", String(t)]), { edit: async (x) => ev.push(["edit", String(x)]), remove: async () => ev.push(["remove"]) }) };
   const p = bot.makeProgress(ui, { interval: 30 });
   p.step("하나");
   await new Promise((r) => setTimeout(r, 15));
@@ -256,7 +286,7 @@ test("리뷰어·중재자가 일하는 동안의 상태 표시와 첫 마디", 
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const ev = [];
   const ui = {
-    status: async (t) => (ev.push(["status", t]), { edit: async () => {}, remove: async () => ev.push(["remove"]) }),
+    status: async (t) => (ev.push(["status", String(t)]), { edit: async () => {}, remove: async () => ev.push(["remove"]) }),
     intro: async (t, who) => ev.push(["intro", t, who]),
   };
   const p = bot.makeProgress(ui, { interval: 10, reportEvery: 0, who: "reviewer" });
@@ -267,14 +297,14 @@ test("리뷰어·중재자가 일하는 동안의 상태 표시와 첫 마디", 
   assert.deepEqual(ev[0], ["intro", "실제 파일로 확인하겠습니다.", "reviewer"], "첫 마디가 상태 메시지보다 먼저, 누구의 말인지와 함께");
   assert.match(ev[1][1], /리뷰어 검토 중/);
   const ev2 = [];
-  const q = bot.makeProgress({ status: async (t) => (ev2.push(t), { edit: async () => {}, remove: async () => {} }) }, { interval: 10, reportEvery: 0, who: "arbiter" });
+  const q = bot.makeProgress({ status: async (t) => (ev2.push(String(t)), { edit: async () => {}, remove: async () => {} }) }, { interval: 10, reportEvery: 0, who: "arbiter" });
   q.intro("첫 마디 수단이 없으면 조용히 넘어감");
   q.step("읽기: b.js");
   await wait(40);
   await q.done();
   assert.match(ev2[0], /중재자 확인 중/);
   const ev3 = [];
-  const o = bot.makeProgress({ status: async (t) => (ev3.push(t), { edit: async () => {}, remove: async () => {} }) }, { interval: 10, reportEvery: 0 });
+  const o = bot.makeProgress({ status: async (t) => (ev3.push(String(t)), { edit: async () => {}, remove: async () => {} }) }, { interval: 10, reportEvery: 0 });
   o.step("읽기: c.js");
   await wait(40);
   await o.done();

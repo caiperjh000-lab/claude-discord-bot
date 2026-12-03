@@ -11,3 +11,5 @@ usage.json
 audit.log
 *.tmp
 logs/
+bot.pid
+gitconfig

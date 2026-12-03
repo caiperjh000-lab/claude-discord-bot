@@ -7,8 +7,9 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { parseEnv } from "node:util";
+import util from "node:util";
 import { generateSecret, otpauthUri, tightenFiles, verifyTotp, workingDirProblems } from "../security.js";
+import { requireNode } from "../version.js";
 
 const BOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -23,6 +24,13 @@ export function parseYesNo(answer, fallback) {
   if (yes(a)) return true;
   if (no(a)) return false;
   return null;
+}
+
+/** 탐색기의 '경로로 복사'나 터미널에 끌어다 놓기로 붙여 넣은 경로는 따옴표로 감싸여 있다. 한 겹 벗긴다. */
+export function unquote(v) {
+  const t = String(v ?? "").trim();
+  const m = t.match(/^(["'])(.*)\1$/);
+  return m ? m[2].trim() : t;
 }
 
 /** 봇 토큰 꼴인지. 문제가 있으면 이유를, 없으면 ""를 돌려준다. */
@@ -94,7 +102,7 @@ export function applyEnv(text, updates) {
 }
 
 /** .env 내용을 { 이름: 값 }으로 읽는다. */
-export const readEnv = (text) => parseEnv(String(text ?? ""));
+export const readEnv = (text) => util.parseEnv(String(text ?? ""));
 
 // ── 설정 항목 설명 (--show와 요약에 씀) ───────────────
 export const ITEMS = [
@@ -231,7 +239,7 @@ export async function runWizard(io, current, defaults, { botDir = BOT_DIR, home 
     say("  봇 폴더와 다른 곳이어야 하고, 홈 폴더 전체는 쓸 수 없어요. 검토 기능은 git 저장소일 때 제대로 동작해요.");
     const defDir = get("WORKING_DIR") || path.join(home, "claude-workspace");
     updates.WORKING_DIR = await askUntil(`  작업 폴더 [${defDir}]: `, (a) => {
-      const dir = path.resolve(expandHome(a || defDir, home));
+      const dir = path.resolve(expandHome(unquote(a) || defDir, home));
       const stateDir = path.resolve(expandHome(get("STATE_DIR") || botDir, home));
       const problems = workingDirProblems(dir, { botDir, stateDir, envFile: path.join(botDir, ".env"), home });
       return problems.length ? { error: problems[0] } : { value: dir };
@@ -396,7 +404,18 @@ async function main() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+/** 이 파일을 직접 실행했는지. 봇 폴더를 링크(심볼릭 링크·정션)로 열었을 때도 알아보도록 실제 경로로 비교한다. */
+function isMain() {
+  if (!process.argv[1]) return false;
+  try {
+    return import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
+}
+
+if (isMain()) {
+  requireNode(); // 오래된 Node.js에서는 .env를 읽고 쓰는 기능이 없다
   main().catch((e) => {
     console.error(`[오류] ${e?.message || e}`);
     process.exit(1);

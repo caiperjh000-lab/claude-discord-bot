@@ -37,7 +37,8 @@ export function fakeClaudeBin(name = "fake-claude-script.cjs") {
     fs.renameSync(built, exe);
     return exe;
   } catch {
-    return null;
+    // 다른 시험이 같은 파일을 먼저 만들어 두었으면 그것을 쓴다
+    return fs.existsSync(exe) ? exe : null;
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }
