@@ -2,6 +2,8 @@
 # 리눅스(와 macOS)에서 디스코드 봇을 켜고 끄는 도구. 봇 폴더의 manage.sh로 부릅니다.
 #
 #   ./manage.sh             메뉴
+#   ./manage.sh setup       설치·설정 도우미: 필요한 프로그램 확인 → 패키지 설치 → 설정 → Claude 로그인 → 켜기
+#   ./manage.sh update      새 버전 받기 (받은 뒤 봇을 다시 켭니다)
 #   ./manage.sh install     컴퓨터를 켜면 자동으로 켜지게 등록하고, 지금 켭니다 (systemd 사용자 서비스)
 #   ./manage.sh uninstall   자동 시작 등록을 지웁니다 (켜져 있으면 끕니다)
 #   ./manage.sh start       터미널을 닫아도 계속 돌도록 뒤에서 켭니다
@@ -14,6 +16,7 @@
 #   run                     자동 시작(systemd)이 쓰는 내부 명령입니다. 직접 쓸 일은 없습니다
 #
 # 관리자 권한(sudo)은 필요 없습니다. 지금 로그인한 사용자 계정으로만 돕니다.
+# 이 파일은 인터넷에서 아무것도 받지 않습니다. 받아서 설치하는 일(setup, update)은 linux-setup.sh가 합니다.
 # macOS의 기본 bash(3.2)에서도 돌도록 새 문법은 쓰지 않습니다.
 set -u
 
@@ -49,24 +52,27 @@ dim() { printf '%s%s%s\n' "$C_DIM" "$*" "$C_OFF"; }
 title() { printf '\n%s%s%s\n' "$C_BOLD" "$*" "$C_OFF"; }
 
 # ── 찾기 ─────────────────────────────────────────────
+# 이 봇을 돌릴 수 있는 버전의 Node.js인지 (기준은 version.js에 있다)
+node_ok() {
+  "$1" -e 'import(require("url").pathToFileURL(process.argv[1]).href).then((v) => process.exit(v.nodeProblem() ? 1 : 0), () => process.exit(1))' "$BOT_DIR/version.js" >/dev/null 2>&1
+}
+
 # Node.js를 찾는다. 자동 시작(systemd, cron)은 내 터미널과 PATH가 달라서, 찾은 위치를 그대로 적어 둔다.
+# 여러 개가 깔려 있으면 봇을 돌릴 수 있는 버전을 고른다 (apt로 깐 오래된 것과 nvm으로 깐 새것이 함께 있는 경우).
 find_node() {
-  local n
-  n=$(command -v node 2>/dev/null)
-  if [ -n "$n" ]; then
-    printf '%s\n' "$n"
-    return 0
-  fi
-  for n in "$HOME/.local/bin/node" /usr/local/bin/node /usr/bin/node /opt/homebrew/bin/node "$HOME/.volta/bin/node"; do
-    if [ -x "$n" ]; then
+  local n first=""
+  for n in "$(command -v node 2>/dev/null)" "$HOME/.local/bin/node" /usr/local/bin/node /usr/bin/node /opt/homebrew/bin/node "$HOME/.volta/bin/node" \
+    "$(printf '%s\n' "${NVM_DIR:-$HOME/.nvm}"/versions/node/*/bin/node | sort -V 2>/dev/null | tail -n 1)"; do # 마지막: nvm으로 설치한 것 중 가장 높은 버전
+    if [ -z "$n" ] || [ ! -x "$n" ]; then continue; fi
+    if [ -z "$first" ]; then first=$n; fi
+    if node_ok "$n"; then
       printf '%s\n' "$n"
       return 0
     fi
   done
-  # nvm으로 설치한 것 중 가장 높은 버전
-  n=$(printf '%s\n' "${NVM_DIR:-$HOME/.nvm}"/versions/node/*/bin/node | sort -V 2>/dev/null | tail -n 1)
-  if [ -n "$n" ] && [ -x "$n" ]; then
-    printf '%s\n' "$n"
+  # 새 버전이 하나도 없으면 찾은 것을 그대로 돌려준다 (버전이 낮다는 안내는 ready가 한다)
+  if [ -n "$first" ]; then
+    printf '%s\n' "$first"
     return 0
   fi
   return 1
@@ -75,7 +81,7 @@ find_node() {
 # 켤 준비가 됐는지: Node.js, 설정 파일, 패키지
 ready() {
   if ! NODE=$(find_node); then
-    err 'Node.js(node)를 찾을 수 없습니다. https://nodejs.org 의 안내대로 설치한 뒤 다시 하세요.'
+    err 'Node.js(node)를 찾을 수 없습니다. ./manage.sh setup 을 하면 설치를 도와줍니다 (직접 설치: https://nodejs.org).'
     return 1
   fi
   # 버전이 너무 낮으면 여기서 이유를 알려준다 (우분투·데비안의 apt 기본 버전은 18)
@@ -89,11 +95,11 @@ ready() {
     warn '⚠ 관리자(root) 계정입니다. 봇이 시키는 작업도 관리자 권한으로 실행되므로, 일반 사용자 계정으로 돌리는 것을 권합니다.'
   fi
   if [ ! -f "$BOT_DIR/.env" ]; then
-    warn '.env가 없습니다. 먼저 봇 폴더에서 npm run setup 으로 설정하세요.'
+    warn '.env가 없습니다. 먼저 ./manage.sh setup 으로 설치·설정을 하세요 (설정만 하려면 봇 폴더에서 npm run setup).'
     return 1
   fi
   if [ ! -d "$BOT_DIR/node_modules/discord.js" ]; then
-    warn '패키지가 설치돼 있지 않습니다. 먼저 봇 폴더에서 npm install 을 하세요.'
+    warn '패키지가 설치돼 있지 않습니다. ./manage.sh setup 을 하거나, 봇 폴더에서 npm install 을 하세요.'
     return 1
   fi
   return 0
@@ -414,11 +420,17 @@ self_test() {
   (cd "$BOT_DIR" && "$NODE" tools/selftest.mjs "$m")
 }
 
+# 설치·설정 도우미와 업데이트는 linux-setup.sh가 한다 (그 파일만 인터넷에서 받아 설치한다)
+helper() { bash "$SCRIPT_DIR/linux-setup.sh" "$@"; }
+
 menu() {
   local c
   while :; do
     title '==== Claude 디스코드 봇 관리 ===='
     show_state
+    if [ ! -f "$BOT_DIR/.env" ] || [ ! -d "$BOT_DIR/node_modules/discord.js" ]; then
+      warn '아직 설치가 끝나지 않았습니다. 8번(설치·설정 도우미)부터 하세요.'
+    fi
     say ''
     say '  1. 켜기'
     say '  2. 끄기'
@@ -427,6 +439,8 @@ menu() {
     say '  5. 컴퓨터를 켜면 자동 시작 등록'
     say '  6. 자동 시작 해제'
     say '  7. 기능 시험 (중재자 포함)'
+    say '  8. 설치·설정 도우미 (처음 설치, 설정 바꾸기)'
+    say '  9. 업데이트 (새 버전 받기)'
     say '  0. 나가기'
     read -r -p '번호: ' c || return 0 # 입력이 끝났으면(터미널이 닫히는 중 등) 나감
     case "$(printf '%s' "$c" | tr -d '[:space:]')" in
@@ -437,11 +451,25 @@ menu() {
     5) install_autostart ;;
     6) uninstall_autostart ;;
     7) self_test ;;
+    8) helper setup ;;
+    9) helper update ;;
     0) return 0 ;;
-    *) say '0~7 중에서 골라 주세요.' ;;
+    *) say '0~9 중에서 골라 주세요.' ;;
     esac
   done
 }
+
+# 설치 도우미(linux-setup.sh)가 위의 함수들을 가져다 쓸 때는 여기서 멈춘다
+if [ "${BOT_LIB_ONLY:-}" = 1 ]; then
+  return 0 2>/dev/null || exit 0
+fi
+
+case "${1:-menu}" in
+setup | update)
+  helper "$1"
+  exit $?
+  ;;
+esac
 
 if ! command -v pgrep >/dev/null 2>&1 || ! command -v ps >/dev/null 2>&1; then
   err '이 도구는 ps와 pgrep이 필요합니다. procps 패키지를 설치하세요 (예: sudo apt install procps).'
@@ -464,7 +492,7 @@ test) self_test ;;
 foreground) foreground ;;
 run) run_bot ;;
 *)
-  say '쓰는 법: ./manage.sh [install | uninstall | start | stop | restart | status | log | test | foreground]'
+  say '쓰는 법: ./manage.sh [setup | update | install | uninstall | start | stop | restart | status | log | test | foreground]'
   say '아무것도 적지 않으면 메뉴가 나옵니다.'
   exit 2
   ;;

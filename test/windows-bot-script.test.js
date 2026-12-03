@@ -13,15 +13,13 @@ test("PowerShell 5.1이 한글을 제대로 읽도록 저장돼 있다", () => {
 });
 
 test("배치 파일은 CRLF이고, 한글보다 먼저 코드 페이지를 UTF-8로 바꾼다", () => {
-  for (const f of ["start.bat", "manage.bat"]) {
-    const t = read(f).toString("utf8");
-    assert.equal(t.replace(/\r\n/g, "").includes("\n"), false, `${f}: LF만 있는 줄이 없어야 함`);
-    const lines = t.split("\r\n");
-    assert.equal(lines[0], "@echo off", f);
-    assert.equal(lines[1], "chcp 65001 >nul", `${f}: 한글 줄보다 먼저 chcp`);
-    assert.match(t, /scripts\\windows-bot\.ps1/, `${f}: 관리 스크립트를 부름`);
-  }
-  assert.match(read("start.bat").toString("utf8"), /windows-bot\.ps1" foreground/);
+  const f = "manage.bat";
+  const t = read(f).toString("utf8");
+  assert.equal(t.replace(/\r\n/g, "").includes("\n"), false, `${f}: LF만 있는 줄이 없어야 함`);
+  const lines = t.split("\r\n");
+  assert.equal(lines[0], "@echo off", f);
+  assert.equal(lines[1], "chcp 65001 >nul", `${f}: 한글 줄보다 먼저 chcp`);
+  assert.match(t, /scripts\\windows-bot\.ps1" %\*/, `${f}: 관리 스크립트를 부르고, 받은 명령을 그대로 넘김`);
 });
 
 test("괄호와 따옴표의 짝이 맞다", () => {

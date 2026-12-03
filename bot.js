@@ -333,7 +333,7 @@ const BESZEL_URL = str("BESZEL_URL");
 
 // ── 보안 ──
 // 인증 앱 코드 잠금: 값이 있으면 봇은 잠긴 채로 시작하고, !unlock 6자리코드 로 풀어야 명령을 받는다.
-// 디스코드 계정이 털려도 휴대폰의 인증 앱 없이는 봇을 쓸 수 없다. (npm run totp-setup 으로 만들기)
+// 디스코드 계정이 털려도 휴대폰의 인증 앱 없이는 봇을 쓸 수 없다. (npm run setup 으로 만들기)
 const TOTP_SECRET = str("TOTP_SECRET").toUpperCase().replace(/\s/g, "");
 const UNLOCK_HOURS = int("UNLOCK_HOURS", 4); // 한 번 풀면 유지되는 시간
 // 채팅 승인에서 '허용'을 누를 때도 코드를 물어봄 (TOTP_SECRET이 있을 때만)
@@ -410,7 +410,7 @@ if (!["skip", "queue"].includes(SCHEDULE_OVERLAP)) {
 }
 if (REMOTE) {
   if (!TOTP_SECRET) {
-    fail("REMOTE=on은 인증 앱 코드 잠금(TOTP_SECRET)이 있어야 켤 수 있습니다. 디스코드 계정이 도용됐을 때 등록한 기기 전부가 위험해지기 때문입니다. npm run totp-setup 으로 먼저 만드세요.");
+    fail("REMOTE=on은 인증 앱 코드 잠금(TOTP_SECRET)이 있어야 켤 수 있습니다. 디스코드 계정이 도용됐을 때 등록한 기기 전부가 위험해지기 때문입니다. npm run setup 으로 먼저 만드세요.");
   }
   if (!APPROVALS) fail("REMOTE=on은 채팅 승인(APPROVALS=on)이 있어야 켤 수 있습니다. 다른 기기에서 실행하는 명령은 하나하나 승인을 받습니다.");
   if (SANDBOX) fail("REMOTE=on과 SANDBOX=true는 함께 쓸 수 없습니다. 샌드박스가 ssh 키와 네트워크를 막기 때문입니다.");
@@ -441,13 +441,13 @@ if (TOTP_SECRET) {
   try {
     if (base32Decode(TOTP_SECRET).length < 10) throw new Error("너무 짧습니다");
   } catch (e) {
-    fail(`TOTP_SECRET이 올바르지 않습니다 (${e.message}). npm run totp-setup 으로 새로 만드세요.`);
+    fail(`TOTP_SECRET이 올바르지 않습니다 (${e.message}). npm run setup 으로 새로 만드세요.`);
   }
   if (UNLOCK_HOURS < 1 || UNLOCK_HOURS > 24) fail("UNLOCK_HOURS는 1~24 사이여야 합니다.");
 } else {
   console.warn(
     "[권장] TOTP_SECRET이 없습니다. 디스코드 계정이 털리면 그 사람이 이 봇으로 PC에 작업을 시킬 수 있어요. " +
-      "npm run totp-setup 으로 인증 앱 잠금을 켜세요.",
+      "npm run setup 으로 인증 앱 잠금을 켜세요.",
   );
 }
 
@@ -2422,7 +2422,7 @@ export function dueSchedules(date = new Date()) {
 }
 
 const REMOTE_OFF_TEXT =
-  "원격 기기 관리가 꺼져 있어요. 켜려면 `.env`에 `REMOTE=on`을 넣으세요. 인증 앱 코드 잠금(`TOTP_SECRET`)과 채팅 승인(`APPROVALS=on`)이 함께 켜져 있어야 해요. 자세한 내용은 README의 \"다른 기기 관리하기\"를 보세요.";
+  "원격 기기 관리가 꺼져 있어요. 켜려면 `.env`에 `REMOTE=on`을 넣으세요. 인증 앱 코드 잠금(`TOTP_SECRET`)과 채팅 승인(`APPROVALS=on`)이 함께 켜져 있어야 해요. 자세한 내용은 docs/remote-access.md의 \"봇으로 다른 기기 관리하기\"를 보세요.";
 
 /** !host add|del 처리. 답장할 문자열을 돌려준다. */
 export function handleHostCmd(authorId, arg) {
@@ -3160,7 +3160,7 @@ export function securityReport(now = Date.now()) {
   const hasShell = anyBash || tools.some((t) => t.startsWith("Bash(")) || APPROVALS;
   const loose = isLooseFile(ENV_FILE);
   const checks = [
-    ok(unlockGate.enabled, `인증 앱 코드 잠금: 켜짐 (풀면 ${UNLOCK_HOURS}시간 유지)`, "인증 앱 코드 잠금: 꺼짐. 디스코드 계정이 도용되면 그 사람이 봇을 쓸 수 있어요. `npm run totp-setup`으로 켜세요."),
+    ok(unlockGate.enabled, `인증 앱 코드 잠금: 켜짐 (풀면 ${UNLOCK_HOURS}시간 유지)`, "인증 앱 코드 잠금: 꺼짐. 디스코드 계정이 도용되면 그 사람이 봇을 쓸 수 있어요. `npm run setup`으로 켜세요."),
     ok(REDACT_SECRETS, "비밀값 가리기: 켜짐", "비밀값 가리기: 꺼짐. 토큰이나 키가 답변에 그대로 올라올 수 있어요."),
     APPROVALS
       ? ok(unlockGate.enabled && APPROVAL_TOTP, "채팅 승인: 켜짐, 허용할 때 코드도 확인", "채팅 승인: 켜짐, 코드 확인 없음. '허용' 한 번이면 작업 폴더 밖의 명령도 실행돼요.")
@@ -3239,7 +3239,7 @@ export async function handleMessage(msg) {
   // ── 인증 앱 코드 잠금 ──
   if (!unlockGate.enabled && (text === "!lock" || text === "!unlock" || text.startsWith("!unlock "))) {
     // 잠금을 쓰지 않는데 잠금 명령이 오면, Claude에게 작업으로 넘기지 않고 켜는 법을 알려준다
-    return msg.reply("인증 앱 코드 잠금을 쓰고 있지 않아요. 켜려면 봇 폴더에서 `npm run totp-setup`을 실행한 뒤 봇을 다시 켜세요.");
+    return msg.reply("인증 앱 코드 잠금을 쓰고 있지 않아요. 켜려면 봇 폴더의 관리 메뉴(manage.bat, 리눅스는 ./manage.sh)에서 설치·설정 도우미를 실행해 코드 잠금을 켠 뒤 봇을 다시 켜세요. (`npm run setup`도 같아요)");
   }
   if (unlockGate.enabled) {
     if (text === "!lock") {
@@ -3634,7 +3634,7 @@ async function start() {
           // 작업 도중에 !lock으로 잠갔으면, 그 뒤에는 '거부'만 누를 수 있다
           if (i.customId === "approve" && unlockGate.enabled && !unlockGate.isUnlocked(i.user.id)) {
             log.warn(`승인 버튼 거부(잠김): user=${i.user.id} channel=${channel.id}`);
-            await i.reply({ content: "봇이 잠겨 있어서 허용할 수 없어요. `!unlock 코드`로 푼 뒤 다시 누르세요.", flags: MessageFlags.Ephemeral }).catch(() => {});
+            await i.reply({ content: "봇이 잠겨 있어서 허용할 수 없어요. `!잠금해제 코드`로 푼 뒤 다시 누르세요.", flags: MessageFlags.Ephemeral }).catch(() => {});
             return false;
           }
           return true;
