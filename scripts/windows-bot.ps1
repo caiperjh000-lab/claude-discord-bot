@@ -211,11 +211,13 @@ function Invoke-SelfTest {
   Write-Host '  4. 전부'
   Write-Host '  0. 돌아가기'
   $modes = @{ '1' = 'check'; '2' = 'flow'; '3' = 'real'; '4' = 'all' }
-  $m = $modes[(Read-Host '번호')]
+  $c = Read-Host '번호'
+  if ($null -eq $c) { return }
+  $m = $modes[$c.Trim()]
   if (-not $m) { return }
   if ($m -eq 'real' -or $m -eq 'all') {
     $yes = Read-Host '실제 Claude 시험은 Claude 사용량이 듭니다 (실행 5~8회). 계속할까요? [y/N]'
-    if ($yes -notmatch '^[yY]') { return }
+    if ($null -eq $yes -or $yes.Trim() -notmatch '^[yY]') { return }
   }
   Push-Location $BotDir
   try {
@@ -240,7 +242,8 @@ function Show-Menu {
     Write-Host '  7. 기능 시험 (중재자 포함)'
     Write-Host '  0. 나가기'
     $c = Read-Host '번호'
-    switch ($c) {
+    if ($null -eq $c) { return }  # 입력이 끝났으면(창이 닫히는 중 등) 나감
+    switch ($c.Trim()) {
       '1' { Start-Bot }
       '2' { Stop-Bot }
       '3' { Stop-Bot; Start-Bot }
