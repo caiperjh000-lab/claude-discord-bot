@@ -659,6 +659,12 @@ const guideText = () => REPORT_GUIDE_TEXT + (REMOTE ? remoteGuide(hosts, SELF) :
 export const usage = loadJson(USAGE_FILE, {}); // 날짜 → 합계
 export const running = new Map(); // 채널 ID → 실행 중인 프로세스
 export const cancelled = new Set();
+// 봇을 끄는 중이면 참. 끄는 중에는 Claude를 새로 띄우지 않는다.
+// (하던 작업을 멈추면 같은 채널에서 기다리던 작업이 곧바로 시작되는데, 봇은 곧 꺼지므로 그 작업이 주인 없이 남는다.)
+let stopping = false;
+export const setStopping = (v = true) => void (stopping = v);
+// !잠금을 할 때마다 올라가는 번호. 차례를 기다리던 작업이 잠근 뒤에 시작되지 않게 한다.
+let lockEpoch = 0;
 // 채널 ID → 지금 실행 중인 작업이 디스코드에 진행 상황을 올리거나 승인을 물을 때 쓰는 함수 묶음
 //   status(text) → { edit(text), remove() }   상태 메시지를 올리고, 고치고, 지운다
 //   ask({ text, signal }) → { allow, by }     버튼으로 허용·거부를 묻는다 (사용자와 대화 중인 작업에만 있음)
@@ -728,7 +734,13 @@ export async function stopProc(child, graceMs = 5000) {
 /** 채널에서 돌고 있는 작업을 멈춘다. 멈출 작업이 없었으면 false. (!중단 명령과 [중단] 버튼이 함께 쓴다) */
 export async function cancelRun(cid) {
   const child = running.get(cid);
-  if (!child) return false;
+  if (!child) {
+    // 검토의 단계 사이(리뷰어가 끝나고 오너가 고치기 시작하기 전 등)에는 돌고 있는 Claude가 없다.
+    // 그때 중단하면, 표시만 해 두어 다음 단계가 시작되지 않게 한다 (runClaude가 시작할 때 이 표시를 본다).
+    if (!locks.get(cid)?.locked) return false;
+    cancelled.add(cid);
+    return true;
+  }
   cancelled.add(cid);
   await stopProc(child);
   return true;
@@ -1224,6 +1236,11 @@ export async function runClaude(cid, prompt, opts = {}) {
     retried = false,
   } = opts;
 
+  // 끄는 중이거나, 단계 사이에 중단을 받았으면 Claude를 띄우지 않는다
+  if (stopping || cancelled.has(cid)) {
+    cancelled.delete(cid);
+    return { text: "🛑 중단됨", ok: false, rec: null, cancelled: true };
+  }
   if (DAILY_RUN_LIMIT && runsToday() >= DAILY_RUN_LIMIT) {
     return { text: `🚫 오늘 실행 한도(${DAILY_RUN_LIMIT}회)에 도달했어요.`, ok: false, rec: null };
   }
@@ -2397,7 +2414,9 @@ export function dueSchedules(date = new Date()) {
   const due = schedules.filter((s) => s.time === now.hm && s.days.includes(now.weekday) && s.last_run !== now.date);
   if (due.length) {
     for (const s of due) s.last_run = now.date;
-    saveJson(SCHEDULES_FILE, schedules);
+    // 저장에 실패해도 오늘 치는 실행한다 (실패는 로그에 남는다). 여기서 오류를 내면 이미 '오늘 실행함'으로
+    // 표시된 뒤라, 다음 확인 때는 대상에서 빠져 그날 예약이 통째로 사라진다.
+    trySave(SCHEDULES_FILE, schedules);
   }
   return due;
 }
@@ -3023,18 +3042,21 @@ const CARD_REFUSED = new Set([50006, 50013, 50035]);
  */
 export async function sendOut(deliver, out, { embed = true, mention = null } = {}) {
   const safe = R(out);
-  if (!isCard(safe)) return deliver(toDiscord(safe, { mention }));
-  let buttons = safe.toComponents();
-  if (embed) {
-    try {
-      return await deliver(toDiscord(safe, { mention }));
-    } catch (e) {
-      if (!CARD_REFUSED.has(e?.code)) throw e;
-      log.warn(`카드로 올리지 못해 글로 올립니다 (${e.code}): ${e.message}`);
-      buttons = []; // 디스코드가 거절한 뒤에는 가장 단순한 꼴(글만)로 올린다
+  let buttons = [];
+  if (isCard(safe)) {
+    buttons = safe.toComponents();
+    if (embed) {
+      try {
+        return await deliver(toDiscord(safe, { mention }));
+      } catch (e) {
+        if (!CARD_REFUSED.has(e?.code)) throw e;
+        log.warn(`카드로 올리지 못해 글로 올립니다 (${e.code}): ${e.message}`);
+        buttons = []; // 디스코드가 거절한 뒤에는 가장 단순한 꼴(글만)로 올린다
+      }
     }
   }
-  const parts = chunk(String(safe));
+  // 글로 올린다. 디스코드의 글자 수 제한(2,000자)을 넘지 않게 나눠 올리고, 버튼과 부르기는 마지막 조각에만 단다.
+  const parts = chunk(String(safe ?? ""));
   let last;
   for (let i = 0; i < parts.length; i++) {
     const end = i === parts.length - 1;
@@ -3042,6 +3064,22 @@ export async function sendOut(deliver, out, { embed = true, mention = null } = {
     last = await deliver(end && buttons.length ? { ...payload, components: buttons } : payload);
   }
   return last;
+}
+
+/**
+ * 답장 자리가 하나뿐인 곳(슬래시 명령의 답장)에 쓰는 보내기 함수를 만든다.
+ * 처음으로 올라간 조각만 first로 보내고, 그 뒤 조각은 rest로 보낸다.
+ * (답장 자리를 고쳐 쓰는 식이라, 여러 조각을 모두 first로 보내면 마지막 조각만 남는다.)
+ * first가 실패하면(카드를 거절당한 경우 등) 그 자리는 아직 비어 있으므로 다음 조각을 다시 first로 보낸다.
+ */
+export function firstThen(first, rest) {
+  let used = false;
+  return async (payload) => {
+    if (used) return rest(payload);
+    const sent = await first(payload);
+    used = true;
+    return sent;
+  };
 }
 
 /** !상태: 지금 설정과 이 채널의 작업 상태를 카드로 보여준다. */
@@ -3188,6 +3226,7 @@ export function securityReport(now = Date.now()) {
  */
 export async function handleMessage(msg) {
   const cid = msg.channelId;
+  const epoch = lockEpoch; // 이 요청을 받은 뒤에 !잠금이 있었는지 알아보려고 적어 둔다
   let text = normalizeCommand(msg.text); // 한국어 명령(!검토 등)을 영어 명령으로
   const attachments = msg.attachments || [];
   log.info(
@@ -3205,12 +3244,15 @@ export async function handleMessage(msg) {
   if (unlockGate.enabled) {
     if (text === "!lock") {
       unlockGate.lockAll(); // 계정 도용이 의심될 때 바로 쓰는 명령이라, 허용된 모든 사용자를 잠근다
+      lockEpoch++; // 차례를 기다리던 작업도 시작되지 않게 한다 (시작할 때 이 번호가 달라졌는지 본다)
       // 하던 작업도 모두 멈춘다 (도용한 사람이 시켜 둔 작업이 잠근 뒤에도 계속 돌지 않게)
       const stopped = running.size;
       for (const [c, child] of running) {
         cancelled.add(c);
         stopProc(child);
       }
+      // 검토의 단계 사이라서 지금 돌고 있는 Claude가 없는 작업도 다음 단계로 넘어가지 않게 표시해 둔다
+      for (const [c, m] of locks) if (m.locked) cancelled.add(c);
       setSchedulesPaused(true, msg.authorId); // 예약 작업도 다시 풀 때까지 멈춘다
       log.info(`잠금: user=${msg.authorId} (하던 작업 ${stopped}개 중단, 예약 작업 멈춤)`);
       return msg.reply(
@@ -3324,6 +3366,12 @@ export async function handleMessage(msg) {
   };
 
   await lock.run(async () => {
+    if (epoch !== lockEpoch) {
+      // 차례를 기다리는 사이에 !잠금이 있었다. 도용한 사람이 줄 세워 둔 작업일 수 있으므로 시작하지 않는다.
+      log.warn(`잠근 뒤라 기다리던 작업을 시작하지 않음: user=${msg.authorId} channel=${cid}`);
+      await msg.reply("🔒 기다리는 사이에 봇이 잠겨서 이 작업은 시작하지 않았어요. 잠금을 푼 뒤 다시 보내 주세요.").catch(() => {});
+      return;
+    }
     const stopTyping = msg.typing();
     typingCtl = stopTyping;
     // 봇이 메시지를 보내면 디스코드가 '입력하고 있어요' 표시를 지운다.
@@ -3374,6 +3422,7 @@ export async function handleMessage(msg) {
       await post(`❌ 봇 내부 오류: \`${e?.name}: ${e?.message}\``).catch(() => {});
     } finally {
       uis.delete(cid);
+      cancelled.delete(cid); // 단계 사이에 받은 중단 표시가 다음 작업으로 넘어가지 않게
       stopTyping();
     }
   });
@@ -3421,6 +3470,11 @@ export async function runScheduled(s, send, typing, { status, sendAs, batch = Sy
 
 async function runScheduledLocked(s, cid, send, typing, status, mine, sendAs) {
   await lockFor(cid).run(async () => {
+    if (schedulesPaused) {
+      // 차례를 기다리는 사이에 !잠금으로 예약 작업이 멈췄다
+      log.warn(`예약 건너뜀: #${s.id} channel=${cid} (기다리는 사이에 잠금으로 예약 작업이 멈춤)`);
+      return;
+    }
     mine.id = s.id;
     const stopTyping = typing?.() ?? (() => {});
     const post = async (text, who) => {
@@ -3462,6 +3516,7 @@ async function runScheduledLocked(s, cid, send, typing, status, mine, sendAs) {
       await post(`❌ 예약 작업 \`#${s.id}\` 중 오류: \`${e?.name}: ${e?.message}\``).catch(() => {});
     } finally {
       uis.delete(cid);
+      cancelled.delete(cid); // 단계 사이에 받은 중단 표시가 다음 작업으로 넘어가지 않게
       stopTyping();
     }
   });
@@ -3484,6 +3539,9 @@ async function start() {
     partials: [Partials.Channel], // DM을 받으려면 필요
     // Claude의 답장에 @everyone 같은 글자가 있어도 실제 멘션이 되지 않게 함
     allowedMentions: { parse: [], repliedUser: true },
+    // 답장할 원래 메시지가 지워졌어도(잠금해제 코드를 지운 뒤, 작업 중에 사용자가 지운 경우) 답은 그대로 올린다.
+    // 기본값(true)에서는 디스코드가 답장을 거절해서 아무 답도 가지 않는다.
+    failIfNotExists: false,
   });
   let closing = false; // 끄는 중 (종료 신호를 받은 뒤)
 
@@ -3717,12 +3775,13 @@ async function start() {
       .then((cmds) => log.info(`슬래시 명령어 ${cmds.size}개 등록 (/도움말, /검토 …)`))
       .catch((e) => log.warn(`슬래시 명령어를 등록하지 못했어요 (느낌표 명령어는 그대로 됩니다): ${e.message}`));
     setInterval(() => {
+      if (closing) return; // 끄는 중에는 예약 작업을 새로 시작하지 않는다 (오늘 실행한 것으로 표시하지도 않는다)
       const batch = Symbol("batch"); // 같은 시각에 걸린 예약들은 한 묶음으로 차례로 실행
       let due = [];
       try {
         due = dueSchedules();
       } catch (e) {
-        // 예약 파일을 저장하지 못한 경우 등. 여기서 오류가 새면 봇 전체가 꺼지므로 기록만 하고 다음 차례에 다시 본다.
+        // 여기서 오류가 새면 봇 전체가 꺼지므로 기록만 하고 다음 차례에 다시 본다.
         log.error("예약 확인 중 오류", e);
       }
       for (const s of due) {
@@ -3822,14 +3881,17 @@ async function start() {
         const what = it.commandName === "검토" ? "🔍 검토 요청" : "📝 요청";
         await it.editReply(R(`**${what}**\n>>> ${clip(String(opt("내용")), 1800)}`));
       }
+      // 답장 자리를 쓴 뒤에 올릴 곳: 잠금 해제의 답은 나만 보이게, 그 밖에는 채널에 (채널을 모르면 답장에 이어서)
+      const more = secret ? (p) => it.followUp({ ...p, flags: MessageFlags.Ephemeral }) : channel ? (p) => channel.send(p) : (p) => it.followUp(p);
       const out = async (t) => {
         if (first && Date.now() - started < 14 * 60_000) {
           first = false;
-          return sendOut((p) => it.editReply(p), t); // 슬래시 답장에는 권한과 상관없이 카드를 쓸 수 있다
+          // 슬래시 답장에는 권한과 상관없이 카드를 쓸 수 있다.
+          // 글이 길어 여러 조각으로 나뉘면 첫 조각만 답장 자리에 쓰고 나머지는 이어서 올린다.
+          return sendOut(firstThen((p) => it.editReply(p), more), t);
         }
         first = false;
-        if (secret) return sendOut((p) => it.followUp({ ...p, flags: MessageFlags.Ephemeral }), t);
-        return channel ? sendOut((p) => channel.send(p), t, { embed }) : sendOut((p) => it.followUp(p), t);
+        return sendOut(more, t, { embed: secret || embed }); // 나만 보이는 답장에는 권한과 상관없이 카드를 쓸 수 있다
       };
       await handleMessage({
         text,
@@ -3862,6 +3924,7 @@ async function start() {
   const shutdown = async (sig) => {
     if (closing) return;
     closing = true;
+    setStopping(); // 하던 작업을 멈춘 자리에, 같은 채널에서 기다리던 작업이 새로 시작되지 않게
     setTimeout(() => process.exit(0), 10_000).unref(); // 어떤 경우에도 10초 안에는 끈다
     log.info(`종료 신호(${sig}): ${running.size ? `하던 작업 ${running.size}개를 멈추고 ` : ""}봇을 끕니다.`);
     try {
@@ -3973,13 +4036,16 @@ export function startHint(e) {
  * pm2는 자기 실행기에서 이 파일을 불러오므로(pm_exec_path), 그것도 직접 실행으로 본다.
  * 그렇게 하지 않으면 `pm2 start bot.js`가 아무 말 없이 바로 끝난다.
  */
-function isMainModule() {
-  for (const entry of [process.argv[1], process.env.pm_exec_path]) {
+export function isMainModule(entries = [process.argv[1], process.env.pm_exec_path]) {
+  for (const entry of entries) {
     if (!entry) continue;
-    try {
-      if (import.meta.url === pathToFileURL(fs.realpathSync(entry)).href) return true;
-    } catch {
-      /* 없는 경로 */
+    // 'node bot'처럼 확장자 없이 켰을 때는 .js를 붙여서도 본다 (안 그러면 아무 말 없이 바로 끝난다)
+    for (const file of [entry, `${entry}.js`]) {
+      try {
+        if (import.meta.url === pathToFileURL(fs.realpathSync(file)).href) return true;
+      } catch {
+        /* 없는 경로 */
+      }
     }
   }
   return false;

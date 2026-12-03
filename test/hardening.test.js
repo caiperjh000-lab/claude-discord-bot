@@ -110,14 +110,22 @@ test("첨부 폴더가 링크로 바뀌어 있으면 따라가지 않는다 (작
   assert.equal(fs.readdirSync(dir).length, 1, "새 그림은 정상 저장");
 });
 
-test("!lock은 하던 작업도 멈춘다", needsFake, async () => {
+test("!lock은 하던 작업도 멈추고, 차례를 기다리던 작업도 시작하지 않는다", needsFake, async () => {
   const busy = say("HANG", { cid: "c2" });
   for (let i = 0; i < 100 && bot.running.size === 0; i++) await new Promise((r) => setTimeout(r, 30));
   assert.equal(bot.running.size, 1);
+  // 같은 채널에 하나 더 시켜 둔다. 앞의 작업이 끝나기를 기다리는 중이다.
+  const queued = say("기다리는 작업", { cid: "c2" });
   const r = await say("!lock");
   assert.match(r, /잠갔어요\. 하던 작업 1개도 멈췄어요/);
   assert.match(await busy, /중단됨/);
+  // 계정이 털렸을 때 쓰는 명령이므로, 도용한 사람이 줄 세워 둔 작업이 잠근 뒤에 시작되면 안 된다
+  const q = await queued;
+  assert.match(q, /이전 작업이 끝나면 이어서 할게요/);
+  assert.match(q, /기다리는 사이에 봇이 잠겨서 이 작업은 시작하지 않았어요/);
+  assert.doesNotMatch(q, /(^|\n)ok/, "Claude를 띄우지 않음");
   assert.equal(bot.running.size, 0);
+  assert.equal(bot.cancelled.size, 0, "중단 표시가 다음 작업으로 넘어가지 않음");
   assert.match(await say("안녕"), /잠겨 있어요/);
 });
 

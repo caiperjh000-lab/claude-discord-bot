@@ -153,6 +153,12 @@ test("예약 목록: 있으면 카드, 없으면 한 줄, 너무 길면 글", as
   const [long] = await ask("!예약 목록", "cards-2");
   assert.equal(typeof long, "string", "카드 한 장에 다 안 들어가면 글로 (잘리지 않게)");
   assert.equal(long.split("\n").length, 46);
+  // 그 긴 글은 디스코드의 글자 수 제한에 맞게 여러 메시지로 나뉘어 올라간다
+  const sent = [];
+  await bot.sendOut(async (p) => void sent.push(p), long);
+  assert.ok(sent.length > 1, "한 메시지로 보내면 디스코드가 거절한다");
+  for (const p of sent) checkPayload(p, "긴 예약 목록");
+  assert.equal(sent.map((p) => p.content).join(""), long, "빠진 글자가 없음");
 });
 
 test("검토 결과 카드: 완료·미완료·중단을 색으로 구분", () => {
@@ -264,6 +270,37 @@ test("카드 올리기: 카드를 쓸 수 있으면 카드로, 권한이 없으�
     assert.equal(d.sent.length, 2);
     assert.doesNotMatch(JSON.stringify(d.sent), /sk-ant-api03/);
   }
+});
+
+test("긴 글은 카드가 아니어도 나눠 올리고, 슬래시 답장에서는 첫 조각만 답장 자리에 쓴다", async () => {
+  const long = "나".repeat(4500);
+  const sent = [];
+  await bot.sendOut(async (p) => (sent.push(p), { id: sent.length }), long, { mention: "42" });
+  assert.equal(sent.length, 3);
+  for (const p of sent) checkPayload(p, "나눠 올린 글");
+  assert.equal(sent.map((p) => p.content.replace("\n-# <@42>", "")).join(""), long, "빠진 글자가 없음");
+  assert.deepEqual(sent.map((p) => p.content.includes("<@42>")), [false, false, true], "부르기는 마지막 조각에만");
+
+  // 슬래시 명령의 답장 자리는 하나뿐이다: 첫 조각만 거기에 쓰고, 나머지는 이어서 올린다
+  let slot = [];
+  let follow = [];
+  const rest = async (p) => void follow.push(p);
+  await bot.sendOut(bot.firstThen(async (p) => void slot.push(p), rest), long);
+  assert.equal(slot.length, 1, "답장 자리를 여러 번 고쳐 쓰지 않음 (그러면 마지막 조각만 남는다)");
+  assert.equal(follow.length, 2);
+  assert.equal([...slot, ...follow].map((p) => p.content).join(""), long);
+
+  // 답장 자리가 카드를 거절하면, 글로 바꾼 첫 조각을 다시 답장 자리에 쓴다 ('생각 중…'이 남지 않게)
+  slot = [];
+  follow = [];
+  const first = async (p) => {
+    if (p.embeds?.length) throw Object.assign(new Error("Invalid Form Body"), { code: 50035 });
+    slot.push(p);
+  };
+  await bot.sendOut(bot.firstThen(first, rest), new Card({ title: "긴 글", body: "다".repeat(4000) }));
+  assert.equal(slot.length, 1);
+  assert.equal(follow.length, 2);
+  assert.ok(slot[0].content.startsWith("**긴 글**"));
 });
 
 test("판정 줄 떼어 내기", () => {

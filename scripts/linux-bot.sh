@@ -99,14 +99,33 @@ ready() {
   return 0
 }
 
+# 프로세스의 명령줄과 이름. 리눅스에서는 /proc에서 바로 읽는다:
+# ps는 화면 폭(COLUMNS)에 맞춰 명령줄을 자를 수 있고, BusyBox(Alpine 등)의 ps에는 -p 가 없다.
+# 잘리거나 못 읽으면 켜진 봇을 못 찾아서, 봇을 하나 더 켜거나 끄지 못하게 된다.
+proc_args() {
+  if [ -r "/proc/$1/cmdline" ]; then
+    { tr '\0' ' ' <"/proc/$1/cmdline"; } 2>/dev/null | sed 's/ $//'
+  else
+    ps -ww -p "$1" -o args= 2>/dev/null
+  fi
+}
+proc_comm() {
+  if [ -r "/proc/$1/comm" ]; then
+    cat "/proc/$1/comm" 2>/dev/null
+  else
+    ps -p "$1" -o comm= 2>/dev/null
+  fi
+}
+
 # 이 폴더의 봇(node bot.js)이 돌고 있는 프로세스 번호들.
 # 이 도구로 켠 것(절대 경로)과, 봇 폴더에서 npm start나 node bot.js로 켠 것을 모두 찾는다.
 bot_pids() {
   local pid args comm first cwd
   for pid in $(pgrep -f 'bot\.js' 2>/dev/null); do
-    args=$(ps -p "$pid" -o args= 2>/dev/null) || continue
+    args=$(proc_args "$pid")
+    if [ -z "$args" ]; then continue; fi # 그 사이에 끝난 프로세스
     # node로 돌고 있는 것만 (npm이 띄운 'sh -c node bot.js' 같은 껍데기는 뺀다)
-    comm=$(ps -p "$pid" -o comm= 2>/dev/null)
+    comm=$(proc_comm "$pid")
     first=${args%% *}
     case "${comm##*/}:${first##*/}" in node:* | nodejs:* | MainThread:* | *:node | *:nodejs) ;; *) continue ;; esac
     case "$args" in

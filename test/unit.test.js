@@ -63,6 +63,35 @@ test("예약 등록·발동·삭제", () => {
   assert.equal(bot.handleScheduleCmd(cid, "1", "del 1"), "해당 번호가 없어요.");
 });
 
+test("예약: '오늘 실행함' 기록을 저장하지 못해도 오늘 치는 실행한다", () => {
+  const cid = "save-fail";
+  assert.match(bot.handleScheduleCmd(cid, "1", "매일 10:00 백업해"), /예약했어요/);
+  // 저장이 실패하게 만든다: 저장할 때 쓰는 임시 파일 자리에 폴더를 둔다
+  const blocker = path.join(tmp, "state", "schedules.tmp");
+  fs.mkdirSync(blocker);
+  let due = [];
+  try {
+    due = bot.dueSchedules(new Date("2026-11-25T01:00:10Z")); // 서울 10:00
+    assert.equal(due.length, 1, "저장에 실패했다고 그날 예약이 사라지지 않음");
+    assert.equal(due[0].prompt, "백업해");
+    assert.equal(bot.dueSchedules(new Date("2026-11-25T01:00:40Z")).length, 0, "그래도 같은 날 두 번 실행되지는 않음");
+  } finally {
+    fs.rmSync(blocker, { recursive: true, force: true });
+  }
+  assert.equal(bot.handleScheduleCmd(cid, "1", `del ${due[0]?.id}`), "🗑️ 삭제했어요.");
+});
+
+test("직접 켰는지 알아보기: 'node bot'처럼 확장자 없이 켜도 알아본다", () => {
+  const repo = path.resolve(import.meta.dirname, "..");
+  assert.equal(bot.isMainModule([path.join(repo, "bot.js")]), true);
+  assert.equal(bot.isMainModule([path.join(repo, "bot")]), true, "확장자 없이 (예전에는 아무 말 없이 바로 끝났음)");
+  assert.equal(bot.isMainModule([undefined, path.join(repo, "bot.js")]), true, "pm2가 알려주는 경로");
+  assert.equal(bot.isMainModule([path.join(repo, "ui.js")]), false, "다른 파일");
+  assert.equal(bot.isMainModule([path.join(repo, "없는 파일")]), false);
+  assert.equal(bot.isMainModule([undefined, ""]), false);
+  assert.equal(bot.isMainModule(), false, "시험에서 불러온 것은 직접 켠 것이 아님");
+});
+
 test("메시지 나누기", () => {
   assert.deepEqual(bot.chunk(""), [""]);
   assert.deepEqual(bot.chunk("abcdef", 4), ["abcd", "ef"]);

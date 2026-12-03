@@ -44,7 +44,8 @@ function Get-BotProcess {
   if (Test-Path -LiteralPath $pidFile) { $known = "$(Get-Content -LiteralPath $pidFile -TotalCount 1)".Trim() }
   Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object {
     $cl = $_.CommandLine
-    $cl -and ($cl -match $escaped -or ($known -and "$($_.ProcessId)" -eq $known -and $cl -match '(^|[\s"])bot\.js"?\s*$'))
+    # 봇을 켜 주는 실행기(run-logged.cjs)도 명령줄에 봇의 경로가 있지만 봇이 아니다. 봇이 끝나면 함께 끝난다.
+    $cl -and $cl -notmatch 'run-logged\.cjs' -and ($cl -match $escaped -or ($known -and "$($_.ProcessId)" -eq $known -and $cl -match '(^|[\s"])bot\.js"?\s*$'))
   }
 }
 
@@ -119,7 +120,9 @@ function Invoke-Run {
   if (@(Get-BotProcess).Count -gt 0) { return }  # 이미 켜져 있으면 하나 더 켜지 않음
   # 봇을 켜고 로그 파일에 남기는 일은 run-logged.cjs가 한다.
   # (PowerShell의 Start-Process는 폴더 이름에 [ ] 가 있으면 로그 파일을 만들지 못한다.)
-  & (Get-NodeExe) (Join-Path $BotDir 'scripts\run-logged.cjs')
+  # 봇의 경로($BotJs)를 그대로 넘긴다: Get-BotProcess가 명령줄에서 이 경로를 찾아 이 폴더의 봇을 알아본다.
+  # 넘기지 않으면 링크(정션)로 연 폴더에서 경로가 달라져, 켜 놓고도 "꺼져 있음"으로 보이고 봇이 두 개 켜진다.
+  & (Get-NodeExe) (Join-Path $BotDir 'scripts\run-logged.cjs') $BotJs
 }
 
 function Start-Bot {

@@ -70,23 +70,30 @@ const CR_NO = "앞선 지적이 하나도 해결되지 않았어요.\nPROGRESS: 
 const v = (n) => ({ "calc.js": `export const add = (a, b) => a + b; // v${n}\n` });
 
 let seq = 0;
-/** 대본을 넣고 '!review' 요청을 보낸 뒤, 올라온 글과 Claude 호출 기록을 돌려준다. */
-async function run(script) {
+/**
+ * 대본을 넣고 '!review' 요청을 보낸 뒤, 올라온 글과 Claude 호출 기록을 돌려준다.
+ * onPost({ who, t, cid })는 글이 하나 올라올 때마다 불린다 (작업 도중에 끼어드는 시험에 쓴다).
+ */
+async function run(script, { text = "!review calc.js의 add 고쳐줘", cid = `flow-${++seq}`, onPost } = {}) {
   git("checkout", "-q", "--", ".");
   git("clean", "-qfd");
   for (const f of fs.readdirSync(fakeState)) fs.rmSync(path.join(fakeState, f));
   fs.writeFileSync(scriptFile, JSON.stringify(script));
   const posts = [];
-  const push = (who) => async (t) => void posts.push({ who, t: String(t) });
+  const add = async (who, t) => {
+    posts.push({ who, t: String(t) });
+    await onPost?.({ who, t: String(t), cid });
+  };
+  const push = (who) => (t) => add(who, t);
   await bot.handleMessage({
-    text: "!review calc.js의 add 고쳐줘",
-    channelId: `flow-${++seq}`,
+    text,
+    channelId: cid,
     authorId: "1",
     attachments: [],
     reply: push("bot"),
     send: push("bot"),
     typing: () => () => {},
-    sendAs: async (who, t) => (posts.push({ who, t: String(t) }), true),
+    sendAs: async (who, t) => (await add(who, t), true),
   });
   const callsFile = path.join(fakeState, "calls.jsonl");
   const calls = fs.existsSync(callsFile) ? fs.readFileSync(callsFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
@@ -175,6 +182,56 @@ test("중재자가 판정 형식을 지키지 않으면 미완료로 알린다",
   });
   assert.equal(r.roles.at(-1), "arbiter");
   assert.match(r.all, /중재자가 판정을 내리지 못했어요/);
+});
+
+test("단계 사이에 중단하면 다음 단계로 넘어가지 않는다", { skip }, async () => {
+  const script = {
+    owner: [{ text: "고쳤어요", write: v(1) }, { text: "다시 고쳤어요", write: v(2) }],
+    review: [{ text: CR }, { text: "좋아요.\nVERDICT: APPROVED" }],
+  };
+  const cid = "flow-stop-between";
+  let stopped = null;
+  const r = await run(script, {
+    cid,
+    // 리뷰어의 수정 요청이 올라온 때 = 리뷰어는 끝났고 오너는 아직 고치기 시작하지 않은 때 (돌고 있는 Claude가 없다).
+    // 예전에는 이때 !중단이나 [중단] 버튼을 누르면 "실행 중인 작업이 없어요"라고만 하고 검토가 끝까지 돌았다.
+    onPost: async ({ who, t }) => {
+      if (who === "reviewer" && /수정 요청/.test(t)) stopped = await bot.cancelRun(cid);
+    },
+  });
+  assert.equal(stopped, true, "돌고 있는 Claude가 없어도 중단을 받아 준다");
+  assert.deepEqual(r.roles, ["owner", "review"], "오너의 다음 작업을 시작하지 않음");
+  assert.match(r.all, /🛑 \*\*작업 중단\*\*/);
+  assert.doesNotMatch(r.all, /작업 완료/);
+  assert.equal(bot.cancelled.has(cid), false, "중단 표시는 그 작업에서 끝난다");
+
+  // 같은 채널의 다음 작업은 평소처럼 돈다
+  const next = await run({ owner: [{ text: "고쳤어요", write: v(3) }], review: [{ text: "좋아요.\nVERDICT: APPROVED" }] }, { cid });
+  assert.deepEqual(next.roles, ["owner", "review"]);
+  assert.match(next.all, /리뷰어가 승인했어요/);
+
+  // 작업이 없는 채널에서는 예전처럼 "멈출 작업이 없음"
+  assert.equal(await bot.cancelRun("flow-idle"), false);
+  assert.equal(bot.cancelled.has("flow-idle"), false);
+});
+
+test("봇을 끄는 중에는 Claude를 새로 띄우지 않는다", { skip }, async () => {
+  // 끌 때 하던 작업을 멈추면, 같은 채널에서 차례를 기다리던 작업이 곧바로 시작된다.
+  // 봇은 곧 꺼지므로 그렇게 시작된 Claude는 주인 없이 남아 계속 돈다 (리눅스) — 그래서 끄는 중에는 띄우지 않는다.
+  const script = { owner: [{ text: "고쳤어요", write: v(1) }], review: [{ text: "좋아요.\nVERDICT: APPROVED" }] };
+  bot.setStopping(true);
+  try {
+    const review = await run(script);
+    assert.deepEqual(review.roles, [], "검토 작업: Claude를 한 번도 띄우지 않음");
+    assert.match(review.all, /🛑 \*\*작업 중단\*\*/);
+    const plain = await run(script, { text: "calc.js 설명해줘" });
+    assert.deepEqual(plain.roles, [], "보통 작업도 마찬가지");
+    assert.match(plain.all, /🛑 중단됨/);
+  } finally {
+    bot.setStopping(false);
+  }
+  const after = await run(script);
+  assert.deepEqual(after.roles, ["owner", "review"], "끄는 중이 아니면 평소처럼 돈다");
 });
 
 test("리뷰어·중재자는 읽기 도구만 받고, 승인 없이 거부(dontAsk)로 돈다", { skip }, async () => {
