@@ -91,6 +91,7 @@ npm start
 
 `로그인: 봇이름`이 보이면 성공입니다. 디스코드에서 봇에게 DM으로 `!help`를 보내 보세요.
 
+- **다음부터 켤 때**: 새 PowerShell 창은 `C:\WINDOWS\system32` 같은 다른 폴더에서 열리므로, 바로 `npm start`를 치면 `Could not read package.json` 오류가 납니다. `cd 봇폴더` 후 `npm start`를 하거나, 봇 폴더의 **`start.bat`을 더블클릭**하세요. 바탕화면에 바로 가기를 만들어 두면 편합니다.
 - `npm install -g`로 설치한 Claude Code는 `claude.cmd` 배치 파일이라 봇이 직접 실행하지 못합니다. 그 경우 `.env`의 `CLAUDE_BIN`에 `claude.exe`의 전체 경로를 넣으세요. (`where.exe claude`로 확인)
 - 봇은 `claude`를 PATH에서 먼저 찾고, 없으면 공식 설치 위치인 `%USERPROFILE%\.local\bin\claude.exe`도 찾습니다. 그래서 설치 직후 PATH가 아직 반영되지 않은 창에서 켜도 됩니다.
 - 1번의 `Set-ExecutionPolicy`를 건너뛰었다가 `npm`이 "스크립트를 실행할 수 없다"며 막히면, 그 줄을 한 번 실행한 뒤 다시 하세요.
@@ -224,6 +225,8 @@ npm start
 ```
 
 `로그인: 봇이름` 로그가 보이면 성공입니다. 이어서 터미널에 **현재 설정 요약**(작업 폴더, 알림, 검토, 보안 기능이 켜졌는지)이 나옵니다. 디스코드에서 봇에게 DM으로 `!help`를 보내 보세요. 끌 때는 `Ctrl+C`를 누릅니다.
+
+Windows에서는 봇 폴더의 `start.bat`을 더블클릭해도 됩니다. 어느 창에서 열든 봇 폴더로 옮겨 가서 실행하고, 봇이 오류로 멈춰도 창이 바로 닫히지 않아 메시지를 볼 수 있습니다.
 
 Claude Code와 디스코드 없이 돌아가는 단위 시험도 있습니다.
 
@@ -377,8 +380,10 @@ ARBITER_AVATAR=
 기본 설정에서는 셸 명령을 쓸 수 없습니다. "express 설치해줘", "테스트 돌려줘" 같은 일을 시키려면 `.env`의 `ALLOWED_TOOLS`에 허용할 명령을 추가합니다.
 
 ```ini
-ALLOWED_TOOLS=Read,Edit,Write,Glob,Grep,Bash(npm install *),Bash(npm test),Bash(pip install *)
+ALLOWED_TOOLS=Read,Edit,Write,Glob,Grep,Bash(npm install *),Bash(npm test),Bash(node --test *),Bash(pip install *)
 ```
+
+허용 규칙은 **명령의 모양**으로 맞춰 봅니다. `Bash(npm test)`는 작업 폴더에서 친 `npm test`만 허용하고, 하위 폴더의 테스트를 돌리려고 Claude가 `npm --prefix 폴더 test`처럼 다른 모양으로 치면 막힙니다. 작업 폴더 안에 프로젝트가 여러 개라면 `Bash(node --test *)`를 함께 허용하고, 작업 폴더의 `CLAUDE.md`에 "테스트는 `node --test 폴더/`로 실행"이라고 적어 두세요. 막혔을 때 Claude가 `Bash(npm --prefix:*)` 같은 규칙을 제안할 수 있는데, 이것은 아무 폴더에서 아무 npm 명령(설치 포함)이나 허용하므로 넣지 마세요.
 
 | 설정 | 동작 |
 |---|---|
