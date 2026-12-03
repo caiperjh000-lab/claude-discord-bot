@@ -135,6 +135,13 @@ test("명령의 답은 카드로 오고, 디스코드 제한에 맞는다", asyn
   assert.doesNotMatch(bot.osLabel(), /^Windows_NT/);
 });
 
+test("PC 상태의 그래픽카드 줄: 온도는 반올림하고, 값이 없으면 그 부분을 뺀다", () => {
+  assert.equal(bot.gpuDetail("1024", "16303", "30.38"), "\n1.0GB / 15.9GB · 30°C");
+  assert.equal(bot.gpuDetail("512", "8192", "[N/A]"), "\n0.5GB / 8.0GB");
+  assert.equal(bot.gpuDetail("[N/A]", "[N/A]", "61"), "\n61°C");
+  assert.equal(bot.gpuDetail("[N/A]", "", undefined), "");
+});
+
 test("예약 목록: 있으면 카드, 없으면 한 줄, 너무 길면 글", async () => {
   assert.deepEqual(await ask("!예약 목록", "cards-2"), ["예약된 작업이 없어요."]);
   await ask("!예약 평일 09:00 테스트 돌려줘", "cards-2");

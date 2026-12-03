@@ -2776,6 +2776,19 @@ function fmtUptime(sec) {
   return (d ? `${d}일 ` : "") + (d || h ? `${h}시간 ` : "") + `${m}분`;
 }
 
+/**
+ * 그래픽카드의 메모리(MiB)와 온도를 "1.0GB / 15.9GB · 30°C" 꼴로 만든다 (앞에 줄바꿈이 붙는다).
+ * nvidia-smi가 값을 주지 않으면("[N/A]") 그 부분은 뺀다. 온도는 드라이버에 따라 소수로 오므로 반올림한다.
+ */
+export function gpuDetail(usedMiB, totalMiB, temp) {
+  const num = (x) => (String(x ?? "").trim() !== "" && Number.isFinite(Number(x)) ? Number(x) : null);
+  const [used, total, t] = [num(usedMiB), num(totalMiB), num(temp)];
+  const parts = [];
+  if (used !== null && total !== null) parts.push(`${(used / 1024).toFixed(1)}GB / ${(total / 1024).toFixed(1)}GB`);
+  if (t !== null) parts.push(`${Math.round(t)}°C`);
+  return parts.length ? `\n${parts.join(" · ")}` : "";
+}
+
 /** !system: 봇이 돌아가는 PC의 상태 */
 export async function systemReport() {
   const fields = [];
@@ -2811,11 +2824,7 @@ export async function systemReport() {
     for (const row of smi.stdout.trim().split(/\r?\n/).filter(Boolean)) {
       const [name, util, mUsed, mTotal, temp] = row.split(",").map((x) => x.trim());
       const pct = Number(util);
-      fields.push({
-        name: `그래픽카드 ${name}`,
-        value: `${Number.isFinite(pct) ? meter(pct) : `${util}%`}\n${(mUsed / 1024).toFixed(1)}GB / ${(mTotal / 1024).toFixed(1)}GB · ${temp}°C`,
-        inline: true,
-      });
+      fields.push({ name: `그래픽카드 ${name}`, value: `${Number.isFinite(pct) ? meter(pct) : `${util}%`}${gpuDetail(mUsed, mTotal, temp)}`, inline: true });
     }
   }
 
