@@ -185,6 +185,80 @@ test("작업 중 상태 카드: 역할 색, 최근 단계, [중단] 버튼", asy
   assert.deepEqual(d.components[0].components.map((b) => [b.custom_id, b.label, b.style]), [[bot.STOP_BUTTON_ID, "중단", 4]]);
 });
 
+test("카드 올리기: 카드를 쓸 수 있으면 카드로, 권한이 없으면 글과 버튼으로, 디스코드가 거절하면 글로", async () => {
+  const stop = { id: bot.STOP_BUTTON_ID, label: "중단", style: "danger", emoji: "🛑" };
+  const card = new Card({ title: "⚙️ 작업 중", body: "▸ 읽기", footer: "1단계 · 3초", buttons: [stop], text: "⚙️ **작업 중** · 1단계 · 3초" });
+  /** 보낸 것을 모으는 가짜 디스코드. fail(payload)이 오류를 돌려주면 그 전송은 실패한다. */
+  const fake = (fail = () => null) => {
+    const sent = [];
+    const deliver = async (p) => {
+      const e = fail(p);
+      if (e) throw e;
+      sent.push(p);
+      return { id: sent.length };
+    };
+    return { sent, deliver };
+  };
+  const refuse = (code) => (p) => (p.embeds?.length ? Object.assign(new Error("Missing Permissions"), { code }) : null);
+
+  // 글은 그대로
+  let d = fake();
+  await bot.sendOut(d.deliver, "안녕", { mention: "42" });
+  assert.deepEqual(d.sent, [{ content: "안녕\n-# <@42>" }]);
+
+  // 카드를 쓸 수 있는 곳: 카드 한 장 (버튼 포함)
+  d = fake();
+  assert.deepEqual(await bot.sendOut(d.deliver, card), { id: 1 }, "보낸 메시지를 돌려준다 (나중에 고치거나 지우는 데 씀)");
+  assert.equal(d.sent.length, 1);
+  checkPayload(d.sent[0], "카드");
+  assert.equal(d.sent[0].embeds[0].title, "⚙️ 작업 중");
+  assert.equal(d.sent[0].components[0].components[0].custom_id, bot.STOP_BUTTON_ID);
+
+  // '링크 첨부' 권한이 없는 채널: 같은 내용을 글로 올리되, [중단] 버튼은 그대로 단다
+  d = fake();
+  await bot.sendOut(d.deliver, card, { embed: false });
+  assert.equal(d.sent.length, 1);
+  assert.equal(d.sent[0].content, "⚙️ **작업 중** · 1단계 · 3초");
+  assert.equal(d.sent[0].embeds, undefined, "카드는 보내지 않음");
+  assert.deepEqual(d.sent[0].components[0].components.map((b) => [b.custom_id, b.label]), [[bot.STOP_BUTTON_ID, "중단"]]);
+  checkPayload(d.sent[0], "글 + 버튼");
+
+  // 버튼이 없는 카드는 글만
+  d = fake();
+  await bot.sendOut(d.deliver, new Card({ title: "제목", body: "본문" }), { embed: false, mention: "42" });
+  assert.deepEqual(d.sent, [{ content: "**제목**\n본문\n-# <@42>" }]);
+
+  // 긴 내용은 나눠 올리고, 부르기와 버튼은 마지막 조각에만
+  d = fake();
+  await bot.sendOut(d.deliver, new Card({ title: "긴 글", body: "가".repeat(4000), buttons: [stop] }), { embed: false, mention: "42" });
+  assert.equal(d.sent.length, 3);
+  for (const p of d.sent) checkPayload(p, "나눠 올린 글");
+  assert.deepEqual(d.sent.map((p) => !!p.components), [false, false, true]);
+  assert.deepEqual(d.sent.map((p) => p.content.includes("<@42>")), [false, false, true]);
+
+  // 디스코드가 카드를 거절하면(권한 없음, 형식 오류, 빈 메시지) 글만 다시 올린다
+  for (const code of [50013, 50035, 50006]) {
+    d = fake(refuse(code));
+    await bot.sendOut(d.deliver, card);
+    assert.deepEqual(d.sent, [{ content: "⚙️ **작업 중** · 1단계 · 3초" }], `오류 ${code}: 글만`);
+  }
+
+  // 그 밖의 오류(연결 끊김 등)는 숨기지 않는다
+  d = fake(() => Object.assign(new Error("Unknown Channel"), { code: 10003 }));
+  await assert.rejects(bot.sendOut(d.deliver, card), /Unknown Channel/);
+  assert.equal(d.sent.length, 0);
+
+  // 올리기 직전에 비밀값을 가린다 (카드로 올릴 때도, 글로 올릴 때도)
+  const key = "sk-ant-api03-" + "B".repeat(40);
+  for (const embed of [true, false]) {
+    d = fake();
+    await bot.sendOut(d.deliver, new Card({ title: "결과", body: `키는 ${key}` }), { embed });
+    await bot.sendOut(d.deliver, `키는 ${key}`, { embed });
+    assert.equal(d.sent.length, 2);
+    assert.doesNotMatch(JSON.stringify(d.sent), /sk-ant-api03/);
+  }
+});
+
 test("판정 줄 떼어 내기", () => {
   assert.equal(bot.stripProtocol("좋아요.\n\nPROGRESS: YES\nVERDICT: APPROVED\n"), "좋아요.");
   assert.equal(bot.stripProtocol("1. 반영됨\nCHECK: DONE"), "1. 반영됨");

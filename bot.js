@@ -3004,6 +3004,37 @@ export function chunk(text, size = 1900) {
   return parts.length ? parts : [""];
 }
 
+// 카드를 받아 주지 않을 때 디스코드가 돌려주는 오류: 빈 메시지(카드가 떨어져 나감), 권한 없음, 형식 오류
+const CARD_REFUSED = new Set([50006, 50013, 50035]);
+/**
+ * 글이나 카드를 올린다. deliver(payload)가 실제로 보내는 함수다.
+ * 비밀값을 가린 뒤 보내고, 카드를 쓸 수 없으면(embed가 false이거나 디스코드가 거절) 같은 내용을 글로 올린다.
+ * 권한이 없어서 글로 올릴 때에도 버튼([중단] 등)은 그대로 단다. 버튼에는 '링크 첨부' 권한이 필요 없기 때문이다.
+ * mention(사용자 ID)이 있으면 마지막 조각에서 그 사람을 부른다.
+ */
+export async function sendOut(deliver, out, { embed = true, mention = null } = {}) {
+  const safe = R(out);
+  if (!isCard(safe)) return deliver(toDiscord(safe, { mention }));
+  let buttons = safe.toComponents();
+  if (embed) {
+    try {
+      return await deliver(toDiscord(safe, { mention }));
+    } catch (e) {
+      if (!CARD_REFUSED.has(e?.code)) throw e;
+      log.warn(`카드로 올리지 못해 글로 올립니다 (${e.code}): ${e.message}`);
+      buttons = []; // 디스코드가 거절한 뒤에는 가장 단순한 꼴(글만)로 올린다
+    }
+  }
+  const parts = chunk(String(safe));
+  let last;
+  for (let i = 0; i < parts.length; i++) {
+    const end = i === parts.length - 1;
+    const payload = toDiscord(parts[i], { mention: end ? mention : null });
+    last = await deliver(end && buttons.length ? { ...payload, components: buttons } : payload);
+  }
+  return last;
+}
+
 /** !상태: 지금 설정과 이 채널의 작업 상태를 카드로 보여준다. */
 export function statusReport(cid) {
   const s = sessions[cid] || {};
@@ -3498,32 +3529,6 @@ async function start() {
     } catch {
       return true;
     }
-  };
-
-  // 카드를 받아 주지 않을 때 디스코드가 돌려주는 오류: 빈 메시지(카드가 떨어져 나감), 권한 없음, 형식 오류
-  const CARD_REFUSED = new Set([50006, 50013, 50035]);
-  /**
-   * 글이나 카드를 올린다. deliver(payload)가 실제로 보내는 함수다.
-   * 비밀값을 가린 뒤 보내고, 카드를 쓸 수 없으면(권한이 없거나 디스코드가 거절) 같은 내용을 글로 올린다.
-   * mention(사용자 ID)이 있으면 마지막 조각에서 그 사람을 부른다.
-   */
-  const sendOut = async (deliver, out, { embed = true, mention = null } = {}) => {
-    const safe = R(out);
-    if (!isCard(safe)) return deliver(toDiscord(safe, { mention }));
-    if (embed) {
-      try {
-        return await deliver(toDiscord(safe, { mention }));
-      } catch (e) {
-        if (!CARD_REFUSED.has(e?.code)) throw e;
-        log.warn(`카드로 올리지 못해 글로 올립니다 (${e.code}): ${e.message}`);
-      }
-    }
-    const parts = chunk(String(safe));
-    let last;
-    for (let i = 0; i < parts.length; i++) {
-      last = await deliver(toDiscord(parts[i], { mention: i === parts.length - 1 ? mention : null }));
-    }
-    return last;
   };
 
   /** 진행 상황 메시지(상태 카드)를 올린다. 돌려주는 것으로 고치거나 지운다. */
