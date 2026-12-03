@@ -2077,6 +2077,7 @@ async function reviewLoop(cid, task, post, { resume, model, explicit = false }) 
 export async function execute(cid, text, post, { scheduled = false } = {}) {
   let useReview = false;
   let explicit = false; // 사용자가 !review로 직접 검토를 시켰는지
+  text = normalizeCommand(text); // 예약 작업에 적힌 '!검토 ...'도 알아듣게
   if (text.startsWith("!review")) {
     text = text.slice("!review".length).trim();
     useReview = REVIEW_MODE !== "off";
@@ -2550,16 +2551,116 @@ export async function systemReport() {
   return lines.join("\n");
 }
 
+// ── 한국어 명령어 ─────────────────────────────────────
+// 느낌표 명령어를 한국어로도 쓸 수 있게, 첫 단어(와 일부 하위 명령)를 원래의 영어 명령으로 바꿔서 처리한다.
+// 영어 명령어도 그대로 된다.
+const KO_COMMANDS = {
+  도움말: "!help", 검토: "!review", 예약: "!schedule", 맥락: "!context", 컨텍스트: "!context", 요약: "!compact",
+  사용량: "!usage", 상태: "!status", 시스템: "!system", 보안: "!security", 중단: "!cancel", 취소: "!cancel",
+  초기화: "!reset", 기기: "!hosts", 잠금: "!lock", 잠금해제: "!unlock", 해제: "!unlock",
+};
+const KO_SUBCOMMANDS = { "!schedule": { 목록: "list", 삭제: "del" }, "!reset": { 전체: "all", 모두: "all" } };
+
+/** 한국어 느낌표 명령을 영어 명령으로 바꾼다. 해당 없으면 그대로 돌려준다. */
+export function normalizeCommand(text) {
+  const m = /^!(\S+)([\s\S]*)$/.exec(text);
+  if (!m || !Object.hasOwn(KO_COMMANDS, m[1])) return text;
+  const cmd = KO_COMMANDS[m[1]];
+  const sub = /^\s+(\S+)([\s\S]*)$/.exec(m[2]);
+  if (cmd === "!hosts") {
+    if (sub?.[1] === "추가") return `!host add${sub[2]}`;
+    if (sub?.[1] === "삭제") return `!host del${sub[2]}`;
+    return "!hosts";
+  }
+  const subs = KO_SUBCOMMANDS[cmd];
+  if (sub && subs && Object.hasOwn(subs, sub[1])) return `${cmd} ${subs[sub[1]]}${sub[2]}`;
+  return cmd + m[2];
+}
+
+// ── 슬래시(/) 명령어 ──────────────────────────────────
+// 디스코드에서 '/'를 치면 뜨는 한국어 명령어와 설명. 고르면 같은 뜻의 느낌표 명령으로 바꿔서 처리한다.
+const OPT_SUB = 1;
+const OPT_STRING = 3;
+const OPT_INTEGER = 4;
+const textOpt = (name, description, required = true) => ({ type: OPT_STRING, name, description, required, max_length: 4000 });
+
+export function slashCommands({ totp = !!TOTP_SECRET, remote = REMOTE } = {}) {
+  const list = [
+    { name: "도움말", description: "명령어 목록과 쓰는 법을 보여줘요" },
+    { name: "작업", description: "Claude에게 일을 맡겨요 (그냥 메시지를 보내는 것과 같아요)", options: [textOpt("내용", "시킬 일")] },
+    { name: "검토", description: "오너가 작업하고 리뷰어가 검토해요. 의견이 갈리면 중재자가 판정해요", options: [textOpt("내용", "시킬 일")] },
+    { name: "상태", description: "지금 설정과 작업 상태를 보여줘요" },
+    { name: "중단", description: "지금 하던 작업을 멈춰요" },
+    { name: "사용량", description: "오늘과 최근 며칠의 Claude 사용량을 보여줘요" },
+    { name: "맥락", description: "지금 대화가 얼마나 길어졌는지 보여줘요" },
+    { name: "요약", description: "지금까지의 대화를 요약하고 새 대화로 이어가요", options: [textOpt("남길내용", "요약할 때 꼭 남길 내용", false)] },
+    {
+      name: "초기화",
+      description: "대화를 처음부터 다시 시작해요",
+      options: [{
+        type: OPT_STRING, name: "범위", description: "어디까지 지울지 (기본: 대화만)", required: false,
+        choices: [{ name: "대화만", value: "chat" }, { name: "중재 내용까지 모두", value: "all" }],
+      }],
+    },
+    {
+      name: "예약",
+      description: "정해진 시각에 할 일을 예약해요",
+      options: [
+        { type: OPT_SUB, name: "추가", description: "예약을 추가해요", options: [textOpt("언제", "예: 매일 09:00 · 평일 18:30 · 월,수,금 07:00"), textOpt("작업", "그 시각에 시킬 일")] },
+        { type: OPT_SUB, name: "목록", description: "이 채널의 예약을 보여줘요" },
+        { type: OPT_SUB, name: "삭제", description: "예약을 지워요", options: [{ type: OPT_INTEGER, name: "번호", description: "예약 목록의 번호", required: true, min_value: 1 }] },
+      ],
+    },
+    { name: "시스템", description: "이 PC의 상태(CPU, 메모리, 디스크)를 보여줘요" },
+    { name: "보안", description: "보안 설정을 점검해요" },
+  ];
+  if (totp) {
+    list.push(
+      { name: "잠금해제", description: "인증 앱 코드로 봇 잠금을 풀어요 (코드와 답은 나만 보여요)", options: [textOpt("코드", "인증 앱의 6자리 코드")] },
+      { name: "잠금", description: "봇을 바로 잠가요 (디스코드 계정이 털린 것 같을 때)" },
+    );
+  }
+  if (remote) list.push({ name: "기기", description: "등록한 다른 기기의 목록과 상태를 보여줘요" });
+  return list;
+}
+
+/** 고른 슬래시 명령을 같은 뜻의 느낌표 명령(또는 작업 문장)으로 바꾼다. opt(이름)은 입력값, sub는 하위 명령. */
+export function slashToText(name, opt, sub = null) {
+  switch (name) {
+    case "도움말": return "!help";
+    case "작업": return String(opt("내용")).trim();
+    case "검토": return `!review ${String(opt("내용")).trim()}`;
+    case "상태": return "!status";
+    case "중단": return "!cancel";
+    case "사용량": return "!usage";
+    case "맥락": return "!context";
+    case "요약": return opt("남길내용") ? `!compact ${opt("남길내용")}` : "!compact";
+    case "초기화": return opt("범위") === "all" ? "!reset all" : "!reset";
+    case "예약":
+      if (sub === "추가") return `!schedule ${String(opt("언제")).trim()} ${String(opt("작업")).trim()}`;
+      if (sub === "삭제") return `!schedule del ${opt("번호")}`;
+      return "!schedule list";
+    case "시스템": return "!system";
+    case "보안": return "!security";
+    case "잠금해제": return `!unlock ${String(opt("코드")).trim()}`;
+    case "잠금": return "!lock";
+    case "기기": return "!hosts";
+    default: return null;
+  }
+}
+
 // ── 디스코드 봇 ───────────────────────────────────────
-const HELP_TEXT = `**명령어**
-\`(메시지)\` Claude에게 작업 전달
-\`!review 작업\` 오너 작업 → 리뷰어 검토 → (필요 시) 중재자 판정
-\`!schedule [매일|평일|주말|월,수,금] HH:MM 작업\` 예약 · \`!schedule list\` · \`!schedule del 번호\`
-\`!context\` 컨텍스트 상태 · \`!compact [남길 내용] [--show]\` 요약 후 새 세션
-\`!usage\` 사용량 · \`!status\` 상태 · \`!system\` PC 상태 · \`!security\` 보안 점검 · \`!cancel\` 중단
-\`!reset\` 세션 초기화 · \`!reset all\` 중재 내용까지 초기화
-**첨부** 이미지를 보내면 Claude가 열어 봐요${REMOTE ? "\n**다른 기기** `!hosts` 목록과 상태 · `!host add 이름 사용자@주소` 등록 · `!host del 이름` 삭제 · 일은 말로 시키면 돼요 (명령마다 승인)" : ""}${TOTP_SECRET ? `\n**잠금** \`!unlock 인증앱코드\` 풀기 (${UNLOCK_HOURS}시간) · \`!lock\` 바로 잠그기` : ""}
-**작업 중** 지금 하는 일을 상태 메시지로 보여주고, 끝나면 지워요${PROGRESS && PROGRESS_REPORT_SEC ? ` · 길어지면 ${fmtElapsed(PROGRESS_REPORT_SEC * 1000)}마다 작업 진행 상황을 올려요` : ""}${APPROVALS ? "\n**승인** 허용 목록에 없는 명령은 [허용] [거부] 버튼으로 물어봐요" : ""}`;
+const HELP_TEXT = `**명령어** · 디스코드에서 \`/\`를 치면 목록에서 고를 수 있어요
+\`(메시지)\` Claude에게 일 맡기기
+\`!검토 할 일\` 오너가 작업 → 리뷰어가 검토 → (의견이 갈리면) 중재자가 판정
+\`!예약 [매일|평일|주말|월,수,금] HH:MM 할 일\` 예약하기 · \`!예약 목록\` · \`!예약 삭제 번호\`
+\`!상태\` 설정과 작업 상태 · \`!중단\` 하던 작업 멈추기 · \`!사용량\` Claude 사용량
+\`!맥락\` 대화 길이 · \`!요약 [남길 내용]\` 대화를 요약하고 새로 이어가기
+\`!초기화\` 대화 처음부터 · \`!초기화 전체\` 중재 내용까지 지우기
+\`!시스템\` PC 상태 · \`!보안\` 보안 점검 · \`!도움말\` 이 목록
+**첨부** 이미지를 보내면 Claude가 열어 봐요${REMOTE ? "\n**다른 기기** `!기기` 목록과 상태 · `!기기 추가 이름 사용자@주소` 등록 · `!기기 삭제 이름` 삭제 · 일은 말로 시키면 돼요 (명령마다 승인)" : ""}${TOTP_SECRET ? `\n**잠금** \`!잠금해제 인증앱코드\` 풀기 (${UNLOCK_HOURS}시간, \`!unlock\`도 됨) · \`!잠금\` 바로 잠그기` : ""}
+**작업 중** 지금 하는 일을 상태 메시지로 보여주고, 끝나면 지워요${PROGRESS && PROGRESS_REPORT_SEC ? ` · 길어지면 ${fmtElapsed(PROGRESS_REPORT_SEC * 1000)}마다 작업 진행 상황을 올려요` : ""}${APPROVALS ? "\n**승인** 허용 목록에 없는 명령은 [허용] [거부] 버튼으로 물어봐요" : ""}
+-# 영어 명령어(!help, !review, !schedule 등)도 그대로 돼요.`;
 
 /** 디스코드 글자 수 제한에 맞게 나눈다. 이모지 같은 2칸짜리 문자는 쪼개지 않는다. */
 export function chunk(text, size = 1900) {
@@ -2677,7 +2778,7 @@ export function securityReport(now = Date.now()) {
  */
 export async function handleMessage(msg) {
   const cid = msg.channelId;
-  let text = msg.text;
+  let text = normalizeCommand(msg.text); // 한국어 명령(!검토 등)을 영어 명령으로
   const attachments = msg.attachments || [];
   log.info(
     `요청: user=${msg.authorId} channel=${cid} text=${JSON.stringify(text.slice(0, 200).replace(/^(!unlock)\s+\S+/, "$1 ***"))}` +
@@ -3172,6 +3273,11 @@ async function start() {
     );
     log.info(`스케줄러 시작 (${TIMEZONE})`);
     console.log(settingsSummary());
+    // 슬래시(/) 명령어 등록. 모든 서버와 DM에서 보인다 (바뀐 내용이 디스코드에 보이기까지 조금 걸릴 수 있음).
+    c.application.commands
+      .set(slashCommands())
+      .then((cmds) => log.info(`슬래시 명령어 ${cmds.size}개 등록 (/도움말, /검토 …)`))
+      .catch((e) => log.warn(`슬래시 명령어를 등록하지 못했어요 (느낌표 명령어는 그대로 됩니다): ${e.message}`));
     setInterval(() => {
       const batch = Symbol("batch"); // 같은 시각에 걸린 예약들은 한 묶음으로 차례로 실행
       for (const s of dueSchedules()) {
@@ -3221,6 +3327,62 @@ async function start() {
       });
     } catch (e) {
       log.error("메시지 처리 중 오류", e);
+    }
+  });
+
+  // 슬래시(/) 명령: 같은 뜻의 느낌표 명령으로 바꿔서 메시지와 똑같이 처리한다
+  client.on(Events.InteractionCreate, async (it) => {
+    if (!it.isChatInputCommand()) return;
+    try {
+      if (!ALLOWED_USER_IDS.has(it.user.id)) {
+        log.warn(`거부(슬래시): user=${it.user.id} channel=${it.channelId}`);
+        return await it.reply({ content: "이 봇을 쓸 권한이 없어요.", flags: MessageFlags.Ephemeral });
+      }
+      const opt = (n) => it.options.get(n)?.value ?? "";
+      const text = slashToText(it.commandName, opt, it.options.getSubcommand(false));
+      if (!text) return await it.reply({ content: "알 수 없는 명령이거나 내용이 비어 있어요.", flags: MessageFlags.Ephemeral });
+      // 잠금 해제 코드와 그 결과는 다른 사람에게 보이지 않게 한다
+      const secret = it.commandName === "잠금해제";
+      const isTask = it.commandName === "작업" || it.commandName === "검토";
+      await it.deferReply(secret ? { flags: MessageFlags.Ephemeral } : {});
+      const channel = it.channel ?? (await client.channels.fetch(it.channelId).catch(() => null));
+      // 슬래시 명령의 답장 창구는 15분만 쓸 수 있다. 오래 걸리는 작업은 먼저 받았다고 답하고, 결과는 채널에 올린다.
+      const started = Date.now();
+      let first = true;
+      if (isTask) {
+        first = false;
+        await it.editReply(R(`📝 **${it.commandName === "검토" ? "검토 요청" : "요청"}** ${clip(String(opt("내용")), 1800)}`));
+      }
+      const out = async (t) => {
+        const content = R(t);
+        if (first && Date.now() - started < 14 * 60_000) {
+          first = false;
+          return it.editReply(content);
+        }
+        first = false;
+        if (secret) return it.followUp({ content, flags: MessageFlags.Ephemeral });
+        return channel ? channel.send(content) : it.followUp(content);
+      };
+      await handleMessage({
+        text,
+        channelId: it.channelId,
+        authorId: it.user.id,
+        attachments: [],
+        reply: out,
+        send: out,
+        deleteSource: () => Promise.resolve(),
+        typing: () => (channel ? startTyping(channel) : () => {}),
+        ...(channel && !secret
+          ? {
+              status: (t) => sendStatus(channel, t),
+              ask: (req) => askButtons(channel, req),
+              sendAs: (who, t, mention) => sendAs(channel, who, t, mention),
+            }
+          : {}),
+      });
+      if (first) await it.editReply("✅").catch(() => {});
+    } catch (e) {
+      log.error("슬래시 명령 처리 중 오류", e);
     }
   });
 

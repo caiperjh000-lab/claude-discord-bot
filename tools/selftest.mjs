@@ -220,8 +220,8 @@ async function real() {
   else ok("오너가 답했습니다");
 
   // (2) 오너 + 리뷰어
-  info("(2/4) !review 로 오너가 고치고 리뷰어가 검토하기…");
-  const b = await send("!review calc.js의 add가 빼기를 하고 있어. 덧셈으로 고쳐줘. 다른 파일은 건드리지 마.");
+  info("(2/4) !검토 로 오너가 고치고 리뷰어가 검토하기…");
+  const b = await send("!검토 calc.js의 add가 빼기를 하고 있어. 덧셈으로 고쳐줘. 다른 파일은 건드리지 마.");
   const fixed = /return a \+ b/.test(fs.readFileSync(path.join(ws, "calc.js"), "utf8"));
   if (!/오너 작업 결과/.test(b.all)) bad("오너 작업 결과가 올라오지 않았습니다.");
   else if (!/리뷰어 (검토|답변)/.test(b.all)) bad("리뷰어 검토가 올라오지 않았습니다.");
