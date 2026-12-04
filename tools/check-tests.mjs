@@ -1,0 +1,202 @@
+// 시험을 돌리고 결과표를 낸다: node tools/check-tests.mjs   (설명: docs/testing.md)
+//  - 통과·실패·건너뜀을 세고, 건너뛴 시험을 사유별로 전부 보여 준다.
+//  - 기준선(test/baseline.json)에 적힌 시험이 사라졌거나, 사유 없이 건너뛰었거나, 돌던 시험이 건너뜀으로 바뀌었으면 1로 끝난다.
+//  - 시험이 실패하면 node --test가 끝난 값 그대로 끝난다 (npm test보다 느슨해지지 않는다).
+// 이 도구가 실행하는 것은 node --test와, --base를 줬을 때 기준선 파일을 읽는 git 명령뿐이다 (셸을 거치지 않고, 인자는 고정).
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { addNew, checkAppendOnly, classify, compare, countProblems, findOnPath, formatMarkdown, formatReport, relativeInside, validateBaseline } from "./check-tests-lib.mjs";
+
+const USAGE = `쓰는 법: node tools/check-tests.mjs [옵션]
+  --add <작업 이름>    등록되지 않은 새 시험을 기준선 파일의 added에 덧붙인다 (예: --add 0-2)
+  --base <git 지점>    그 지점의 기준선 파일과 비교해, 덧붙이기 말고 고친 곳이 있으면 실패한다 (환경변수 CHECK_TESTS_BASE로도 줄 수 있다)
+  --root <폴더>        시험을 돌릴 폴더 (기본: 지금 폴더)
+  --baseline <파일>    기준선 파일 (기본: <폴더>/test/baseline.json)
+  --allow-env          설정 파일(.env)이 있는 폴더에서도 돌린다 (실제 봇 폴더에서는 쓰지 마세요)`;
+
+function parseArgs(argv) {
+  const o = { root: process.cwd(), baseline: "", add: "", base: process.env.CHECK_TESTS_BASE || "", allowEnv: false, help: false };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    const value = () => {
+      const v = argv[++i];
+      if (v === undefined || v.startsWith("--")) throw new Error(`${a} 뒤에 값이 필요합니다.`);
+      return v;
+    };
+    if (a === "--root") o.root = value();
+    else if (a === "--baseline") o.baseline = value();
+    else if (a === "--add") o.add = value();
+    else if (a === "--base") o.base = value();
+    else if (a === "--allow-env") o.allowEnv = true;
+    else if (a === "--help" || a === "-h") o.help = true;
+    else throw new Error(`모르는 옵션: ${a}`);
+  }
+  if (o.add && !/^[\w.-]{1,40}$/.test(o.add)) throw new Error("--add의 작업 이름은 영문자·숫자·점·줄표(-)·밑줄(_)만 쓸 수 있습니다 (예: 0-2).");
+  return o;
+}
+
+const isFile = (file) => {
+  try {
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+};
+const BOM = String.fromCharCode(0xfeff); // 메모장 같은 편집기가 파일 맨 앞에 붙이는 보이지 않는 표시
+const parseJson = (text) => JSON.parse(text.startsWith(BOM) ? text.slice(1) : text);
+
+// --base로 받은 지점의 기준선 파일과 지금 것을 비교한다. 돌려주는 것: 문제 목록과 참고 사항
+// gitExe: PATH에서 찾은 git의 전체 경로 (이름만으로 실행하지 않는다 — 시험하는 폴더 안의 git.exe가 실행될 수 있어서)
+function compareWithBase(root, ref, baselineFile, baseline, gitExe) {
+  const stop = (text) => ({ problems: [`기준선 파일: ${text}`], notes: [] });
+  if (!/^[A-Za-z0-9][\w./~^-]*$/.test(ref)) return stop("비교할 지점의 이름이 올바르지 않습니다.");
+  const rel = relativeInside(root, baselineFile);
+  if (!rel) return stop("시험 폴더 밖에 있는 기준선 파일은 이전 것과 비교할 수 없습니다.");
+  if (!gitExe) return stop("git을 찾지 못해서 이전 것과 비교하지 못했습니다.");
+  const git = (args) => {
+    const r = spawnSync(gitExe, args, { cwd: root, encoding: "utf8", windowsHide: true, maxBuffer: 64 * 1024 * 1024, timeout: 60_000 });
+    return { ok: r.status === 0, out: r.stdout || "" };
+  };
+  if (!git(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]).ok) return stop(`비교할 지점(${ref})을 찾지 못했습니다. 덧붙이기만 했는지 확인하지 못했습니다.`);
+  // 그 지점에 기준선 파일이 있었는지: 목록을 받아서 본다. (읽기에 실패한 것을 '없었다'로 읽으면 확인을 건너뛰게 된다)
+  const tree = git(["ls-tree", "-z", "--name-only", ref, "--", rel]);
+  if (!tree.ok) return stop(`비교할 지점(${ref})에 기준선 파일이 있었는지 확인하지 못했습니다.`);
+  if (!tree.out) return { problems: [], notes: [`비교할 지점(${ref})에는 기준선 파일이 아직 없습니다 (처음 넣는 변경).`] };
+  const shown = git(["show", `${ref}:./${rel}`]);
+  let prev;
+  try {
+    if (!shown.ok) throw new Error("git show");
+    prev = parseJson(shown.out);
+  } catch {
+    return stop(`비교할 지점(${ref})의 기준선 파일을 읽지 못했습니다.`);
+  }
+  return { problems: checkAppendOnly(prev, baseline), notes: [] };
+}
+
+function main(argv) {
+  let o;
+  try {
+    o = parseArgs(argv);
+  } catch (e) {
+    console.error(`${e.message}\n\n${USAGE}`);
+    return 2;
+  }
+  if (o.help) {
+    console.log(USAGE);
+    return 0;
+  }
+  let root;
+  try {
+    root = fs.realpathSync.native(path.resolve(o.root));
+  } catch {
+    console.error(`폴더를 찾을 수 없습니다: ${o.root}`);
+    return 2;
+  }
+  if (!o.allowEnv && fs.existsSync(path.join(root, ".env"))) {
+    console.error(
+      [
+        "이 폴더에는 설정 파일(.env)이 있어서 시험을 돌리지 않았습니다.",
+        "시험은 봇의 설정과 상태 파일을 읽고 쓸 수 있으므로, 실제 봇 폴더가 아닌 개발용 사본에서 돌리세요.",
+        "(개발용 사본인데 .env를 일부러 둔 경우에만: --allow-env)",
+      ].join("\n"),
+    );
+    return 2;
+  }
+  let baselineFile = o.baseline ? path.resolve(o.baseline) : path.join(root, "test", "baseline.json");
+  let baseline;
+  try {
+    // 실제 경로로 바꿔 둔다 (대소문자 · 링크 · 윈도우의 짧은 이름을 풀어서) — 이전 것과 비교할 때 같은 파일을 가리키도록
+    baselineFile = fs.realpathSync.native(baselineFile);
+    baseline = parseJson(fs.readFileSync(baselineFile, "utf8"));
+  } catch {
+    // 읽지 못한 까닭(오류 글)에는 파일의 내용이 섞여 나올 수 있어서 내지 않는다 (실수로 .env 같은 파일을 가리킨 경우)
+    console.error(`기준선 파일을 읽을 수 없습니다: ${baselineFile}\n파일이 없거나 JSON 형식이 아닙니다.`);
+    return 2;
+  }
+  const shape = validateBaseline(baseline);
+  if (shape.length) {
+    console.error([`기준선 파일의 모양이 올바르지 않습니다: ${baselineFile}`, ...shape.map((line) => `  · ${line}`)].join("\n"));
+    return 2;
+  }
+
+  // ── 시험 실행 ──
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "check-tests-run-"));
+  const eventsFile = path.join(tmp, "events.jsonl");
+  const reporter = new URL("./check-tests-reporter.mjs", import.meta.url).href; // 보고기는 파일 주소(file://)로 넘겨야 어느 폴더에서 돌려도 찾는다
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT; // 이 도구가 다른 시험 안에서 불렸을 때, 안쪽 node --test가 '시험 파일 하나'처럼 굴지 않게
+  let events = [];
+  let run;
+  try {
+    run = spawnSync(
+      process.execPath,
+      ["--test", "--test-reporter=spec", "--test-reporter-destination=stdout", `--test-reporter=${reporter}`, `--test-reporter-destination=${eventsFile}`],
+      { cwd: root, env, stdio: "inherit", windowsHide: true },
+    );
+    if (fs.existsSync(eventsFile)) {
+      for (const text of fs.readFileSync(eventsFile, "utf8").split("\n")) {
+        if (!text) continue;
+        try {
+          events.push(JSON.parse(text));
+        } catch {
+          events = null; // 한 줄이라도 읽지 못하면 결과 전체를 믿지 않는다
+          break;
+        }
+      }
+    } else {
+      events = null;
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+  if (run.error) console.error(`시험을 실행하지 못했습니다: ${run.error.message}`);
+  if (events === null) {
+    console.error("\n✖ 시험 결과 기록을 읽지 못해서 결과표를 만들 수 없습니다.");
+    return run.status || 1;
+  }
+
+  // ── 판정 ──
+  const platform = process.platform;
+  const gitExe = findOnPath("git", process.env.PATH, { platform, isFile });
+  // 어디서 돌렸는지. 환경 사유(예: 'git이 없음')가 지금 정말 맞는 말인지 볼 때 쓴다
+  const where = { platform, node: process.version, ci: Boolean(process.env.CI), git: Boolean(gitExe), gitCheckout: fs.existsSync(path.join(root, ".git")) };
+  const result = classify(events, root);
+  let problems = compare(result, baseline, where);
+  const notes = [];
+  if (o.add && problems.unregistered.length) {
+    const fresh = new Set(problems.unregistered);
+    // 등록은 지울 수 없으므로(덧붙이기만), 다른 문제가 하나도 없는 실행에서만 한다.
+    // 예: 시험 파일이 죽은 실행, 시험이 하나도 없는 파일이 섞인 실행에서 등록하면 틀린 목록이 남는다.
+    if (run.status !== 0 || countProblems(problems) > fresh.size) {
+      notes.push("새 시험을 등록하지 않았습니다: 실패나 다른 문제가 있는 실행에서는 기준선 파일을 고치지 않습니다. 먼저 고친 뒤 다시 실행하세요.");
+    } else {
+      baseline = addNew(baseline, result.tests.filter((t) => fresh.has(t.id)), o.add, platform);
+      fs.writeFileSync(baselineFile, `${JSON.stringify(baseline, null, 2)}\n`, "utf8");
+      problems = compare(result, baseline, where);
+      notes.push(`새 시험 ${fresh.size}개를 기준선 파일에 등록했습니다 (작업 이름: ${o.add}).`);
+    }
+  }
+  let baseProblems = [];
+  if (o.base) {
+    const cmp = compareWithBase(root, o.base, baselineFile, baseline, gitExe);
+    baseProblems = cmp.problems;
+    notes.push(...cmp.notes);
+  }
+  if (problems.envSkipped.length) notes.push(`이 환경이라서 건너뛴 시험이 ${problems.envSkipped.length}개 있습니다 (아래 사유별 목록에 표시).`);
+
+  const view = { result, baseline, problems, baseProblems, platform, node: process.version, notes };
+  console.log(`\n${formatReport(view)}`);
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    try {
+      fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${formatMarkdown(view)}\n`, "utf8");
+    } catch (e) {
+      console.error(`작업 요약에 결과표를 적지 못했습니다: ${e.message}`);
+    }
+  }
+  if (run.status !== 0) return run.status || 1; // 시험 프로그램이 끝난 값 그대로 (신호로 죽었으면 1)
+  return countProblems(problems) + baseProblems.length > 0 ? 1 : 0;
+}
+
+process.exitCode = main(process.argv.slice(2));
