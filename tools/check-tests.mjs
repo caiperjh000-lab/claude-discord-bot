@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { addNew, checkAppendOnly, classify, compare, countProblems, formatMarkdown, formatReport } from "./check-tests-lib.mjs";
+import { addNew, checkAppendOnly, classify, compare, countProblems, findOnPath, formatMarkdown, formatReport, relativeInside, validateBaseline } from "./check-tests-lib.mjs";
 
 const USAGE = `쓰는 법: node tools/check-tests.mjs [옵션]
   --add <작업 이름>    등록되지 않은 새 시험을 기준선 파일의 added에 덧붙인다 (예: --add 0-2)
@@ -37,25 +37,40 @@ function parseArgs(argv) {
   return o;
 }
 
-function git(root, args) {
-  const r = spawnSync("git", args, { cwd: root, encoding: "utf8", windowsHide: true, maxBuffer: 64 * 1024 * 1024 });
-  return { ok: r.status === 0, out: r.stdout || "" };
-}
+const isFile = (file) => {
+  try {
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+};
+const BOM = String.fromCharCode(0xfeff); // 메모장 같은 편집기가 파일 맨 앞에 붙이는 보이지 않는 표시
+const parseJson = (text) => JSON.parse(text.startsWith(BOM) ? text.slice(1) : text);
 
 // --base로 받은 지점의 기준선 파일과 지금 것을 비교한다. 돌려주는 것: 문제 목록과 참고 사항
-function compareWithBase(root, ref, baselineFile, baseline) {
-  const rel = path.relative(root, baselineFile).split(path.sep).join("/");
-  if (!/^[A-Za-z0-9][\w./~^-]*$/.test(ref)) return { problems: ["기준선 파일: 비교할 지점의 이름이 올바르지 않습니다."], notes: [] };
-  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return { problems: ["기준선 파일: 시험 폴더 밖에 있는 기준선 파일은 이전 것과 비교할 수 없습니다."], notes: [] };
-  if (!git(root, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]).ok) {
-    return { problems: [`기준선 파일: 비교할 지점(${ref})을 찾지 못했습니다. 덧붙이기만 했는지 확인하지 못했습니다.`], notes: [] };
-  }
-  if (!git(root, ["cat-file", "-e", `${ref}:./${rel}`]).ok) return { problems: [], notes: [`비교할 지점(${ref})에는 기준선 파일이 아직 없습니다 (처음 넣는 변경).`] };
+// gitExe: PATH에서 찾은 git의 전체 경로 (이름만으로 실행하지 않는다 — 시험하는 폴더 안의 git.exe가 실행될 수 있어서)
+function compareWithBase(root, ref, baselineFile, baseline, gitExe) {
+  const stop = (text) => ({ problems: [`기준선 파일: ${text}`], notes: [] });
+  if (!/^[A-Za-z0-9][\w./~^-]*$/.test(ref)) return stop("비교할 지점의 이름이 올바르지 않습니다.");
+  const rel = relativeInside(root, baselineFile);
+  if (!rel) return stop("시험 폴더 밖에 있는 기준선 파일은 이전 것과 비교할 수 없습니다.");
+  if (!gitExe) return stop("git을 찾지 못해서 이전 것과 비교하지 못했습니다.");
+  const git = (args) => {
+    const r = spawnSync(gitExe, args, { cwd: root, encoding: "utf8", windowsHide: true, maxBuffer: 64 * 1024 * 1024, timeout: 60_000 });
+    return { ok: r.status === 0, out: r.stdout || "" };
+  };
+  if (!git(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]).ok) return stop(`비교할 지점(${ref})을 찾지 못했습니다. 덧붙이기만 했는지 확인하지 못했습니다.`);
+  // 그 지점에 기준선 파일이 있었는지: 목록을 받아서 본다. (읽기에 실패한 것을 '없었다'로 읽으면 확인을 건너뛰게 된다)
+  const tree = git(["ls-tree", "-z", "--name-only", ref, "--", rel]);
+  if (!tree.ok) return stop(`비교할 지점(${ref})에 기준선 파일이 있었는지 확인하지 못했습니다.`);
+  if (!tree.out) return { problems: [], notes: [`비교할 지점(${ref})에는 기준선 파일이 아직 없습니다 (처음 넣는 변경).`] };
+  const shown = git(["show", `${ref}:./${rel}`]);
   let prev;
   try {
-    prev = JSON.parse(git(root, ["show", `${ref}:./${rel}`]).out);
+    if (!shown.ok) throw new Error("git show");
+    prev = parseJson(shown.out);
   } catch {
-    return { problems: [`기준선 파일: 비교할 지점(${ref})의 기준선 파일을 읽지 못했습니다.`], notes: [] };
+    return stop(`비교할 지점(${ref})의 기준선 파일을 읽지 못했습니다.`);
   }
   return { problems: checkAppendOnly(prev, baseline), notes: [] };
 }
@@ -89,13 +104,20 @@ function main(argv) {
     );
     return 2;
   }
-  const baselineFile = o.baseline ? path.resolve(o.baseline) : path.join(root, "test", "baseline.json");
+  let baselineFile = o.baseline ? path.resolve(o.baseline) : path.join(root, "test", "baseline.json");
   let baseline;
   try {
-    baseline = JSON.parse(fs.readFileSync(baselineFile, "utf8"));
-    if (!Array.isArray(baseline.tests)) throw new Error("tests 목록이 없습니다");
-  } catch (e) {
-    console.error(`기준선 파일을 읽을 수 없습니다: ${baselineFile}\n${e.message}`);
+    // 실제 경로로 바꿔 둔다 (대소문자 · 링크 · 윈도우의 짧은 이름을 풀어서) — 이전 것과 비교할 때 같은 파일을 가리키도록
+    baselineFile = fs.realpathSync.native(baselineFile);
+    baseline = parseJson(fs.readFileSync(baselineFile, "utf8"));
+  } catch {
+    // 읽지 못한 까닭(오류 글)에는 파일의 내용이 섞여 나올 수 있어서 내지 않는다 (실수로 .env 같은 파일을 가리킨 경우)
+    console.error(`기준선 파일을 읽을 수 없습니다: ${baselineFile}\n파일이 없거나 JSON 형식이 아닙니다.`);
+    return 2;
+  }
+  const shape = validateBaseline(baseline);
+  if (shape.length) {
+    console.error([`기준선 파일의 모양이 올바르지 않습니다: ${baselineFile}`, ...shape.map((line) => `  · ${line}`)].join("\n"));
     return 2;
   }
 
@@ -137,25 +159,28 @@ function main(argv) {
 
   // ── 판정 ──
   const platform = process.platform;
+  const gitExe = findOnPath("git", process.env.PATH, { platform, isFile });
+  // 어디서 돌렸는지. 환경 사유(예: 'git이 없음')가 지금 정말 맞는 말인지 볼 때 쓴다
+  const where = { platform, node: process.version, ci: Boolean(process.env.CI), git: Boolean(gitExe), gitCheckout: fs.existsSync(path.join(root, ".git")) };
   const result = classify(events, root);
-  let problems = compare(result, baseline, platform);
+  let problems = compare(result, baseline, where);
   const notes = [];
   if (o.add && problems.unregistered.length) {
-    const count = problems.unregistered.length;
+    const fresh = new Set(problems.unregistered);
     // 등록은 지울 수 없으므로(덧붙이기만), 다른 문제가 하나도 없는 실행에서만 한다.
-    // 예: 시험 파일이 죽으면 Node.js가 '파일 이름으로 된 실패한 시험'을 보고하는데, 그런 것이 등록되면 안 된다.
-    if (run.status !== 0 || countProblems(problems) > count) {
+    // 예: 시험 파일이 죽은 실행, 시험이 하나도 없는 파일이 섞인 실행에서 등록하면 틀린 목록이 남는다.
+    if (run.status !== 0 || countProblems(problems) > fresh.size) {
       notes.push("새 시험을 등록하지 않았습니다: 실패나 다른 문제가 있는 실행에서는 기준선 파일을 고치지 않습니다. 먼저 고친 뒤 다시 실행하세요.");
     } else {
-      baseline = addNew(baseline, problems.unregistered, o.add);
+      baseline = addNew(baseline, result.tests.filter((t) => fresh.has(t.id)), o.add, platform);
       fs.writeFileSync(baselineFile, `${JSON.stringify(baseline, null, 2)}\n`, "utf8");
-      problems = compare(result, baseline, platform);
-      notes.push(`새 시험 ${count}개를 기준선 파일에 등록했습니다 (작업 이름: ${o.add}).`);
+      problems = compare(result, baseline, where);
+      notes.push(`새 시험 ${fresh.size}개를 기준선 파일에 등록했습니다 (작업 이름: ${o.add}).`);
     }
   }
   let baseProblems = [];
   if (o.base) {
-    const cmp = compareWithBase(root, o.base, baselineFile, baseline);
+    const cmp = compareWithBase(root, o.base, baselineFile, baseline, gitExe);
     baseProblems = cmp.problems;
     notes.push(...cmp.notes);
   }

@@ -4,32 +4,62 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const SEP = " › ";
+const FILE_ENTRY = "(파일 전체)";
 const isSet = (v) => v !== undefined && v !== null && v !== false;
+const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+const isText = (v) => typeof v === "string" && v.length > 0;
+// 기준선 파일은 사람이 고칠 수 있다. 모양이 어긋난 곳은 '없는 것'으로 읽는다
+// → 목록이 지워지거나 망가지면 확인이 느슨해지는 것이 아니라 더 엄격해진다.
+const texts = (v) => (Array.isArray(v) ? v.filter(isText) : []);
+const dict = (v) => (isObject(v) ? v : {});
+const own = (obj, key) => (Object.hasOwn(obj, key) ? obj[key] : undefined);
+const idsOf = (byReason) => Object.values(dict(byReason)).flatMap(texts);
+const addedIds = (baseline) => (Array.isArray(baseline.added) ? baseline.added : []).flatMap((a) => texts(dict(a).tests));
 
-function relFile(file, root) {
-  if (typeof file !== "string" || !file) return "(파일 모름)";
-  if (file.startsWith("file://")) {
-    // Node.js 버전에 따라, import로 쓴 시험 파일의 위치가 경로가 아닌 주소(file://…)로 온다
-    try {
-      file = fileURLToPath(file);
-    } catch {
-      /* 주소로 읽을 수 없으면 온 그대로 쓴다 */
-    }
-  }
+// 폴더 안에 있는 파일이면 그 폴더에서 본 경로(/로 이어 붙임)를, 아니면 null을 돌려준다.
+export function relativeInside(root, file) {
   const rel = path.relative(root, file);
-  const inside = rel && !rel.startsWith("..") && !path.isAbsolute(rel);
-  return (inside ? rel : file).split(path.sep).join("/");
+  if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null;
+  return rel.split(path.sep).join("/");
+}
+
+function toPath(file) {
+  if (!isText(file)) return "";
+  if (!file.startsWith("file://")) return file;
+  // Node.js 버전에 따라, import로 쓴 시험 파일의 위치가 경로가 아닌 주소(file://…)로 온다
+  try {
+    return fileURLToPath(file);
+  } catch {
+    return file; // 주소로 읽을 수 없으면 온 그대로 쓴다
+  }
+}
+const relFile = (file, root) => (file ? (relativeInside(root, file) ?? file.split(path.sep).join("/")) : "(파일 모름)");
+
+// Node.js는 시험이 하나도 등록되지 않은 파일을 '그 파일의 경로가 이름인 시험 하나'로 보고한다
+// (test 폴더에 둔 도우미 파일, 읽다가 죽은 파일, 중간에 스스로 끝난 파일). 그런 사건이면 그 파일의 경로를 돌려준다.
+// 그 이름은 운영체제마다 다르게 생겼으므로(\ 또는 /), 이름표에는 쓰지 않는다.
+const samePath = (a, b) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
+function fileEntryPath(ev, root) {
+  if (!isText(ev.name)) return "";
+  const target = path.resolve(root, ev.name);
+  const file = toPath(ev.file);
+  if (file) return samePath(path.resolve(root, file), target) ? target : "";
+  // 파일 위치가 함께 오지 않는 Node.js 버전: 이름이 스크립트 파일의 경로처럼 생겼을 때만
+  return path.isAbsolute(ev.name) || /\.[cm]?[jt]s$/i.test(ev.name) ? target : "";
 }
 
 // 보고기(check-tests-reporter.mjs)가 적은 사건들 → 시험 하나하나의 결과.
 // 시험의 이름표(id)는 "파일 › 시험 이름"이다. 안쪽 시험은 바깥 이름을 앞에 붙이고, 한 파일에 같은 이름이 또 나오면 " #2"를 붙인다.
-// 묶음(suite)은 시험으로 세지 않는다 (Node.js가 세는 방식과 같다).
+// 묶음(suite)은 시험으로 세지 않는다 (Node.js가 세는 방식과 같다). 다만 통째로 건너뛰었거나 '할 일'로 표시한 묶음은
+// suites에 따로 모은다: 그런 묶음 안의 시험은 하나도 보고되지 않기 때문이다.
 export function classify(events, root) {
   const stacks = new Map(); // 파일 → 지금 열려 있는 이름들 (깊이 순)
   const seen = new Map(); // 이름표 → 나온 횟수
   const tests = [];
+  const suites = [];
   const node = {};
   for (const ev of events) {
+    if (!isObject(ev)) continue;
     if (ev.e === "diag") {
       // Node.js가 끝에 내는 합계 줄. 여러 번 나오면 마지막 것이 전체 합계다.
       const m = /^(tests|pass|fail|cancelled|skipped|todo) (\d+)$/.exec(String(ev.message ?? ""));
@@ -37,7 +67,8 @@ export function classify(events, root) {
       continue;
     }
     if (ev.e !== "start" && ev.e !== "pass" && ev.e !== "fail") continue;
-    const file = relFile(ev.file, root);
+    const entry = ev.e === "start" ? "" : fileEntryPath(ev, root);
+    const file = relFile(entry || toPath(ev.file), root);
     const depth = Number.isInteger(ev.nesting) && ev.nesting > 0 ? ev.nesting : 0;
     const name = String(ev.name ?? "");
     if (!stacks.has(file)) stacks.set(file, []);
@@ -48,71 +79,116 @@ export function classify(events, root) {
     if (ev.e === "start") continue;
     const names = stack.slice(0, depth + 1);
     stack.length = depth; // 이 시험은 끝났다
-    if (ev.kind === "suite") continue;
-    const base = [file, ...names].join(SEP);
+    const base = [file, ...(entry ? [FILE_ENTRY] : names)].join(SEP);
+    if (ev.kind === "suite") {
+      if (isSet(ev.skip) || isSet(ev.todo)) suites.push({ id: base, skip: isSet(ev.skip), todo: isSet(ev.todo) });
+      continue;
+    }
     const n = (seen.get(base) ?? 0) + 1;
     seen.set(base, n);
     const todo = isSet(ev.todo);
     const skipped = isSet(ev.skip);
     const status = todo ? "todo" : skipped ? "skip" : ev.e === "pass" ? "pass" : "fail";
     const reason = status === "skip" && typeof ev.skip === "string" ? ev.skip.trim() : "";
-    tests.push({ id: n === 1 ? base : `${base} #${n}`, file, name, status, reason });
+    const t = { id: n === 1 ? base : `${base} #${n}`, file, name, status, reason };
+    if (isSet(ev.expectFailure)) t.expectFailure = true; // '실패 예상' 표시: 실패해도 통과로 보고된다
+    if (entry) t.fileEntry = true;
+    tests.push(t);
   }
   const count = (s) => tests.filter((t) => t.status === s).length;
   return {
     tests,
+    suites,
     counts: { tests: tests.length, pass: count("pass"), fail: count("fail"), skip: count("skip"), todo: count("todo") },
     node: Object.keys(node).length ? node : null,
   };
 }
 
-const idsOf = (byReason) => Object.values(byReason ?? {}).flat();
-const addedIds = (baseline) => (baseline.added ?? []).flatMap((a) => a.tests ?? []);
+// ── 환경 조건 ─────────────────────────────────────────
+// 사유에 when이 붙어 있으면, 그 사유는 아래 조건이 참인 환경에서만 통한다.
+// 조건은 여기(코드)에만 있고, 기준선 파일에서는 이름으로 고르기만 한다.
+// where = { platform, node, ci, git, gitCheckout }: 어디서 돌렸는지 (check-tests.mjs가 알아낸다)
+// 자동 확인(CI)에는 git이 있고 git으로 받은 폴더에서 돌기 때문에, 그런 사유는 자동 확인에서 통하지 않는다.
+function nodeBelow(version, major, minor) {
+  const m = /^v?(\d+)\.(\d+)\./.exec(String(version ?? ""));
+  if (!m) return false;
+  return Number(m[1]) < major || (Number(m[1]) === major && Number(m[2]) < minor);
+}
+const CONDITIONS = {
+  "git-missing": (w) => !w.ci && !w.git, // git이 설치되지 않은 개인 PC
+  "not-a-git-checkout": (w) => !w.ci && (!w.git || !w.gitCheckout), // 압축 파일로 받은 폴더 (git이 없어도 같은 사유로 건너뛴다)
+  "not-ci": (w) => !w.ci, // 자동 확인에서만 도는 시험
+  "windows-node-below-25.5": (w) => w.platform === "win32" && nodeBelow(w.node, 25, 5), // 가짜 Claude를 실행 파일로 묶을 수 없는 환경
+};
+const holds = (when, where) => Object.hasOwn(CONDITIONS, when) && CONDITIONS[when](where) === true;
 
 // 결과를 기준선과 비교한다. 돌려주는 것은 종류별 문제 목록이고, envSkipped만 문제가 아닌 참고 사항이다.
-//  - 기준선 시험(tests): 건너뛰려면 그 운영체제의 목록(skips.<운영체제>)이나 환경 목록(skips.env)에 같은 사유로 적혀 있어야 한다.
-//  - 그 뒤 더한 시험(added): 사유가 목록(reasons)에 있고 그 운영체제에서 통하는 사유면 된다.
-export function compare(result, baseline, platform) {
-  const p = { missing: [], failed: [], todo: [], noReason: [], unknownReason: [], wrongPlatform: [], newlySkipped: [], unexpectedRun: [], unregistered: [], countMismatch: [], envSkipped: [] };
-  const frozen = new Set(baseline.tests ?? []);
-  const known = new Set([...frozen, ...addedIds(baseline)]);
+// 등록된 시험(기준선 시험 tests + 그 뒤 더한 시험 added)은, 건너뛴다고 적혀 있을 때만 건너뛸 수 있다:
+//  - 이 운영체제에서 통하는 사유(reasons의 on) → skips.<운영체제>의 그 사유 아래에 적혀 있어야 한다. 목록이 없으면 하나도 적혀 있지 않은 것이다.
+//  - 환경 사유(reasons의 when) → 그 조건이 지금 참이고, skips.env의 그 사유 아래에 적혀 있어야 한다.
+// 아직 등록하지 않은 새 시험은 사유만 맞으면 된다 (등록할 때 건너뜀 목록에도 함께 적힌다).
+export function compare(result, baseline, where) {
+  const platform = where.platform;
+  const p = {
+    missing: [],
+    failed: [],
+    todo: [],
+    expectFailure: [],
+    suiteSkipped: [],
+    emptyFile: [],
+    noReason: [],
+    unknownReason: [],
+    wrongPlatform: [],
+    conditionFalse: [],
+    newlySkipped: [],
+    unexpectedRun: [],
+    unregistered: [],
+    countMismatch: [],
+    envSkipped: [],
+  };
+  const known = new Set([...texts(baseline.tests), ...addedIds(baseline)]);
   const byId = new Map(result.tests.map((t) => [t.id, t]));
-  const here = baseline.skips?.[platform];
-  const listed = (group, t) => Boolean(baseline.skips?.[group]?.[t.reason]?.includes(t.id));
+  const reasons = dict(baseline.reasons);
+  const skips = dict(baseline.skips);
+  const listed = (groupName, t) => texts(own(dict(own(skips, groupName)), t.reason)).includes(t.id);
 
   for (const id of known) if (!byId.has(id)) p.missing.push(id);
   for (const t of result.tests) {
-    if (!known.has(t.id)) p.unregistered.push(t.id);
+    if (t.fileEntry) {
+      // 파일 자체가 시험 하나로 보고된 것: 통과면 '시험이 하나도 없는 파일'이고, 아니면 읽다가 죽은 파일이다. 등록할 수 있는 시험이 아니다.
+      if (t.status === "pass") p.emptyFile.push(t.file);
+      else p.failed.push(t.id);
+      continue;
+    }
+    const registered = known.has(t.id);
+    if (!registered) p.unregistered.push(t.id);
     if (t.status === "fail") p.failed.push(t.id);
     else if (t.status === "todo") p.todo.push(t.id);
+    if (t.expectFailure) p.expectFailure.push(t.id);
     if (t.status !== "skip") continue;
     const entry = { id: t.id, reason: t.reason };
     if (!t.reason) {
       p.noReason.push(t.id);
       continue;
     }
-    const r = baseline.reasons?.[t.reason];
-    if (!r) {
+    const r = own(reasons, t.reason);
+    if (!isObject(r)) {
       p.unknownReason.push(entry);
-      continue;
-    }
-    const onHere = Array.isArray(r.on) && r.on.includes(platform);
-    if (!onHere && !r.env) {
+    } else if (texts(r.on).includes(platform)) {
+      if (registered && !listed(platform, t)) p.newlySkipped.push(entry);
+    } else if (!isText(r.when)) {
       p.wrongPlatform.push(entry);
-      continue;
-    }
-    if (!frozen.has(t.id)) {
-      if (!onHere) p.envSkipped.push(entry);
-    } else if (onHere) {
-      if (here && !listed(platform, t)) p.newlySkipped.push(entry);
-    } else if (listed("env", t)) {
-      p.envSkipped.push(entry);
-    } else {
+    } else if (!holds(r.when, where)) {
+      p.conditionFalse.push(entry);
+    } else if (registered && !listed("env", t)) {
       p.newlySkipped.push(entry);
+    } else {
+      p.envSkipped.push(entry);
     }
   }
-  // 이 운영체제에서 건너뛴다고 적힌 기준선 시험이 실제로는 돌았는가
-  for (const id of idsOf(here)) {
+  for (const s of result.suites ?? []) p.suiteSkipped.push(s.id);
+  // 이 운영체제에서 건너뛴다고 적힌 시험이 실제로는 돌았는가
+  for (const id of new Set(idsOf(own(skips, platform)))) {
     const t = byId.get(id);
     if (t && t.status !== "skip") p.unexpectedRun.push(id);
   }
@@ -139,41 +215,137 @@ export function countProblems(p) {
   return Object.entries(p).reduce((sum, [kind, list]) => (kind === "envSkipped" ? sum : sum + list.length), 0);
 }
 
-// 기준선 파일이 '덧붙이기만' 됐는지 본다 (이전 것 → 새 것). 고쳐진 곳마다 한 줄씩 돌려준다.
-// 괜찮은 것: 새 시험 등록, 새 사유, 새 운영체제의 건너뜀 목록, 건너뜀 목록에서 빼기(더 엄격해짐).
-export function checkAppendOnly(prev, next) {
+// 기준선 파일의 모양을 본다. 어긋난 곳마다 한 줄씩 돌려준다 (없으면 빈 목록).
+// 도구는 모양이 어긋난 기준선 파일로는 시험을 돌리지 않는다.
+export function validateBaseline(b) {
+  if (!isObject(b)) return ["파일의 내용이 { … } 모양이 아닙니다."];
+  if (!Array.isArray(b.tests)) return ["tests(기준선 시험 목록)가 없거나 목록([ … ])이 아닙니다."];
   const out = [];
-  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-  if (!same(prev.tests, next.tests)) out.push("기준선 파일: 기준선 시험 목록(tests)이 바뀌었습니다. 이 목록은 고정입니다.");
-  if (!same(prev.base, next.base) || !same(prev.recorded, next.recorded)) out.push("기준선 파일: 기준 지점(base)이나 그날 기록한 숫자(recorded)가 바뀌었습니다. 고정입니다.");
-  const nextAdded = new Set(addedIds(next));
-  const dropped = addedIds(prev).filter((id) => !nextAdded.has(id));
-  if (dropped.length) out.push(`기준선 파일: 등록돼 있던 시험 ${dropped.length}개가 빠졌습니다 (예: ${dropped[0]}).`);
-  const known = new Set([...(prev.tests ?? []), ...addedIds(prev)]);
-  for (const [group, byReason] of Object.entries(next.skips ?? {})) {
-    if (!prev.skips || !(group in prev.skips)) continue; // 새 운영체제의 목록은 새로 알게 된 사실이다
-    const before = new Set(idsOf(prev.skips[group]));
-    const widened = idsOf(byReason).filter((id) => known.has(id) && !before.has(id));
-    if (widened.length) out.push(`기준선 파일: 전부터 있던 시험 ${widened.length}개가 건너뛰어도 되는 목록(skips.${group})에 새로 들어갔습니다 (예: ${widened[0]}).`);
+  const registered = new Set();
+  const take = (list, label) => {
+    if (!Array.isArray(list)) return out.push(`${label}: 시험 이름 목록([ … ])이 아닙니다.`);
+    for (const id of list) {
+      if (!isText(id)) out.push(`${label}: 시험 이름이 글자가 아닌 항목이 있습니다.`);
+      else if (registered.has(id)) out.push(`${label}: 같은 시험이 두 번 적혀 있습니다 — ${id}`);
+      else registered.add(id);
+    }
+  };
+  take(b.tests, "tests");
+  if (b.added !== undefined) {
+    if (!Array.isArray(b.added)) out.push("added: 목록([ … ])이 아닙니다.");
+    else {
+      b.added.forEach((a, i) => {
+        if (!isObject(a) || !isText(a.task)) out.push(`added의 ${i + 1}번째: { "task": 작업 이름, "tests": [ … ] } 모양이 아닙니다.`);
+        else take(a.tests, `added(${a.task})`);
+      });
+    }
   }
-  for (const [reason, was] of Object.entries(prev.reasons ?? {})) {
-    const now = next.reasons?.[reason];
-    if (!now) continue;
-    const more = (now.on ?? []).filter((os) => !(was.on ?? []).includes(os));
-    if (more.length || (now.env && !was.env)) out.push(`기준선 파일: 사유 "${reason}"가 통하는 범위가 넓어졌습니다.`);
+  if (b.reasons !== undefined && !isObject(b.reasons)) out.push("reasons: { 사유: { … } } 모양이 아닙니다.");
+  const reasons = dict(b.reasons);
+  for (const [reason, value] of Object.entries(reasons)) {
+    const label = `reasons의 "${reason}"`;
+    const r = dict(value);
+    if (!Array.isArray(r.on) || !r.on.every(isText)) out.push(`${label}: on(이 사유가 통하는 운영체제 목록)이 없거나 목록이 아닙니다.`);
+    if (r.when !== undefined && !Object.hasOwn(CONDITIONS, r.when)) out.push(`${label}: when에 적힌 환경 조건을 모릅니다 (쓸 수 있는 것: ${Object.keys(CONDITIONS).join(", ")}).`);
+    if (!isText(r.why)) out.push(`${label}: 왜 괜찮은지(why)가 없습니다.`);
+  }
+  if (b.skips !== undefined && !isObject(b.skips)) out.push("skips: { 운영체제: { 사유: [ … ] } } 모양이 아닙니다.");
+  for (const [groupName, byReason] of Object.entries(dict(b.skips))) {
+    if (!isObject(byReason)) {
+      out.push(`skips.${groupName}: { 사유: [ 시험 이름, … ] } 모양이 아닙니다.`);
+      continue;
+    }
+    for (const [reason, ids] of Object.entries(byReason)) {
+      const label = `skips.${groupName}의 "${reason}"`;
+      const r = own(reasons, reason);
+      if (!isObject(r)) out.push(`${label}: 사유 목록(reasons)에 없는 사유입니다.`);
+      else if (groupName === "env" && !isText(r.when)) out.push(`${label}: 환경 조건(when)이 없는 사유는 skips.env에 적을 수 없습니다.`);
+      else if (groupName !== "env" && !texts(r.on).includes(groupName)) out.push(`${label}: 이 운영체제에서 통하지 않는 사유입니다 (reasons의 on에 ${groupName}이 없습니다).`);
+      if (!Array.isArray(ids)) {
+        out.push(`${label}: 시험 이름 목록([ … ])이 아닙니다.`);
+        continue;
+      }
+      for (const id of ids) if (!registered.has(id)) out.push(`${label}: 등록되지 않은 시험입니다 — ${String(id)}`);
+    }
   }
   return out;
 }
 
-// 등록되지 않은 새 시험을 added에 덧붙인 새 기준선을 돌려준다 (받은 것은 고치지 않는다).
-export function addNew(baseline, ids, task) {
-  const added = (baseline.added ?? []).map((a) => ({ ...a, tests: [...(a.tests ?? [])] }));
-  if (ids.length) {
-    const last = added.at(-1);
-    if (last && last.task === task) last.tests.push(...ids);
-    else added.push({ task, tests: [...ids] });
+// 기준선 파일이 '덧붙이기만' 됐는지 본다 (이전 것 → 새 것). 고쳐진 곳마다 한 줄씩 돌려준다.
+// 괜찮은 것: 새 시험 등록(건너뜀 목록에 함께 적는 것 포함), 새 사유, 새 운영체제의 건너뜀 목록, 더 엄격해지는 변경(목록에서 빼기, 조건 떼기).
+// 안 되는 것: 시험을 빼기, 기록을 고치기, 전부터 있던 시험을 건너뛰어도 되는 목록에 넣기, 사유가 통하는 범위를 넓히기,
+//             건너뜀 목록을 통째로 지우기(지웠다가 '새 목록'으로 다시 넣는 길을 막는다 — 비우는 것은 된다).
+export function checkAppendOnly(prev, next) {
+  const out = [];
+  const before = dict(prev);
+  const after = dict(next);
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  if (!same(before.tests, after.tests)) out.push("기준선 파일: 기준선 시험 목록(tests)이 바뀌었습니다. 이 목록은 고정입니다.");
+  if (!same(before.base, after.base) || !same(before.recorded, after.recorded)) out.push("기준선 파일: 기준 지점(base)이나 그날 기록한 숫자(recorded)가 바뀌었습니다. 고정입니다.");
+  const afterAdded = new Set(addedIds(after));
+  const dropped = addedIds(before).filter((id) => !afterAdded.has(id));
+  if (dropped.length) out.push(`기준선 파일: 등록돼 있던 시험 ${dropped.length}개가 빠졌습니다 (예: ${dropped[0]}).`);
+  const known = new Set([...texts(before.tests), ...addedIds(before)]);
+  const afterSkips = dict(after.skips);
+  for (const [groupName, was] of Object.entries(dict(before.skips))) {
+    const now = own(afterSkips, groupName);
+    if (!isObject(now)) {
+      out.push(`기준선 파일: 건너뜀 목록(skips.${groupName})이 없어졌습니다. 목록은 비울 수는 있어도 지울 수는 없습니다.`);
+      continue;
+    }
+    const had = new Set(idsOf(was));
+    const widened = idsOf(now).filter((id) => known.has(id) && !had.has(id));
+    if (widened.length) out.push(`기준선 파일: 전부터 있던 시험 ${widened.length}개가 건너뛰어도 되는 목록(skips.${groupName})에 새로 들어갔습니다 (예: ${widened[0]}).`);
   }
-  return { ...baseline, added };
+  const afterReasons = dict(after.reasons);
+  for (const [reason, was] of Object.entries(dict(before.reasons))) {
+    const now = own(afterReasons, reason);
+    if (!isObject(now)) continue; // 사유를 없애면 그 사유로는 더 건너뛸 수 없다 (더 엄격)
+    const more = texts(now.on).filter((os) => !texts(dict(was).on).includes(os));
+    const whenChanged = now.when !== undefined && now.when !== dict(was).when;
+    if (more.length || whenChanged) out.push(`기준선 파일: 사유 "${reason}"가 통하는 범위가 넓어졌습니다.`);
+  }
+  return out;
+}
+
+// 등록되지 않은 새 시험을 덧붙인 새 기준선을 돌려준다 (받은 것은 고치지 않는다).
+// tests: 새 시험들 ({ id, status, reason }). added에 덧붙이고, 건너뛴 시험은 건너뜀 목록에도 적는다:
+// 이 운영체제에서 통하는 사유면 skips.<운영체제>에, 환경 사유면 skips.env에.
+export function addNew(baseline, tests, task, platform) {
+  const next = structuredClone(baseline);
+  if (!Array.isArray(next.added)) next.added = [];
+  const ids = tests.map((t) => t.id);
+  const last = next.added.at(-1);
+  if (isObject(last) && last.task === task && Array.isArray(last.tests)) last.tests.push(...ids);
+  else next.added.push({ task, tests: ids });
+  for (const t of tests) {
+    if (t.status !== "skip") continue;
+    const r = dict(own(dict(next.reasons), t.reason));
+    const groupName = texts(r.on).includes(platform) ? platform : "env";
+    if (!isObject(next.skips)) next.skips = {};
+    if (!isObject(own(next.skips, groupName))) next.skips[groupName] = {};
+    const byReason = next.skips[groupName];
+    if (!Array.isArray(own(byReason, t.reason))) byReason[t.reason] = [];
+    byReason[t.reason].push(t.id);
+  }
+  return next;
+}
+
+// 프로그램을 PATH에서 찾아 전체 경로를 돌려준다 (없으면 null). 절대 경로로 적힌 폴더만 본다.
+// 이름만 주고 실행하면 윈도우는 '지금 폴더'를 먼저 찾아서, 시험하는 폴더에 같은 이름의 파일이 있으면 그것이 실행된다.
+// isFile(경로)는 부르는 쪽이 준다 (여기서는 파일을 읽지 않는다).
+export function findOnPath(name, pathValue, { platform = process.platform, isFile }) {
+  const win = platform === "win32";
+  const p = win ? path.win32 : path.posix;
+  const file = win ? `${name}.exe` : name;
+  for (let dir of String(pathValue ?? "").split(p.delimiter)) {
+    if (win) dir = dir.replace(/^"(.*)"$/, "$1");
+    const absolute = win ? /^(?:[A-Za-z]:[\\/]|\\\\)/.test(dir) : p.isAbsolute(dir);
+    if (!absolute) continue; // 빈 항목, 지금 폴더(.), 상대 경로는 건너뛴다
+    const candidate = p.join(dir, file);
+    if (isFile(candidate)) return candidate;
+  }
+  return null;
 }
 
 // ── 결과표 ────────────────────────────────────────────
@@ -184,19 +356,20 @@ function summarize({ result, baseline, problems, baseProblems = [], platform }) 
     const count = (s) => found.filter((t) => t.status === s).length;
     return { listed: ids.length, missing: ids.length - found.length, pass: count("pass"), fail: count("fail"), skip: count("skip"), todo: count("todo") };
   };
-  const frozen = tally(baseline.tests ?? []);
+  const frozen = tally(texts(baseline.tests));
   const added = tally(addedIds(baseline));
   const todoNote = frozen.todo ? ` · 할 일 표시 ${frozen.todo}` : "";
   const line =
     `기준선 ${frozen.listed}개 ${frozen.missing ? `가운데 ${frozen.missing}개 없음` : "모두 있음"}` +
     ` · 통과 ${frozen.pass} · 실패 ${frozen.fail} · 건너뜀 ${frozen.skip}${todoNote} · 사유 없는 건너뜀 ${problems.noReason.length}`;
 
+  const reasons = dict(baseline.reasons);
   const envIds = new Set(problems.envSkipped.map((e) => e.id));
   const groups = new Map();
   for (const t of result.tests) {
     if (t.status !== "skip") continue;
     const key = t.reason || "(사유 없음)";
-    if (!groups.has(key)) groups.set(key, { reason: key, why: baseline.reasons?.[t.reason]?.why ?? "", ids: [], env: 0 });
+    if (!groups.has(key)) groups.set(key, { reason: key, why: dict(own(reasons, t.reason)).why ?? "", ids: [], env: 0 });
     const g = groups.get(key);
     g.ids.push(t.id);
     if (envIds.has(t.id)) g.env += 1;
@@ -207,10 +380,14 @@ function summarize({ result, baseline, problems, baseProblems = [], platform }) 
     ...problems.missing.map((id) => `없어짐: ${id}`),
     ...problems.failed.map((id) => `실패: ${id}`),
     ...problems.todo.map((id) => `'할 일(todo)' 표시: ${id}`),
+    ...problems.expectFailure.map((id) => `'실패 예상(expectFailure)' 표시: ${id}`),
+    ...problems.suiteSkipped.map((id) => `묶음(describe)을 통째로 건너뛰거나 '할 일'로 표시함: ${id}`),
+    ...problems.emptyFile.map((file) => `시험이 하나도 없는 시험 파일: ${file}`),
     ...problems.noReason.map((id) => `사유 없이 건너뜀: ${id}`),
     ...problems.unknownReason.map((e) => `목록에 없는 사유로 건너뜀: ${both(e)}`),
     ...problems.wrongPlatform.map((e) => `이 운영체제(${platform})에 맞지 않는 사유로 건너뜀: ${both(e)}`),
-    ...problems.newlySkipped.map((e) => `기준선에서는 돌던 시험이 건너뛰어짐: ${both(e)}`),
+    ...problems.conditionFalse.map((e) => `이 환경에서는 통하지 않는 사유로 건너뜀: ${both(e)}`),
+    ...problems.newlySkipped.map((e) => `돌던 시험이 건너뛰어짐: ${both(e)}`),
     ...problems.unexpectedRun.map((id) => `건너뛴다고 기록된 시험이 실제로는 돎: ${id}`),
     ...problems.unregistered.map((id) => `등록되지 않은 새 시험: ${id}`),
     ...problems.countMismatch,
@@ -219,6 +396,16 @@ function summarize({ result, baseline, problems, baseProblems = [], platform }) 
   const hints = [];
   if (problems.unregistered.length) hints.push("새 시험을 등록하려면: node tools/check-tests.mjs --add <작업 이름>  (기준선 파일의 added에 덧붙입니다)");
   if (problems.unexpectedRun.length) hints.push("이제 도는 시험은 기준선 파일의 skips에서 빼 주세요 (기록이 사실과 같아야 합니다).");
+  if (problems.newlySkipped.length) {
+    hints.push("등록된 시험은 기준선 파일의 skips에 그 사유로 적혀 있을 때만 건너뛸 수 있습니다. 전부터 있던 시험을 거기에 새로 넣을 수는 없습니다.");
+    if (!isObject(own(dict(baseline.skips), platform))) {
+      hints.push(`이 운영체제의 건너뜀 목록(skips.${platform})이 기준선 파일에 아직 없습니다. 처음 돌려 보는 운영체제라면, 건너뛴 시험이 여기서 정말 돌 수 없는지 확인한 뒤 목록을 만들어 주세요.`);
+    }
+  }
+  if (problems.conditionFalse.length) hints.push("환경 사유는 정말 그런 환경일 때만 통합니다 (예: 'git이 없음'은 git이 없는 개인 PC에서만). 자동 확인에서는 시험이 모두 돌아야 합니다.");
+  if (problems.suiteSkipped.length) hints.push("묶음을 건너뛰면 그 안의 시험이 하나도 보고되지 않습니다. 묶음이 아니라 시험마다 사유를 적어 건너뛰세요.");
+  if (problems.emptyFile.length) hints.push("test 폴더 안의 .js 파일은 모두 시험 파일로 실행됩니다. 도우미 파일은 test 폴더 밖에 두고, 시험 파일이 중간에 스스로 끝나지(process.exit) 않게 해 주세요.");
+  if (problems.expectFailure.length) hints.push("'실패 예상' 표시가 붙은 시험은 실패해도 통과로 보고됩니다. 표시를 떼고 시험이 실제로 통과하게 해 주세요.");
   return { frozen, added, line, groups: [...groups.values()], issues, hints, total: result.counts };
 }
 

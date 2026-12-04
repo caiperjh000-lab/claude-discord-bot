@@ -14,6 +14,7 @@ export default async function* checkTestsReporter(source) {
         nesting: data.nesting,
         skip: data.skip, // 건너뛴 사유(글자). 사유 없이 건너뛰면 true
         todo: data.todo,
+        expectFailure: data.expectFailure, // '실패 예상' 표시가 붙은 시험 (실패해도 통과로 보고된다)
         kind: data.details?.type, // "test" 또는 "suite"
         failure: data.details?.error?.failureType,
       });

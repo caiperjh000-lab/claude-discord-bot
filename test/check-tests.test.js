@@ -1,21 +1,21 @@
 // 시험 결과표 도구(tools/check-tests.mjs) 시험: npm test
-// 기존 시험이 사라지거나, 사유 없이 건너뛰거나, 돌던 시험이 건너뜀으로 바뀌거나,
+// 있던 시험이 사라지거나, 사유 없이 건너뛰거나, 돌던 시험이 건너뜀으로 바뀌거나,
 // 기준선 파일(test/baseline.json)을 덧붙이기 말고 고치면 잡아내는지 확인한다.
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { addNew, checkAppendOnly, classify, compare, countProblems, formatReport } from "../tools/check-tests-lib.mjs";
+import { addNew, checkAppendOnly, classify, compare, countProblems, findOnPath, formatReport, validateBaseline } from "../tools/check-tests-lib.mjs";
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI = path.join(repo, "tools", "check-tests.mjs");
 
 // ── 결과 분류 ─────────────────────────────────────────
 const ROOT = path.join(os.tmpdir(), "check-tests-no-such-root");
-const F = (name) => path.join(ROOT, "test", name);
+const F = (...names) => path.join(ROOT, "test", ...names);
 const ev = (e, file, name, extra = {}) => ({ e, file, name, nesting: 0, ...extra });
 
 test("결과 분류: 통과·실패·건너뜀·할 일을 나누고, 묶음(suite)은 세지 않는다", () => {
@@ -47,6 +47,7 @@ test("결과 분류: 통과·실패·건너뜀·할 일을 나누고, 묶음(sui
     ],
   );
   assert.deepEqual(r.counts, { tests: 7, pass: 1, fail: 2, skip: 3, todo: 1 });
+  assert.deepEqual(r.suites, [], "보통 묶음은 문제 삼지 않는다");
 });
 
 test("결과 분류: 이름이 같은 시험은 순번으로, 안쪽 시험은 바깥 이름을 붙여 구분한다", () => {
@@ -92,6 +93,16 @@ test("결과 분류: 파일 위치가 주소(file://) 모양으로 와도 같은
   );
 });
 
+test("결과 분류: 이름이 점 두 개로 시작하는 폴더(..odd)도 시험 폴더 안의 것으로 본다. 정말 밖에 있는 파일만 전체 경로로 적는다", () => {
+  const inside = path.join(ROOT, "..odd", "a.test.js");
+  const outside = path.join(path.dirname(ROOT), "check-tests-other-root", "b.test.js");
+  const r = classify([ev("pass", inside, "안에 있는 시험", { kind: "test" }), ev("pass", outside, "밖에 있는 시험", { kind: "test" })], ROOT);
+  assert.deepEqual(
+    r.tests.map((t) => t.id),
+    ["..odd/a.test.js › 안에 있는 시험", `${outside.split(path.sep).join("/")} › 밖에 있는 시험`],
+  );
+});
+
 test("결과 분류: Node.js가 낸 합계 줄을 읽는다 (여러 번 나오면 마지막 것이 전체 합계)", () => {
   const diag = (message) => ({ e: "diag", message });
   const r = classify(
@@ -102,7 +113,66 @@ test("결과 분류: Node.js가 낸 합계 줄을 읽는다 (여러 번 나오�
   assert.equal(classify([], ROOT).node, null, "합계 줄이 없으면 null");
 });
 
+test("결과 분류: 통째로 건너뛰거나 '할 일'로 표시한 묶음(describe)을 따로 모은다 (그 안의 시험은 보고되지 않는다)", () => {
+  const f = F("s.test.js");
+  const r = classify(
+    [
+      ev("pass", f, "사유 없이 건너뛴 묶음", { kind: "suite", skip: true }),
+      ev("pass", f, "사유를 적고 건너뛴 묶음", { kind: "suite", skip: "사유 글자" }),
+      ev("pass", f, "할 일 묶음", { kind: "suite", todo: true }),
+      ev("pass", f, "보통 묶음", { kind: "suite" }),
+    ],
+    ROOT,
+  );
+  assert.deepEqual(
+    r.suites.map((s) => s.id),
+    ["test/s.test.js › 사유 없이 건너뛴 묶음", "test/s.test.js › 사유를 적고 건너뛴 묶음", "test/s.test.js › 할 일 묶음"],
+  );
+  assert.equal(r.counts.tests, 0, "묶음은 시험으로 세지 않는다");
+});
+
+test("결과 분류: '실패 예상(expectFailure)' 표시가 붙은 시험을 표시해 둔다 (실패해도 통과로 보고되기 때문)", () => {
+  const f = F("x.test.js");
+  const r = classify([ev("pass", f, "실패가 가려진 시험", { kind: "test", expectFailure: true }), ev("pass", f, "보통 시험", { kind: "test" })], ROOT);
+  assert.deepEqual(
+    r.tests.map((t) => [t.id, t.status, Boolean(t.expectFailure)]),
+    [
+      ["test/x.test.js › 실패가 가려진 시험", "pass", true],
+      ["test/x.test.js › 보통 시험", "pass", false],
+    ],
+  );
+});
+
+test("결과 분류: 파일 자체가 시험 하나로 보고되면(시험이 없는 파일, 읽다가 끝난 파일) 운영체제와 상관없는 이름표를 붙인다", () => {
+  const helper = F("helpers", "util.js");
+  const r = classify(
+    [
+      // Node.js는 그 파일의 경로를 이름으로 쓴다 (윈도우에서는 \로, 리눅스에서는 /로 이어 붙인 상대 경로)
+      ev("pass", helper, path.join("test", "helpers", "util.js"), { kind: "test" }),
+      // 버전에 따라 이름이 전체 경로이고 파일 위치는 오지 않는다
+      ev("fail", undefined, F("crash.test.js"), { kind: "test" }),
+      // 이름이 .js로 끝나도, 다른 파일 안에 있는 보통 시험이면 그대로 둔다
+      ev("pass", F("a.test.js"), "foo.js", { kind: "test" }),
+      ev("start", F("a.test.js"), "부모"),
+      ev("pass", F("a.test.js"), "bar.js", { kind: "test", nesting: 1 }),
+    ],
+    ROOT,
+  );
+  assert.deepEqual(
+    r.tests.map((t) => [t.id, t.status, Boolean(t.fileEntry)]),
+    [
+      ["test/helpers/util.js › (파일 전체)", "pass", true],
+      ["test/crash.test.js › (파일 전체)", "fail", true],
+      ["test/a.test.js › foo.js", "pass", false],
+      ["test/a.test.js › 부모 › bar.js", "pass", false],
+    ],
+  );
+  assert.equal(r.tests[0].file, "test/helpers/util.js");
+});
+
 // ── 기준선과 비교 ─────────────────────────────────────
+// 어디서 돌렸는지: 운영체제, Node.js 버전, 자동 확인(CI)인지, git이 있는지, git으로 받은 폴더인지
+const W = (platform, more = {}) => ({ platform, node: "v26.14.0", ci: false, git: true, gitCheckout: true, ...more });
 const BASE = () => ({
   base: "abc1234",
   recorded: { date: "2026-12-04", platform: "win32", node: "v26.14.0", tests: 4, pass: 3, fail: 0, skip: 1 },
@@ -111,7 +181,7 @@ const BASE = () => ({
   reasons: {
     "윈도우에서만": { on: ["linux", "darwin"], why: "윈도우용 스크립트를 돌리는 시험" },
     "리눅스에서만": { on: ["win32", "darwin"], why: "리눅스용 스크립트를 돌리는 시험" },
-    "git이 없음": { on: [], env: true, why: "git이 설치되지 않은 환경" },
+    "git이 없음": { on: [], when: "git-missing", why: "git이 설치되지 않은 환경" },
   },
   skips: {
     win32: { "리눅스에서만": ["test/a.test.js › 리눅스 전용"] },
@@ -119,31 +189,36 @@ const BASE = () => ({
     env: { "git이 없음": ["test/a.test.js › 둘"] },
   },
 });
+const A = "test/a.test.js › ";
+const NEW = "test/b.test.js › 새 시험";
+const FRESH = "test/c.test.js › 아직 등록 안 한 시험";
 // 윈도우에서 문제없이 돈 결과
 const WIN = {
-  "test/a.test.js › 하나": "pass",
-  "test/a.test.js › 둘": "pass",
-  "test/a.test.js › 윈도우 전용": "pass",
-  "test/a.test.js › 리눅스 전용": ["skip", "리눅스에서만"],
-  "test/b.test.js › 새 시험": "pass",
+  [A + "하나"]: "pass",
+  [A + "둘"]: "pass",
+  [A + "윈도우 전용"]: "pass",
+  [A + "리눅스 전용"]: ["skip", "리눅스에서만"],
+  [NEW]: "pass",
 };
+// 결과 만들기. 값: "pass" 같은 상태 글자, ["skip", 사유], 또는 { status, expectFailure, fileEntry }
 function result(statuses) {
   const tests = Object.entries(statuses).map(([id, s]) => ({
     id,
     file: id.split(" › ")[0],
     name: id.split(" › ").at(-1),
-    status: Array.isArray(s) ? "skip" : s,
+    status: Array.isArray(s) ? "skip" : typeof s === "string" ? s : s.status,
     reason: Array.isArray(s) ? s[1] : "",
+    ...(typeof s === "object" && !Array.isArray(s) ? s : {}),
   }));
   const n = (k) => tests.filter((t) => t.status === k).length;
   return {
     tests,
+    suites: [],
     counts: { tests: tests.length, pass: n("pass"), fail: n("fail"), skip: n("skip"), todo: n("todo") },
     node: { tests: tests.length, pass: n("pass"), fail: n("fail"), cancelled: 0, skipped: n("skip"), todo: n("todo") },
   };
 }
-const problemsOf = (statuses, platform = "win32") => compare(result(statuses), BASE(), platform);
-const A = "test/a.test.js › ";
+const problemsOf = (statuses, where = W("win32"), baseline = BASE()) => compare(result(statuses), baseline, where);
 
 test("비교: 기준선대로 돌았으면 문제가 없다", () => {
   const p = problemsOf(WIN);
@@ -154,63 +229,142 @@ test("비교: 기준선대로 돌았으면 문제가 없다", () => {
 test("비교: 등록된 시험이 사라지면 걸린다 (기준선 200개와 그 뒤 더한 시험 모두)", () => {
   const { [A + "둘"]: gone, ...rest } = WIN;
   assert.deepEqual(problemsOf(rest).missing, [A + "둘"]);
-  const { "test/b.test.js › 새 시험": gone2, ...rest2 } = WIN;
-  assert.deepEqual(problemsOf(rest2).missing, ["test/b.test.js › 새 시험"]);
+  const { [NEW]: gone2, ...rest2 } = WIN;
+  assert.deepEqual(problemsOf(rest2).missing, [NEW]);
   assert.equal(countProblems(problemsOf(rest)), 1);
 });
 
-test("비교: 실패한 시험과 '할 일(todo)' 표시가 붙은 시험은 걸린다", () => {
+test("비교: 실패한 시험, '할 일(todo)' 표시, '실패 예상(expectFailure)' 표시가 붙은 시험은 걸린다", () => {
   assert.deepEqual(problemsOf({ ...WIN, [A + "하나"]: "fail" }).failed, [A + "하나"]);
   assert.deepEqual(problemsOf({ ...WIN, [A + "하나"]: "todo" }).todo, [A + "하나"]);
+  const hidden = problemsOf({ ...WIN, [A + "하나"]: { status: "pass", expectFailure: true } });
+  assert.deepEqual(hidden.expectFailure, [A + "하나"]);
+  assert.equal(countProblems(hidden), 1);
 });
 
 test("비교: 사유 없는 건너뜀, 목록에 없는 사유, 이 운영체제에 맞지 않는 사유는 걸린다", () => {
   assert.deepEqual(problemsOf({ ...WIN, [A + "하나"]: ["skip", ""] }).noReason, [A + "하나"]);
   assert.deepEqual(problemsOf({ ...WIN, [A + "하나"]: ["skip", "귀찮아서"] }).unknownReason, [{ id: A + "하나", reason: "귀찮아서" }]);
   assert.deepEqual(problemsOf({ ...WIN, [A + "하나"]: ["skip", "윈도우에서만"] }).wrongPlatform, [{ id: A + "하나", reason: "윈도우에서만" }]);
-  // 그 뒤 더한 시험도 사유는 맞아야 한다
-  assert.deepEqual(problemsOf({ ...WIN, "test/b.test.js › 새 시험": ["skip", "윈도우에서만"] }).wrongPlatform, [
-    { id: "test/b.test.js › 새 시험", reason: "윈도우에서만" },
-  ]);
-  assert.equal(countProblems(problemsOf({ ...WIN, "test/b.test.js › 새 시험": ["skip", "리눅스에서만"] })), 0, "맞는 사유면 더한 시험은 통과");
+  // 아직 등록하지 않은 새 시험도 사유는 맞아야 한다
+  assert.deepEqual(problemsOf({ ...WIN, [FRESH]: ["skip", "윈도우에서만"] }).wrongPlatform, [{ id: FRESH, reason: "윈도우에서만" }]);
+  assert.deepEqual(problemsOf({ ...WIN, [FRESH]: ["skip", ""] }).noReason, [FRESH]);
 });
 
-test("비교: 기준선에서 돌던 시험을 건너뜀으로 바꾸면, 사유가 그럴듯해도 걸린다", () => {
+test("비교: 돌던 시험을 건너뜀으로 바꾸면, 사유가 그럴듯해도 걸린다 (기준선 시험도, 그 뒤 더한 시험도)", () => {
   // '리눅스에서만'은 윈도우에서 쓸 수 있는 사유지만, '하나'는 윈도우에서 돌던 시험이다
   assert.deepEqual(problemsOf({ ...WIN, [A + "하나"]: ["skip", "리눅스에서만"] }).newlySkipped, [{ id: A + "하나", reason: "리눅스에서만" }]);
-  // 환경 사유(git이 없음)는 그 사유로 건너뛸 수 있다고 적힌 시험에만 통한다
-  const listed = problemsOf({ ...WIN, [A + "둘"]: ["skip", "git이 없음"] });
-  assert.equal(countProblems(listed), 0, JSON.stringify(listed));
-  assert.deepEqual(listed.envSkipped, [{ id: A + "둘", reason: "git이 없음" }]);
-  assert.deepEqual(problemsOf({ ...WIN, [A + "하나"]: ["skip", "git이 없음"] }).newlySkipped, [{ id: A + "하나", reason: "git이 없음" }]);
+  assert.deepEqual(problemsOf({ ...WIN, [NEW]: ["skip", "리눅스에서만"] }).newlySkipped, [{ id: NEW, reason: "리눅스에서만" }]);
+  // 아직 등록하지 않은 새 시험은 사유만 맞으면 된다 (등록할 때 '건너뛴다'고 함께 적힌다)
+  const fresh = problemsOf({ ...WIN, [FRESH]: ["skip", "리눅스에서만"] });
+  assert.deepEqual(fresh.newlySkipped, []);
+  assert.deepEqual(fresh.unregistered, [FRESH]);
+  assert.equal(countProblems(fresh), 1);
+});
+
+test("비교: 환경 사유(git이 없음 등)는 정말 그런 환경이고, 그 사유로 건너뛸 수 있다고 적힌 시험일 때만 통한다", () => {
+  const skipTwo = { ...WIN, [A + "둘"]: ["skip", "git이 없음"] };
+  const noGit = problemsOf(skipTwo, W("win32", { git: false }));
+  assert.equal(countProblems(noGit), 0, JSON.stringify(noGit));
+  assert.deepEqual(noGit.envSkipped, [{ id: A + "둘", reason: "git이 없음" }]);
+  // git이 있는데 'git이 없음'으로 건너뛰면 걸린다
+  assert.deepEqual(problemsOf(skipTwo, W("win32")).conditionFalse, [{ id: A + "둘", reason: "git이 없음" }]);
+  // 자동 확인(CI)에서는 통하지 않는다: 거기서는 git이 늘 있어야 하고, 시험이 모두 돌아야 한다
+  assert.deepEqual(problemsOf(skipTwo, W("win32", { git: false, ci: true })).conditionFalse, [{ id: A + "둘", reason: "git이 없음" }]);
+  // 그런 환경이 맞아도, 그 사유로 건너뛸 수 있다고 적히지 않은 시험이면 걸린다
+  assert.deepEqual(problemsOf({ ...WIN, [A + "하나"]: ["skip", "git이 없음"] }, W("win32", { git: false })).newlySkipped, [{ id: A + "하나", reason: "git이 없음" }]);
+  assert.deepEqual(problemsOf({ ...WIN, [NEW]: ["skip", "git이 없음"] }, W("win32", { git: false })).newlySkipped, [{ id: NEW, reason: "git이 없음" }]);
+  // 아직 등록하지 않은 새 시험은 그런 환경이기만 하면 된다 (등록할 때 건너뜀 목록에도 함께 적힌다)
+  const fresh = problemsOf({ ...WIN, [FRESH]: ["skip", "git이 없음"] }, W("win32", { git: false }));
+  assert.deepEqual(fresh.newlySkipped, []);
+  assert.deepEqual(fresh.envSkipped, [{ id: FRESH, reason: "git이 없음" }]);
+  assert.equal(countProblems(fresh), 1, "등록되지 않았다는 것 하나만");
+});
+
+test("비교: 환경 조건 — 윈도우의 Node.js 25.5 미만, git으로 받지 않은 폴더, 자동 확인이 아닌 곳", () => {
+  const b = BASE();
+  b.reasons["가짜 없음"] = { on: [], when: "windows-node-below-25.5", why: "가짜 Claude를 묶을 수 없는 환경" };
+  b.reasons["저장소 아님"] = { on: [], when: "not-a-git-checkout", why: "압축 파일로 받은 폴더" };
+  b.reasons["개인 PC"] = { on: [], when: "not-ci", why: "자동 확인에서만 도는 시험" };
+  b.skips.env = { "가짜 없음": [A + "하나"], "저장소 아님": [A + "하나"], "개인 PC": [A + "하나"] };
+  // '하나'를 그 사유로 건너뛰었을 때 받아들여지는가 (그런 환경이 아니면 conditionFalse로 걸린다)
+  const ok = (reason, where) => {
+    const p = compare(result({ ...WIN, [A + "하나"]: ["skip", reason] }), b, where);
+    const refused = p.conditionFalse.some((e) => e.id === A + "하나");
+    assert.equal(p.envSkipped.some((e) => e.id === A + "하나"), !refused, "받아들이거나 걸리거나 둘 중 하나");
+    return !refused;
+  };
+  assert.equal(ok("가짜 없음", W("win32", { node: "v20.20.2", ci: true })), true, "자동 확인의 윈도우 · Node.js 20에서도 통한다");
+  assert.equal(ok("가짜 없음", W("win32", { node: "v25.4.0" })), true);
+  assert.equal(ok("가짜 없음", W("win32", { node: "v25.5.0" })), false);
+  assert.equal(ok("가짜 없음", W("win32", { node: "v26.14.0" })), false);
+  assert.equal(ok("가짜 없음", W("linux", { node: "v20.20.2" })), false, "윈도우가 아니면 통하지 않는다");
+  assert.equal(ok("가짜 없음", W("win32", { node: "이상한 값" })), false, "버전을 읽을 수 없으면 통하지 않는다");
+  assert.equal(ok("저장소 아님", W("win32", { gitCheckout: false })), true);
+  assert.equal(ok("저장소 아님", W("win32", { git: false })), true, "git이 없어도 그 시험들은 같은 사유로 건너뛴다");
+  assert.equal(ok("저장소 아님", W("win32")), false);
+  assert.equal(ok("저장소 아님", W("win32", { gitCheckout: false, ci: true })), false);
+  assert.equal(ok("개인 PC", W("win32")), true);
+  assert.equal(ok("개인 PC", W("win32", { ci: true })), false);
 });
 
 test("비교: 건너뛴다고 적힌 시험이 실제로는 돌면 걸린다 (기록이 사실과 같아야 한다)", () => {
   assert.deepEqual(problemsOf({ ...WIN, [A + "리눅스 전용"]: "pass" }).unexpectedRun, [A + "리눅스 전용"]);
 });
 
-test("비교: 건너뜀 목록이 없는 운영체제에서는 사유가 맞는지만 본다", () => {
+test("비교: 건너뜀 목록이 없거나 망가져 있으면, 등록된 시험의 건너뜀은 모두 걸린다 (목록을 지워서 느슨하게 만들 수 없다)", () => {
+  // 목록이 아직 없는 운영체제 (macOS)
   const mac = { ...WIN, [A + "윈도우 전용"]: ["skip", "윈도우에서만"] };
-  assert.equal(countProblems(problemsOf(mac, "darwin")), 0);
-  assert.deepEqual(problemsOf({ ...WIN, [A + "하나"]: ["skip", "git이 없음"] }, "darwin").newlySkipped, [{ id: A + "하나", reason: "git이 없음" }]);
+  assert.deepEqual(
+    problemsOf(mac, W("darwin")).newlySkipped.map((e) => e.id),
+    [A + "윈도우 전용", A + "리눅스 전용"],
+  );
+  // 윈도우의 목록을 지우거나, 목록 자리에 다른 것을 넣어도 마찬가지
+  const expected = [{ id: A + "리눅스 전용", reason: "리눅스에서만" }];
+  for (const broken of ["(지움)", null, A + "리눅스 전용", { "리눅스에서만": A + "리눅스 전용" }, { "리눅스에서만": null }, []]) {
+    const b = BASE();
+    if (broken === "(지움)") delete b.skips.win32;
+    else b.skips.win32 = broken;
+    assert.deepEqual(compare(result(WIN), b, W("win32")).newlySkipped, expected, JSON.stringify(broken));
+  }
+  const none = BASE();
+  delete none.skips;
+  assert.deepEqual(compare(result(WIN), none, W("win32")).newlySkipped, expected);
 });
 
 test("비교: 등록하지 않은 새 시험은 걸린다 (등록해 두어야 나중에 사라져도 알 수 있다)", () => {
-  assert.deepEqual(problemsOf({ ...WIN, "test/c.test.js › 몰래 더함": "pass" }).unregistered, ["test/c.test.js › 몰래 더함"]);
+  assert.deepEqual(problemsOf({ ...WIN, [FRESH]: "pass" }).unregistered, [FRESH]);
+});
+
+test("비교: 통째로 건너뛴 묶음(describe)과, 시험이 하나도 없는 시험 파일은 걸린다", () => {
+  const r = result(WIN);
+  r.suites = [{ id: "test/a.test.js › 숨긴 묶음", skip: true, todo: false }];
+  const hidden = compare(r, BASE(), W("win32"));
+  assert.deepEqual(hidden.suiteSkipped, ["test/a.test.js › 숨긴 묶음"]);
+  assert.equal(countProblems(hidden), 1);
+
+  const empty = problemsOf({ ...WIN, "test/helpers/util.js › (파일 전체)": { status: "pass", fileEntry: true } });
+  assert.deepEqual(empty.emptyFile, ["test/helpers/util.js"]);
+  assert.deepEqual(empty.unregistered, [], "등록할 수 있는 시험으로 보지 않는다");
+  assert.equal(countProblems(empty), 1);
+
+  const crashed = problemsOf({ ...WIN, "test/x.test.js › (파일 전체)": { status: "fail", fileEntry: true } });
+  assert.deepEqual(crashed.failed, ["test/x.test.js › (파일 전체)"]);
+  assert.deepEqual(crashed.unregistered, []);
 });
 
 test("비교: 센 숫자가 Node.js의 합계와 다르거나, 합계를 읽지 못했으면 걸린다", () => {
   const off = result(WIN);
   off.node.pass += 1;
-  assert.equal(compare(off, BASE(), "win32").countMismatch.length, 1);
+  assert.equal(compare(off, BASE(), W("win32")).countMismatch.length, 1);
   const none = result(WIN);
   none.node = null;
-  assert.equal(compare(none, BASE(), "win32").countMismatch.length, 1);
+  assert.equal(compare(none, BASE(), W("win32")).countMismatch.length, 1);
   // 시간 초과로 끊긴 시험을 Node.js는 '취소'로 따로 센다 — 이 도구는 실패로 센다
   const cancelled = result({ ...WIN, [A + "하나"]: "fail" });
   cancelled.node.fail = 0;
   cancelled.node.cancelled = 1;
-  assert.deepEqual(compare(cancelled, BASE(), "win32").countMismatch, []);
+  assert.deepEqual(compare(cancelled, BASE(), W("win32")).countMismatch, []);
 });
 
 // ── 기준선 파일은 덧붙이기만 ──────────────────────────
@@ -220,8 +374,12 @@ test("기준선 파일: 새 시험·새 사유·새 운영체제를 덧붙이는
   const next = BASE();
   next.added.push({ task: "0-2", tests: ["test/c.test.js › 또 새 시험"] });
   next.reasons["새 사유"] = { on: ["win32"], why: "새로 생긴 사유" };
-  next.skips.darwin = { "윈도우에서만": [A + "윈도우 전용"] };
+  next.skips.win32["새 사유"] = ["test/c.test.js › 또 새 시험"]; // 이번에 등록하는 시험은 '건너뛴다'고 적을 수 있다
+  next.skips.darwin = { "윈도우에서만": [A + "윈도우 전용"] }; // 처음 돌려 본 운영체제
   next.skips.win32["리눅스에서만"] = []; // 건너뛰던 시험이 이제 돈다
+  next.skips.linux = {}; // 목록을 비우면 그 운영체제에서는 건너뜀이 모두 걸린다 (더 엄격)
+  delete next.reasons["git이 없음"].when; // 환경 조건을 떼면 그 사유는 어디서도 통하지 않는다 (더 엄격)
+  next.skips.env = {};
   assert.deepEqual(checkAppendOnly(prev, next), []);
 });
 
@@ -238,35 +396,108 @@ test("기준선 파일: 시험을 빼거나, 기록한 숫자를 고치거나, �
   assert.equal(bad((b) => (b.base = "zzz9999")).length, 1, "기준 지점을 고침");
   assert.equal(bad((b) => (b.added = [])).length, 1, "더한 시험을 뺌");
   assert.equal(bad((b) => b.skips.win32["리눅스에서만"].push(A + "하나")).length, 1, "돌던 시험을 건너뛰어도 되는 목록에 넣음");
+  assert.equal(bad((b) => b.skips.win32["리눅스에서만"].push(NEW)).length, 1, "그 뒤 더한 시험도 마찬가지");
   assert.equal(bad((b) => (b.skips.win32["새 사유"] = [A + "하나"])).length, 1, "다른 사유로 넣어도 마찬가지");
   assert.equal(bad((b) => b.skips.env["git이 없음"].push(A + "하나")).length, 1, "환경 사유 목록에 넣음");
+  // 목록을 통째로 지웠다가 나중에 '새 목록'으로 다시 넣는 길을 막는다: 비울 수는 있어도 지울 수는 없다
+  assert.equal(bad((b) => delete b.skips.linux).length, 1, "건너뜀 목록을 통째로 지움");
+  assert.equal(bad((b) => (b.skips.env = "x")).length, 1, "건너뜀 목록 자리에 다른 것을 넣음");
+  assert.equal(bad((b) => delete b.skips).length, 3, "건너뜀 목록 전체를 지움 (목록 셋이 모두 없어짐)");
   assert.equal(bad((b) => b.reasons["윈도우에서만"].on.push("win32")).length, 1, "사유가 통하는 운영체제를 넓힘");
-  assert.equal(bad((b) => (b.reasons["윈도우에서만"].env = true)).length, 1, "사유를 어디서나 통하게 바꿈");
+  assert.equal(bad((b) => (b.reasons["윈도우에서만"].when = "not-ci")).length, 1, "사유에 환경 조건을 붙여 다른 곳에서도 통하게 함");
+  assert.equal(bad((b) => (b.reasons["git이 없음"].when = "not-ci")).length, 1, "환경 조건을 다른 것으로 바꿈");
 });
 
-test("새 시험 등록: added에 덧붙이기만 하고 나머지는 그대로 둔다", () => {
+test("새 시험 등록: added에 덧붙이고, 건너뛴 새 시험은 건너뜀 목록에도 적는다. 나머지는 그대로 둔다", () => {
   const b = BASE();
-  const next = addNew(b, ["test/c.test.js › 새로 더함", "test/c.test.js › 또 더함"], "0-2");
+  const fresh = [
+    { id: "test/c.test.js › 새로 더함", status: "pass", reason: "" },
+    { id: "test/c.test.js › 윈도우에서 못 돎", status: "skip", reason: "리눅스에서만" },
+    { id: "test/c.test.js › git이 있어야 돎", status: "skip", reason: "git이 없음" },
+  ];
+  const next = addNew(b, fresh, "0-2", "win32");
   assert.deepEqual(next.added, [
-    { task: "0-1", tests: ["test/b.test.js › 새 시험"] },
-    { task: "0-2", tests: ["test/c.test.js › 새로 더함", "test/c.test.js › 또 더함"] },
+    { task: "0-1", tests: [NEW] },
+    { task: "0-2", tests: fresh.map((t) => t.id) },
   ]);
-  assert.deepEqual({ ...next, added: b.added }, b, "다른 항목은 그대로");
+  assert.deepEqual(next.skips.win32["리눅스에서만"], [A + "리눅스 전용", "test/c.test.js › 윈도우에서 못 돎"], "이 운영체제에서 통하는 사유 → 이 운영체제의 목록");
+  assert.deepEqual(next.skips.env["git이 없음"], [A + "둘", "test/c.test.js › git이 있어야 돎"], "환경 사유 → 환경 목록");
+  assert.deepEqual({ ...next, added: b.added, skips: { ...next.skips, win32: b.skips.win32, env: b.skips.env } }, b, "다른 항목은 그대로");
   assert.deepEqual(b, BASE(), "받은 것을 고치지 않는다");
-  assert.deepEqual(checkAppendOnly(b, next), []);
+  assert.deepEqual(checkAppendOnly(b, next), [], "등록은 덧붙이기다");
+  assert.deepEqual(validateBaseline(next), []);
   // 같은 작업 이름으로 한 번 더 등록하면 그 묶음 뒤에 붙인다
-  assert.deepEqual(addNew(next, ["test/c.test.js › 셋째"], "0-2").added.at(-1), {
-    task: "0-2",
-    tests: ["test/c.test.js › 새로 더함", "test/c.test.js › 또 더함", "test/c.test.js › 셋째"],
-  });
+  const again = addNew(next, [{ id: "test/c.test.js › 넷째", status: "pass", reason: "" }], "0-2", "win32");
+  assert.equal(again.added.length, 2);
+  assert.equal(again.added.at(-1).tests.at(-1), "test/c.test.js › 넷째");
+});
+
+test("기준선 파일의 모양: 목록이 망가져 있으면 알려 준다 (망가진 목록 때문에 확인이 느슨해지지 않게)", () => {
+  assert.deepEqual(validateBaseline(BASE()), []);
+  const lean = BASE();
+  delete lean.added;
+  delete lean.skips;
+  delete lean.recorded;
+  assert.deepEqual(validateBaseline(lean), [], "added · skips · recorded는 없어도 된다");
+  // 고친 곳마다, 그 어긋남을 짚는 말이 나와야 한다
+  const bad = (change, expected) => {
+    const b = BASE();
+    change(b);
+    const found = validateBaseline(b);
+    assert.ok(
+      found.some((line) => line.includes(expected)),
+      `"${expected}"가 나와야 하는데: ${JSON.stringify(found)}`,
+    );
+  };
+  bad((b) => delete b.tests, "tests(기준선 시험 목록)가 없거나");
+  bad((b) => (b.tests = "하나"), "tests(기준선 시험 목록)가 없거나");
+  bad((b) => b.tests.push(b.tests[0]), "tests: 같은 시험이 두 번");
+  bad((b) => b.tests.push(7), "tests: 시험 이름이 글자가 아닌");
+  bad((b) => b.added[0].tests.push(b.tests[0]), "added(0-1): 같은 시험이 두 번");
+  bad((b) => (b.added = {}), "added: 목록([ … ])이 아닙니다");
+  bad((b) => (b.added[0] = "x"), "added의 1번째");
+  bad((b) => delete b.added[0].task, "added의 1번째");
+  bad((b) => (b.added[0].tests = "x"), "added(0-1): 시험 이름 목록([ … ])이 아닙니다");
+  bad((b) => (b.reasons = []), "reasons: { 사유");
+  bad((b) => (b.reasons["윈도우에서만"] = "x"), 'reasons의 "윈도우에서만": on');
+  bad((b) => delete b.reasons["윈도우에서만"].on, 'reasons의 "윈도우에서만": on');
+  bad((b) => (b.reasons["윈도우에서만"].on = ["linux", 7]), 'reasons의 "윈도우에서만": on');
+  bad((b) => (b.reasons["윈도우에서만"].why = ""), 'reasons의 "윈도우에서만": 왜 괜찮은지');
+  bad((b) => (b.reasons["git이 없음"].when = "no-such-condition"), "when에 적힌 환경 조건을 모릅니다");
+  bad((b) => (b.skips = []), "skips: { 운영체제");
+  bad((b) => (b.skips.win32 = null), "skips.win32: { 사유");
+  bad((b) => (b.skips.win32 = "x"), "skips.win32: { 사유");
+  bad((b) => (b.skips.win32["리눅스에서만"] = A + "리눅스 전용"), 'skips.win32의 "리눅스에서만": 시험 이름 목록');
+  bad((b) => (b.skips.win32["없는 사유"] = []), 'skips.win32의 "없는 사유": 사유 목록(reasons)에 없는');
+  bad((b) => b.skips.win32["리눅스에서만"].push("test/z.test.js › 등록 안 된 시험"), "등록되지 않은 시험입니다 — test/z.test.js › 등록 안 된 시험");
+  bad((b) => (b.skips.win32["윈도우에서만"] = [A + "하나"]), "이 운영체제에서 통하지 않는 사유");
+  bad((b) => (b.skips.env["윈도우에서만"] = [A + "하나"]), "환경 조건(when)이 없는 사유는 skips.env에");
+  assert.deepEqual(validateBaseline(null), ["파일의 내용이 { … } 모양이 아닙니다."]);
+  assert.equal(validateBaseline([]).length, 1);
+  // 기준선 파일이 아닌 파일이면 다른 내용은 들여다보지 않는다 (엉뚱한 파일을 가리켰을 때 그 내용을 화면에 내지 않게)
+  assert.deepEqual(validateBaseline({ reasons: { secret: "x" }, skips: { secret: "x" }, added: "secret" }), ["tests(기준선 시험 목록)가 없거나 목록([ … ])이 아닙니다."]);
+});
+
+test("git 찾기: PATH에 적힌 절대 경로의 폴더에서만 찾는다 (시험하는 폴더 안의 git을 실행하지 않게)", () => {
+  const win = new Set(["C:\\Program Files\\Git\\cmd\\git.exe", "C:\\repo\\git.exe", "C:\\tools\\git"]);
+  const onWin = { platform: "win32", isFile: (f) => win.has(f) };
+  assert.equal(findOnPath("git", '.;;C:\\Windows;"C:\\Program Files\\Git\\cmd";C:\\repo', onWin), "C:\\Program Files\\Git\\cmd\\git.exe", "따옴표로 싼 항목도 읽고, 앞에 적힌 폴더가 먼저");
+  assert.equal(findOnPath("git", ".;bin;;", { platform: "win32", isFile: () => true }), null, "지금 폴더(.) · 상대 경로 · 빈 항목에서는 찾지 않는다");
+  assert.equal(findOnPath("git", "C:\\tools", onWin), null, "윈도우에서는 .exe만 찾는다");
+  assert.equal(findOnPath("git", "C:\\Windows", onWin), null);
+  const nix = new Set(["/usr/bin/git"]);
+  const onLinux = { platform: "linux", isFile: (f) => nix.has(f) };
+  assert.equal(findOnPath("git", ":.:bin:/usr/local/bin:/usr/bin", onLinux), "/usr/bin/git");
+  assert.equal(findOnPath("git", ":.:", { platform: "linux", isFile: () => true }), null);
+  assert.equal(findOnPath("git", undefined, onLinux), null);
 });
 
 // ── 결과표 ────────────────────────────────────────────
 test("결과표: 기준선 숫자 한 줄, 건너뛴 시험을 사유별로 전부, 문제 목록을 보여 준다", () => {
   const b = BASE();
-  const show = (statuses) => {
+  const show = (statuses, where = W("win32")) => {
     const r = result(statuses);
-    return formatReport({ result: r, baseline: b, problems: compare(r, b, "win32"), platform: "win32", node: "v26.14.0" });
+    return formatReport({ result: r, baseline: b, problems: compare(r, b, where), platform: where.platform, node: where.node });
   };
   const good = show(WIN);
   assert.ok(good.includes("win32 · Node.js v26.14.0"), good);
@@ -283,18 +514,38 @@ test("결과표: 기준선 숫자 한 줄, 건너뛴 시험을 사유별로 전�
   assert.ok(bad.includes(`사유 없이 건너뜀: ${A}하나`), bad);
   assert.ok(bad.includes("문제 2건"), bad);
   assert.equal(bad.includes("문제 없음"), false);
+
+  // 건너뜀 목록이 없는 운영체제에서는 무엇을 해야 하는지 알려 준다
+  const mac = show({ ...WIN, [A + "윈도우 전용"]: ["skip", "윈도우에서만"] }, W("darwin"));
+  assert.ok(mac.includes(`돌던 시험이 건너뛰어짐: ${A}윈도우 전용 (사유: 윈도우에서만)`), mac);
+  assert.ok(mac.includes("skips.darwin"), mac);
+});
+
+test("결과표: 어떤 종류의 문제든 한 줄씩 나온다 (세기만 하고 보여 주지 않는 문제가 없게)", () => {
+  const r = result(WIN);
+  const problems = compare(r, BASE(), W("win32"));
+  const kinds = Object.keys(problems).filter((kind) => kind !== "envSkipped");
+  const withReason = ["unknownReason", "wrongPlatform", "conditionFalse", "newlySkipped"];
+  kinds.forEach((kind, i) => problems[kind].push(withReason.includes(kind) ? { id: `표시-${i}-`, reason: "사유" } : `표시-${i}-`));
+  const text = formatReport({ result: r, baseline: BASE(), problems, baseProblems: ["표시-기준선-"], platform: "win32", node: "v26.14.0" });
+  kinds.forEach((kind, i) => assert.ok(text.includes(`표시-${i}-`), `${kind} 종류의 문제가 결과표에 나오지 않음\n${text}`));
+  assert.ok(text.includes("표시-기준선-"), text);
+  assert.ok(text.includes(`문제 ${kinds.length + 1}건`), text);
+  assert.equal(countProblems(problems), kinds.length);
 });
 
 // ── 이 저장소의 기준선 파일 ───────────────────────────
-test("기준선 파일: 6576fda의 200개와 그날의 숫자(통과 176 · 실패 0 · 건너뜀 24)가 그대로 적혀 있다", () => {
+test("기준선 파일: 6576fda의 200개와 그날의 숫자(통과 176 · 실패 0 · 건너뜀 24)가 건너뛴 사유와 함께 그대로 적혀 있다", () => {
   const b = JSON.parse(fs.readFileSync(path.join(repo, "test", "baseline.json"), "utf8"));
+  assert.deepEqual(validateBaseline(b), []);
   assert.equal(b.base, "6576fda");
-  assert.deepEqual(b.recorded, { date: "2026-12-04", platform: "win32", node: "v26.14.0", tests: 200, pass: 176, fail: 0, skip: 24 });
+  const { skipped, ...numbers } = b.recorded;
+  assert.deepEqual(numbers, { date: "2026-12-04", platform: "win32", node: "v26.14.0", tests: 200, pass: 176, fail: 0, skip: 24 });
   assert.equal(b.tests.length, 200);
   assert.equal(new Set(b.tests).size, 200, "같은 이름이 두 번 적혀 있지 않다");
-  // 건너뛴 24개가 사유별로 적혀 있다
-  const perReason = Object.fromEntries(Object.entries(b.skips.win32).map(([reason, ids]) => [reason, ids.length]));
-  assert.deepEqual(perReason, {
+
+  // 그날 건너뛴 24개가 사유별로 적혀 있다 (지난 일의 기록이라 고치지 않는다)
+  assert.deepEqual(Object.fromEntries(Object.entries(skipped).map(([reason, ids]) => [reason, ids.length])), {
     "윈도우는 실행 권한 구분이 없음": 1,
     "리눅스·macOS에서만 (윈도우는 심볼릭 링크를 만들려면 관리자 권한이 필요)": 2,
     "리눅스·macOS에서만 (bash와 pgrep 필요)": 12,
@@ -303,23 +554,35 @@ test("기준선 파일: 6576fda의 200개와 그날의 숫자(통과 176 · 실�
     "리눅스·macOS에서만 (윈도우는 chmod식 파일 권한 구분이 없음)": 1,
     "리눅스에서만 확인": 1,
   });
-  assert.equal(Object.values(b.skips.win32).flat().length, 24);
-  assert.deepEqual(Object.fromEntries(Object.entries(b.skips.linux).map(([reason, ids]) => [reason, ids.length])), { "윈도우에서만": 18 });
-  // 목록에 적힌 사유와 시험은 모두 실제로 있는 것이고, 사유마다 왜 괜찮은지가 적혀 있다
-  for (const [group, byReason] of Object.entries(b.skips)) {
-    for (const [reason, ids] of Object.entries(byReason)) {
-      assert.ok(b.reasons[reason], `${group}: 사유 목록에 없는 사유 — ${reason}`);
-      for (const id of ids) assert.ok(b.tests.includes(id), `${group}: 기준선에 없는 시험 — ${id}`);
-    }
+  const skippedIds = Object.values(skipped).flat();
+  assert.equal(new Set(skippedIds).size, 24);
+  for (const id of skippedIds) assert.ok(b.tests.includes(id), `기준선에 없는 시험 — ${id}`);
+  for (const reason of Object.keys(skipped)) assert.ok(b.reasons[reason], `사유 목록에 없는 사유 — ${reason}`);
+
+  // 지금의 건너뜀 목록(skips)에서 기준선 시험은 줄어들 수만 있다:
+  // 윈도우는 그날 건너뛴 24개, 리눅스는 윈도우용 스크립트 시험 18개, 환경 사유는 아래 개수를 넘지 못한다.
+  const frozen = new Set(b.tests);
+  const baselineIn = (ids) => ids.filter((id) => frozen.has(id));
+  for (const id of baselineIn(Object.values(b.skips.win32 ?? {}).flat())) assert.ok(skippedIds.includes(id), `윈도우에서 건너뛰어도 된다고 새로 적힌 기준선 시험 — ${id}`);
+  const linux = baselineIn(Object.values(b.skips.linux ?? {}).flat());
+  assert.ok(linux.length <= 18, `리눅스에서 건너뛰는 기준선 시험 ${linux.length}개`);
+  for (const id of linux) assert.match(id, /^test\/(install-scripts|windows-bot-run)\.test\.js › /);
+  const ENV_MAX = {
+    "가짜 Claude 실행 파일을 만들 수 없음 (윈도우는 Node 25.5 이상 필요)": 13,
+    "git이 없음": 11,
+    "깃 저장소가 아님": 3,
+    "확인용 서버(CI)의 리눅스에서, systemd 사용자 서비스를 쓸 수 있을 때만": 1,
+  };
+  for (const [reason, ids] of Object.entries(b.skips.env ?? {})) {
+    const n = baselineIn(ids).length;
+    assert.ok(n <= (ENV_MAX[reason] ?? 0), `환경 사유 "${reason}"로 건너뛸 수 있는 기준선 시험 ${n}개`);
   }
-  for (const [reason, r] of Object.entries(b.reasons)) {
-    assert.ok(typeof r.why === "string" && r.why.length >= 10, `왜 괜찮은지가 없음 — ${reason}`);
-    assert.ok(Array.isArray(r.on), `통하는 운영체제 목록이 없음 — ${reason}`);
-  }
+  // 사유마다 왜 괜찮은지가 적혀 있다
+  for (const [reason, r] of Object.entries(b.reasons)) assert.ok(typeof r.why === "string" && r.why.length >= 10, `왜 괜찮은지가 없음 — ${reason}`);
 });
 
 // ── 도구를 실제로 실행 ────────────────────────────────
-// 임시 폴더에 작은 시험 묶음을 만들고 도구를 돌린다. 임시 폴더 밖에는 아무것도 쓰지 않는다.
+// 임시 폴더에 작은 시험 묶음을 만들고 도구를 돌린다. 임시 폴더 밖에는 아무것도 쓰지 않고, 끝나면 임시 폴더를 지운다.
 const FIXTURE = [
   'const test = require("node:test");',
   'require("node:fs").writeFileSync(require("node:path").join(__dirname, "..", "ran.txt"), "1");',
@@ -333,11 +596,22 @@ const fixtureBaseline = (more = []) => ({
   recorded: { date: "2026-01-01", platform: "any", node: "any", tests: 3 + more.length, pass: 2, fail: 0, skip: 1 },
   tests: ["test/a.test.js › 하나", "test/a.test.js › 둘", "test/a.test.js › 건너뜀", ...more.map((n) => `test/a.test.js › ${n}`)],
   added: [],
-  reasons: { "환경 사유": { on: [], env: true, why: "시험용으로 만든 사유" } },
+  reasons: { "환경 사유": { on: [], when: "not-ci", why: "시험용으로 만든 사유 (자동 확인이 아닌 곳에서만 통한다)" } },
   skips: { env: { "환경 사유": ["test/a.test.js › 건너뜀"] } },
+});
+const made = [];
+after(() => {
+  for (const dir of made) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // 지우지 못해도 시험 결과와는 상관없다 (운영체제가 임시 폴더를 정리한다)
+    }
+  }
 });
 function project(files) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "check-tests-")));
+  made.push(dir);
   for (const [name, body] of Object.entries(files)) {
     const file = path.join(dir, name);
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -346,13 +620,15 @@ function project(files) {
   return dir;
 }
 function cli(dir, args = [], env = {}) {
-  // 바깥(이 시험을 돌리는 쪽)의 설정이 안쪽 실행에 섞이지 않게 한다: 작업 요약 파일, 비교할 기준 지점
+  // 바깥(이 시험을 돌리는 쪽)의 설정이 안쪽 실행에 섞이지 않게 한다: 작업 요약 파일, 비교할 기준 지점, 자동 확인 표시
   const e = { ...process.env };
   delete e.GITHUB_STEP_SUMMARY;
   delete e.CHECK_TESTS_BASE;
+  delete e.CI;
   const r = spawnSync(process.execPath, [CLI, "--root", dir, ...args], { encoding: "utf8", env: { ...e, ...env }, windowsHide: true, timeout: 120_000 });
   return { code: r.status, out: `${r.stdout || ""}${r.stderr || ""}` };
 }
+const readBaseline = (dir) => fs.readFileSync(path.join(dir, "test", "baseline.json"), "utf8");
 const RUN = { timeout: 300_000 };
 
 test("도구 실행: 기준선대로 돌면 0으로 끝나고, 숫자와 건너뛴 시험의 사유를 보여 준다", RUN, () => {
@@ -362,6 +638,48 @@ test("도구 실행: 기준선대로 돌면 0으로 끝나고, 숫자와 건너�
   assert.ok(r.out.includes("기준선 3개 모두 있음 · 통과 2 · 실패 0 · 건너뜀 1 · 사유 없는 건너뜀 0"), r.out);
   assert.ok(r.out.includes("환경 사유 — 1개") && r.out.includes("test/a.test.js › 건너뜀"), r.out);
   assert.ok(r.out.includes("문제 없음"), r.out);
+});
+
+test("도구 실행: 자동 확인(CI)에서는 '개인 PC라서 건너뛴다'는 사유가 통하지 않는다", RUN, () => {
+  const dir = project({ "test/a.test.js": FIXTURE, "test/baseline.json": fixtureBaseline() });
+  const r = cli(dir, [], { CI: "true" });
+  assert.equal(r.code, 1, r.out);
+  assert.ok(r.out.includes("이 환경에서는 통하지 않는 사유로 건너뜀: test/a.test.js › 건너뜀 (사유: 환경 사유)"), r.out);
+});
+
+test("도구 실행: 환경 사유는 실제 환경과 맞을 때만 통한다 (git을 찾을 수 없는 곳, git으로 받지 않은 폴더, 윈도우의 Node.js 25.5 미만)", RUN, () => {
+  const cases = [
+    ["git이 필요한 시험", "git 없음", "git-missing"],
+    ["git으로 받은 폴더에서만 도는 시험", "저장소 아님", "not-a-git-checkout"],
+    ["가짜 실행 파일이 필요한 시험", "가짜 없음", "windows-node-below-25.5"],
+  ];
+  const baseline = fixtureBaseline(cases.map(([name]) => name));
+  for (const [name, reason, when] of cases) {
+    baseline.reasons[reason] = { on: [], when, why: "시험용으로 만든 사유 (그런 환경에서만 통한다)" };
+    baseline.skips.env[reason] = [`test/a.test.js › ${name}`];
+  }
+  const body = FIXTURE + cases.map(([name, reason]) => `test(${JSON.stringify(name)}, { skip: ${JSON.stringify(reason)} }, () => {});\n`).join("");
+  const dir = project({ "test/a.test.js": body, "test/baseline.json": baseline, "no-programs/readme.txt": "프로그램이 하나도 없는 폴더\n" });
+  const refused = (r) => cases.map(([name, reason]) => r.out.includes(`이 환경에서는 통하지 않는 사유로 건너뜀: test/a.test.js › ${name} (사유: ${reason})`));
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  const cannotBuildFake = process.platform === "win32" && (major < 25 || (major === 25 && minor < 5));
+
+  // git을 찾을 수 없고, git으로 받은 폴더도 아니다 → 앞의 두 사유가 통한다
+  const bare = cli(dir, [], { PATH: path.join(dir, "no-programs") });
+  assert.deepEqual(refused(bare), [false, false, !cannotBuildFake], bare.out);
+  assert.equal(bare.code, cannotBuildFake ? 0 : 1, bare.out);
+  if (!gitExe) return; // 아래는 git이 있는 곳에서만 확인할 수 있다
+  // git이 있다 → 'git 없음'은 통하지 않는다. git으로 받은 폴더는 아직 아니다
+  assert.deepEqual(refused(cli(dir)).slice(0, 2), [true, false]);
+  // git으로 받은 폴더처럼 .git이 있다 → '저장소 아님'도 통하지 않는다
+  fs.mkdirSync(path.join(dir, ".git"));
+  assert.deepEqual(refused(cli(dir)).slice(0, 2), [true, true]);
+});
+
+test("도구 실행: 기준선 파일 맨 앞에 편집기가 붙인 표시(BOM)가 있어도 읽는다", RUN, () => {
+  const dir = project({ "test/a.test.js": FIXTURE, "test/baseline.json": `${String.fromCharCode(0xfeff)}${JSON.stringify(fixtureBaseline(), null, 2)}\n` });
+  const r = cli(dir);
+  assert.equal(r.code, 0, r.out);
 });
 
 test("도구 실행: 시험이 하나라도 실패하면 0이 아닌 값으로 끝난다", RUN, () => {
@@ -384,6 +702,17 @@ test("도구 실행: '할 일(todo)' 표시로 실패를 가려도 잡는다 (No
   assert.ok(r.out.includes("'할 일(todo)' 표시: test/a.test.js › 가려진 실패"), r.out);
 });
 
+test("도구 실행: '실패 예상(expectFailure)' 표시로 실패를 가려도 잡는다", RUN, () => {
+  const dir = project({
+    "test/a.test.js": FIXTURE + 'test("실패 예상으로 가림", { expectFailure: true }, () => { throw new Error("일부러 낸 오류"); });\n',
+    "test/baseline.json": fixtureBaseline(["실패 예상으로 가림"]),
+  });
+  const r = cli(dir);
+  assert.equal(r.code, 1, r.out);
+  // 이 표시를 아는 Node.js에서는 '통과'로 보고되므로 표시 자체를 잡고, 모르는 버전에서는 그냥 실패로 잡힌다
+  assert.ok(r.out.includes("'실패 예상(expectFailure)' 표시: test/a.test.js › 실패 예상으로 가림") || r.out.includes("실패: test/a.test.js › 실패 예상으로 가림"), r.out);
+});
+
 test("도구 실행: 사유 없이 건너뛴 시험이 있으면 1로 끝난다", RUN, () => {
   const dir = project({
     "test/a.test.js": FIXTURE + 'test("그냥 건너뜀", { skip: true }, () => {});\n',
@@ -392,6 +721,16 @@ test("도구 실행: 사유 없이 건너뛴 시험이 있으면 1로 끝난다"
   const r = cli(dir);
   assert.equal(r.code, 1, r.out);
   assert.ok(r.out.includes("사유 없이 건너뜀: test/a.test.js › 그냥 건너뜀"), r.out);
+});
+
+test("도구 실행: 묶음(describe)을 통째로 건너뛰면 1로 끝난다 (그 안의 시험이 하나도 보고되지 않기 때문)", RUN, () => {
+  const dir = project({
+    "test/a.test.js": FIXTURE + 'const { describe, it } = require("node:test");\ndescribe("숨긴 묶음", { skip: "환경 사유" }, () => { it("보이지 않는 시험", () => {}); });\n',
+    "test/baseline.json": fixtureBaseline(),
+  });
+  const r = cli(dir);
+  assert.equal(r.code, 1, r.out);
+  assert.ok(r.out.includes("묶음(describe)을 통째로 건너뛰거나 '할 일'로 표시함: test/a.test.js › 숨긴 묶음"), r.out);
 });
 
 test("도구 실행: 기준선에 있던 시험이 없어지면 1로 끝난다", RUN, () => {
@@ -404,21 +743,143 @@ test("도구 실행: 기준선에 있던 시험이 없어지면 1로 끝난다",
 
 test("도구 실행: 등록하지 않은 새 시험은 걸리고, --add로 등록하면(덧붙이기만) 통과한다", RUN, () => {
   const dir = project({ "test/a.test.js": FIXTURE + 'test("새로 쓴 시험", () => {});\n', "test/baseline.json": fixtureBaseline() });
-  const file = path.join(dir, "test", "baseline.json");
-  const before = JSON.parse(fs.readFileSync(file, "utf8"));
+  const before = JSON.parse(readBaseline(dir));
   const first = cli(dir);
   assert.equal(first.code, 1, first.out);
   assert.ok(first.out.includes("등록되지 않은 새 시험: test/a.test.js › 새로 쓴 시험"), first.out);
   assert.ok(first.out.includes("--add"), "어떻게 등록하는지 알려 준다");
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), before, "--add 없이는 파일을 고치지 않는다");
+  assert.deepEqual(JSON.parse(readBaseline(dir)), before, "--add 없이는 파일을 고치지 않는다");
 
   const added = cli(dir, ["--add", "9-9"]);
   assert.equal(added.code, 0, added.out);
-  const after = JSON.parse(fs.readFileSync(file, "utf8"));
+  const after = JSON.parse(readBaseline(dir));
   assert.deepEqual(after.added, [{ task: "9-9", tests: ["test/a.test.js › 새로 쓴 시험"] }]);
   assert.deepEqual({ ...after, added: [] }, before, "다른 항목은 그대로");
-  assert.ok(fs.readFileSync(file, "utf8").endsWith("}\n") && !fs.readFileSync(file, "utf8").includes("\r"), "줄바꿈은 LF");
+  assert.ok(readBaseline(dir).endsWith("}\n") && !readBaseline(dir).includes("\r"), "줄바꿈은 LF");
   assert.equal(cli(dir).code, 0, "등록한 뒤에는 그냥 돌려도 통과");
+});
+
+test("도구 실행: --add는 건너뛴 새 시험을 건너뜀 목록에도 적고, 그 뒤로는 다른 시험처럼 지킨다", RUN, () => {
+  const reason = "이 운영체제에서는 못 돎";
+  const baseline = fixtureBaseline();
+  baseline.reasons[reason] = { on: [process.platform], why: "시험용으로 만든 사유 (지금 운영체제에서 통한다)" };
+  const fresh = `test("새로 쓴 건너뛰는 시험", { skip: ${JSON.stringify(reason)} }, () => {});\n`;
+  const dir = project({ "test/a.test.js": FIXTURE + fresh, "test/baseline.json": baseline });
+  const added = cli(dir, ["--add", "9-9"]);
+  assert.equal(added.code, 0, added.out);
+  assert.deepEqual(JSON.parse(readBaseline(dir)).skips[process.platform], { [reason]: ["test/a.test.js › 새로 쓴 건너뛰는 시험"] });
+  assert.equal(cli(dir).code, 0, "등록한 뒤에는 통과");
+  // 돌던 시험을 같은 사유로 건너뛰게 바꾸면 걸린다
+  fs.writeFileSync(path.join(dir, "test", "a.test.js"), FIXTURE.replace('test("둘", () => {});', `test("둘", { skip: ${JSON.stringify(reason)} }, () => {});`) + fresh);
+  const r = cli(dir);
+  assert.equal(r.code, 1, r.out);
+  assert.ok(r.out.includes(`돌던 시험이 건너뛰어짐: test/a.test.js › 둘 (사유: ${reason})`), r.out);
+});
+
+test("도구 실행: 시험 파일이 읽다가 죽으면 1로 끝나고, 그 파일의 시험이 없어졌다고 알려 준다", RUN, () => {
+  const dir = project({
+    "test/a.test.js": FIXTURE,
+    "test/crash.test.js": 'const test = require("node:test");\ntest("돌기 전에 죽음", () => {});\nthrow new Error("일부러 낸 오류");\n',
+    "test/baseline.json": { ...fixtureBaseline(), tests: [...fixtureBaseline().tests, "test/crash.test.js › 돌기 전에 죽음"] },
+  });
+  const r = cli(dir);
+  assert.equal(r.code, 1, r.out);
+  assert.ok(r.out.includes("없어짐: test/crash.test.js › 돌기 전에 죽음"), r.out);
+  assert.ok(r.out.includes("실패: test/crash.test.js › (파일 전체)"), r.out);
+});
+
+test("도구 실행: test 폴더 안에 시험이 하나도 없는 .js 파일이 있으면 1로 끝난다 (시험이 조용히 사라지는 길이기 때문)", RUN, () => {
+  // 도우미 파일을 test 폴더에 둔 경우
+  const helper = project({ "test/a.test.js": FIXTURE, "test/helpers/util.js": "module.exports = { x: 1 };\n", "test/baseline.json": fixtureBaseline() });
+  const h = cli(helper);
+  assert.equal(h.code, 1, h.out);
+  assert.ok(h.out.includes("시험이 하나도 없는 시험 파일: test/helpers/util.js"), h.out);
+  // 시험 파일이 중간에 스스로 끝나서, 적혀 있는 시험이 하나도 돌지 않은 경우 (Node.js는 통과로 본다)
+  const early = project({
+    "test/a.test.js": FIXTURE,
+    "test/early.test.js": 'const test = require("node:test");\ntest("못 도는 시험", () => {});\nprocess.exit(0);\n',
+    "test/baseline.json": fixtureBaseline(),
+  });
+  const e = cli(early);
+  assert.equal(e.code, 1, e.out);
+  assert.ok(e.out.includes("시험이 하나도 없는 시험 파일: test/early.test.js"), e.out);
+});
+
+test("도구 실행: 실패나 다른 문제가 있는 실행에서는 --add를 붙여도 기준선 파일을 고치지 않는다", RUN, () => {
+  // 시험 파일이 죽은 실행
+  const crashed = project({
+    "test/a.test.js": FIXTURE + 'test("새로 쓴 시험", () => {});\n',
+    "test/crash.test.js": 'throw new Error("일부러 낸 오류");\n',
+    "test/baseline.json": fixtureBaseline(),
+  });
+  // 사유 없는 건너뜀이 있는 실행 (시험 프로그램은 0으로 끝난다)
+  const sloppy = project({
+    "test/a.test.js": FIXTURE + 'test("새로 쓴 시험", () => {});\ntest("그냥 건너뜀", { skip: true }, () => {});\n',
+    "test/baseline.json": fixtureBaseline(["그냥 건너뜀"]),
+  });
+  // 시험이 없는 파일이 있는 실행 (그 '파일 이름으로 된 시험'이 등록되면 안 된다)
+  const helper = project({
+    "test/a.test.js": FIXTURE + 'test("새로 쓴 시험", () => {});\n',
+    "test/helpers/util.js": "module.exports = { x: 1 };\n",
+    "test/baseline.json": fixtureBaseline(),
+  });
+  for (const dir of [crashed, sloppy, helper]) {
+    const before = readBaseline(dir);
+    const r = cli(dir, ["--add", "9-9"]);
+    assert.equal(r.code, 1, r.out);
+    assert.equal(readBaseline(dir), before, "기준선 파일은 그대로");
+    assert.ok(r.out.includes("등록하지 않았습니다"), r.out);
+  }
+});
+
+const preloadOption = (file) => ({ NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --require "${file.replace(/\\/g, "/")}"`.trim() });
+
+test("도구 실행: 시험 프로그램이 0이 아닌 값으로 끝나면, 결과표에 문제가 없어도 그 값 그대로 끝난다", RUN, () => {
+  const dir = project({ "test/a.test.js": FIXTURE, "test/baseline.json": fixtureBaseline() });
+  // 시험을 돌리는 프로그램(node --test) 자신만 5로 끝나게 한다. 시험은 모두 통과한다.
+  const preload = path.join(dir, "exit5.cjs");
+  fs.writeFileSync(preload, 'if (process.execArgv.includes("--test")) process.on("exit", () => { process.exitCode = 5; });\n');
+  const r = cli(dir, [], preloadOption(preload));
+  assert.ok(r.out.includes("문제 없음"), r.out);
+  assert.equal(r.code, 5, r.out);
+  // 그런 실행에서는 새 시험도 등록하지 않는다
+  fs.appendFileSync(path.join(dir, "test", "a.test.js"), 'test("새로 쓴 시험", () => {});\n');
+  const before = readBaseline(dir);
+  const add = cli(dir, ["--add", "9-9"], preloadOption(preload));
+  assert.equal(add.code, 5, add.out);
+  assert.equal(readBaseline(dir), before, "기준선 파일은 그대로");
+});
+
+test("도구 실행: 시험 결과 기록을 읽을 수 없으면, 시험 프로그램이 0으로 끝났어도 통과시키지 않는다", RUN, () => {
+  const dir = project({ "test/a.test.js": FIXTURE, "test/baseline.json": fixtureBaseline() });
+  // 시험을 돌리는 프로그램이 끝날 때, 결과를 받아 적은 파일을 읽을 수 없는 내용으로 바꾸거나(garble) 지운다(remove)
+  const spoil = { "garble.cjs": 'fs.writeFileSync(file, "{ 읽을 수 없는 기록")', "remove.cjs": "fs.rmSync(file, { force: true })" };
+  for (const [name, action] of Object.entries(spoil)) {
+    const preload = path.join(dir, name);
+    fs.writeFileSync(
+      preload,
+      [
+        'const fs = require("node:fs");',
+        'if (process.execArgv.includes("--test")) process.on("exit", () => {',
+        '  const files = process.execArgv.filter((a) => a.startsWith("--test-reporter-destination=")).map((a) => a.slice(a.indexOf("=") + 1));',
+        `  for (const file of files) if (file !== "stdout") ${action};`,
+        "});",
+        "",
+      ].join("\n"),
+    );
+    const r = cli(dir, [], preloadOption(preload));
+    assert.equal(r.code, 1, `${name}\n${r.out}`);
+    assert.ok(r.out.includes("시험 결과 기록을 읽지 못해서"), `${name}\n${r.out}`);
+    assert.equal(r.out.includes("문제 없음"), false, `${name}\n${r.out}`);
+  }
+});
+
+test("도구 실행: 도구가 쓴 임시 폴더를 남기지 않는다", RUN, () => {
+  const dir = project({ "test/a.test.js": FIXTURE, "test/baseline.json": fixtureBaseline(), "tmp/readme.txt": "이 실행에서만 쓰는 임시 폴더\n" });
+  const tmp = path.join(dir, "tmp");
+  const r = cli(dir, [], { TEMP: tmp, TMP: tmp, TMPDIR: tmp });
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(fs.readdirSync(tmp), ["readme.txt"]);
 });
 
 test("도구 실행: 설정 파일(.env)이 있는 폴더에서는 시험을 돌리지 않는다 (실제 봇 폴더 보호)", RUN, () => {
@@ -461,84 +922,61 @@ test("도구 실행: 안쪽 시험과 묶음(describe)도 이름표가 붙고, �
   assert.ok(r.out.includes("기준선 5개 모두 있음 · 통과 5 · 실패 0 · 건너뜀 0 · 사유 없는 건너뜀 0"), r.out);
 });
 
-test("도구 실행: 시험 파일이 읽다가 죽으면 1로 끝나고, 그 파일의 시험이 없어졌다고 알려 준다", RUN, () => {
-  const dir = project({
-    "test/a.test.js": FIXTURE,
-    "test/crash.test.js": 'const test = require("node:test");\ntest("돌기 전에 죽음", () => {});\nthrow new Error("일부러 낸 오류");\n',
-    "test/baseline.json": { ...fixtureBaseline(), tests: [...fixtureBaseline().tests, "test/crash.test.js › 돌기 전에 죽음"] },
-  });
-  const r = cli(dir);
-  assert.equal(r.code, 1, r.out);
-  assert.ok(r.out.includes("없어짐: test/crash.test.js › 돌기 전에 죽음"), r.out);
-});
-
-test("도구 실행: 실패나 다른 문제가 있는 실행에서는 --add를 붙여도 기준선 파일을 고치지 않는다", RUN, () => {
-  // 시험 파일이 죽으면 Node.js는 '파일 이름으로 된 실패한 시험'을 하나 보고한다. 그런 것이 등록되면 안 된다.
-  const crashed = project({
-    "test/a.test.js": FIXTURE + 'test("새로 쓴 시험", () => {});\n',
-    "test/crash.test.js": 'throw new Error("일부러 낸 오류");\n',
-    "test/baseline.json": fixtureBaseline(),
-  });
-  // 사유 없는 건너뜀이 있는 실행 (시험 프로그램은 0으로 끝난다)
-  const sloppy = project({
-    "test/a.test.js": FIXTURE + 'test("새로 쓴 시험", () => {});\ntest("그냥 건너뜀", { skip: true }, () => {});\n',
-    "test/baseline.json": fixtureBaseline(["그냥 건너뜀"]),
-  });
-  for (const dir of [crashed, sloppy]) {
-    const file = path.join(dir, "test", "baseline.json");
-    const before = fs.readFileSync(file, "utf8");
-    const r = cli(dir, ["--add", "9-9"]);
-    assert.equal(r.code, 1, r.out);
-    assert.equal(fs.readFileSync(file, "utf8"), before, "기준선 파일은 그대로");
-    assert.ok(r.out.includes("등록하지 않았습니다"), r.out);
-  }
-});
-
-test("도구 실행: 시험 프로그램이 0이 아닌 값으로 끝나면, 결과표에 문제가 없어도 그 값 그대로 끝난다", RUN, () => {
-  const dir = project({ "test/a.test.js": FIXTURE, "test/baseline.json": fixtureBaseline() });
-  // 시험을 돌리는 프로그램(node --test) 자신만 5로 끝나게 한다. 시험은 모두 통과한다.
-  const preload = path.join(dir, "exit5.cjs");
-  fs.writeFileSync(preload, 'if (process.execArgv.includes("--test")) process.on("exit", () => { process.exitCode = 5; });\n');
-  const r = cli(dir, [], { NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --require "${preload.replace(/\\/g, "/")}"`.trim() });
-  assert.ok(r.out.includes("문제 없음"), r.out);
-  assert.equal(r.code, 5, r.out);
-  // 그런 실행에서는 새 시험도 등록하지 않는다
-  fs.appendFileSync(path.join(dir, "test", "a.test.js"), 'test("새로 쓴 시험", () => {});\n');
-  const before = fs.readFileSync(path.join(dir, "test", "baseline.json"), "utf8");
-  const add = cli(dir, ["--add", "9-9"], { NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --require "${preload.replace(/\\/g, "/")}"`.trim() });
-  assert.equal(add.code, 5, add.out);
-  assert.equal(fs.readFileSync(path.join(dir, "test", "baseline.json"), "utf8"), before, "기준선 파일은 그대로");
-});
-
 test("도구 실행: 옵션을 잘못 주거나 기준선 파일을 읽을 수 없으면 시험을 돌리지 않고 2로 끝난다", RUN, () => {
   const dir = project({ "test/a.test.js": FIXTURE, "test/baseline.json": fixtureBaseline() });
   const notRun = (r) => {
     assert.equal(r.code, 2, r.out);
     assert.equal(fs.existsSync(path.join(dir, "ran.txt")), false, "시험이 한 줄도 돌지 않았다");
+    return r;
   };
-  const unknown = cli(dir, ["--no-such-option"]);
-  notRun(unknown);
+  const unknown = notRun(cli(dir, ["--no-such-option"]));
   assert.ok(unknown.out.includes("쓰는 법"), unknown.out);
   notRun(cli(dir, ["--add"]));
   notRun(cli(dir, ["--add", "이름 에 빈칸"]));
   notRun(cli(dir, ["--baseline", path.join(dir, "no-such-file.json")]));
-  fs.writeFileSync(path.join(dir, "broken.json"), "{ 깨진 파일");
-  notRun(cli(dir, ["--baseline", path.join(dir, "broken.json")]));
   fs.writeFileSync(path.join(dir, "empty.json"), "{}\n");
   notRun(cli(dir, ["--baseline", path.join(dir, "empty.json")]));
+  // 모양이 망가진 기준선 파일 (건너뜀 목록 자리에 글자)
+  const garbled = fixtureBaseline();
+  garbled.skips.env = "test/a.test.js › 건너뜀";
+  fs.writeFileSync(path.join(dir, "garbled.json"), JSON.stringify(garbled));
+  const g = notRun(cli(dir, ["--baseline", path.join(dir, "garbled.json")]));
+  assert.ok(g.out.includes("기준선 파일의 모양이 올바르지 않습니다"), g.out);
+  // JSON이 아닌 파일을 기준선으로 주면, 그 파일의 내용을 화면에 내지 않는다 (실수로 .env를 가리킨 경우)
+  fs.writeFileSync(path.join(dir, "secret.txt"), "DISCORD_BOT_TOKEN=secret-token-value\n");
+  const s = notRun(cli(dir, ["--baseline", path.join(dir, "secret.txt")]));
+  assert.equal(/DISCORD|secret-token/.test(s.out), false, s.out);
 });
 
-const hasGit = spawnSync("git", ["--version"], { stdio: "ignore", windowsHide: true }).status === 0;
-test("도구 실행: --base로 준 지점의 기준선 파일과 비교해, 덧붙이기 말고 고쳤으면 1로 끝난다", { ...RUN, skip: hasGit ? false : "git이 없음" }, () => {
-  const dir = project({ "test/a.test.js": FIXTURE, "test/baseline.json": fixtureBaseline() });
+// ── 기준선 파일을 이전 것과 비교 (git) ────────────────
+const gitExe = findOnPath("git", process.env.PATH, { isFile: (f) => fs.existsSync(f) });
+const needsGit = { ...RUN, skip: gitExe ? false : "git이 없음" };
+function gitRepo(dir) {
   const git = (...args) => {
-    const r = spawnSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "core.autocrlf=false", ...args], { cwd: dir, encoding: "utf8", windowsHide: true });
+    const r = spawnSync(
+      gitExe,
+      ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", ...args],
+      { cwd: dir, encoding: "utf8", windowsHide: true, timeout: 60_000 },
+    );
     assert.equal(r.status, 0, `git ${args.join(" ")}\n${r.stdout}${r.stderr}`);
   };
   git("init", "-q");
+  return git;
+}
+const commitAll = (git, message) => {
   git("add", "-A");
-  git("commit", "-q", "-m", "기준");
+  git("commit", "-q", "-m", message);
+};
+
+test("도구 실행: --base로 준 지점의 기준선 파일과 비교해, 덧붙이기 말고 고쳤으면 1로 끝난다", needsGit, () => {
+  const dir = project({ "test/a.test.js": FIXTURE, "test/baseline.json": fixtureBaseline() });
+  commitAll(gitRepo(dir), "기준");
   assert.equal(cli(dir, ["--base", "HEAD"]).code, 0, "고치지 않았으면 통과");
+  // git을 찾을 수 없으면, 비교하지 못한 채 통과시키지 않는다
+  fs.mkdirSync(path.join(dir, "no-programs"));
+  const lost = cli(dir, ["--base", "HEAD"], { PATH: path.join(dir, "no-programs") });
+  assert.equal(lost.code, 1, lost.out);
+  assert.ok(lost.out.includes("git을 찾지 못해서 이전 것과 비교하지 못했습니다"), lost.out);
 
   // 시험 '둘'을 지우고 기준선 파일에서도 뺀다 → 시험 자체는 다 통과하지만, 기준선을 고친 것이 걸린다
   fs.writeFileSync(path.join(dir, "test", "a.test.js"), FIXTURE.replace('test("둘", () => {});\n', ""));
@@ -548,22 +986,36 @@ test("도구 실행: --base로 준 지점의 기준선 파일과 비교해, 덧�
   assert.equal(cli(dir).code, 0, "비교할 지점을 주지 않으면 알 수 없다");
   const r = cli(dir, ["--base", "HEAD"]);
   assert.equal(r.code, 1, r.out);
-  assert.ok(r.out.includes("기준선 파일"), r.out);
+  assert.ok(r.out.includes("기준선 파일: 기준선 시험 목록(tests)이 바뀌었습니다"), r.out);
   // 환경변수로 줘도 같다 (자동 확인이 쓰는 방식)
   assert.equal(cli(dir, [], { CHECK_TESTS_BASE: "HEAD" }).code, 1);
   // 없는 지점이면 통과시키지 않는다
-  assert.equal(cli(dir, ["--base", "no-such-ref"]).code, 1);
+  const noRef = cli(dir, ["--base", "no-such-ref"]);
+  assert.equal(noRef.code, 1, noRef.out);
+  assert.ok(noRef.out.includes("비교할 지점(no-such-ref)을 찾지 못했습니다"), noRef.out);
 });
 
-test("도구 실행: 비교할 지점의 이름이 이상하거나 기준선 파일이 폴더 밖에 있으면, 비교하지 못한 채 통과시키지 않는다", { ...RUN, skip: hasGit ? false : "git이 없음" }, () => {
+test("도구 실행: 비교할 지점에 기준선 파일이 아직 없으면(처음 넣는 변경) 그렇다고 알리고 통과한다", needsGit, () => {
+  const dir = project({ "test/a.test.js": FIXTURE });
+  commitAll(gitRepo(dir), "기준선 파일을 넣기 전");
+  fs.writeFileSync(path.join(dir, "test", "baseline.json"), JSON.stringify(fixtureBaseline(), null, 2) + "\n");
+  const r = cli(dir, ["--base", "HEAD"]);
+  assert.equal(r.code, 0, r.out);
+  assert.ok(r.out.includes("기준선 파일이 아직 없습니다 (처음 넣는 변경)"), r.out);
+});
+
+test("도구 실행: 비교할 지점의 기준선 파일을 읽을 수 없으면 통과시키지 않는다", needsGit, () => {
+  const dir = project({ "test/a.test.js": FIXTURE, "test/baseline.json": "{ 읽을 수 없는 파일" });
+  commitAll(gitRepo(dir), "깨진 기준선");
+  fs.writeFileSync(path.join(dir, "test", "baseline.json"), JSON.stringify(fixtureBaseline(), null, 2) + "\n");
+  const r = cli(dir, ["--base", "HEAD"]);
+  assert.equal(r.code, 1, r.out);
+  assert.ok(r.out.includes("기준선 파일을 읽지 못했습니다"), r.out);
+});
+
+test("도구 실행: 비교할 지점의 이름이 이상하거나 기준선 파일이 폴더 밖에 있으면, 비교하지 못한 채 통과시키지 않는다", needsGit, () => {
   const dir = project({ "test/a.test.js": FIXTURE, "test/baseline.json": fixtureBaseline() });
-  const git = (...args) => {
-    const r = spawnSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "core.autocrlf=false", ...args], { cwd: dir, encoding: "utf8", windowsHide: true });
-    assert.equal(r.status, 0, `git ${args.join(" ")}\n${r.stdout}${r.stderr}`);
-  };
-  git("init", "-q");
-  git("add", "-A");
-  git("commit", "-q", "-m", "기준");
+  commitAll(gitRepo(dir), "기준");
   // git 옵션처럼 보이는 이름은 git에 넘기지 않는다
   const odd = cli(dir, [], { CHECK_TESTS_BASE: "-c" });
   assert.equal(odd.code, 1, odd.out);
@@ -573,4 +1025,36 @@ test("도구 실행: 비교할 지점의 이름이 이상하거나 기준선 파
   const far = cli(dir, ["--baseline", path.join(outside, "baseline.json"), "--base", "HEAD"]);
   assert.equal(far.code, 1, far.out);
   assert.ok(far.out.includes("폴더 밖"), far.out);
+});
+
+test("도구 실행: 시험하는 폴더 안에 있는 'git'이라는 이름의 프로그램을 실행하지 않는다", needsGit, () => {
+  const dir = project({ "test/a.test.js": FIXTURE, "test/baseline.json": fixtureBaseline() });
+  commitAll(gitRepo(dir), "기준");
+  // 폴더 안에 가짜 git을 둔다. 이것이 실행되면 아무 일도 하지 않고 1로 끝나서, 도구는 '비교할 지점을 찾지 못했다'며 실패한다.
+  let env = {};
+  if (process.platform === "win32") {
+    // 윈도우는 이름만 주고 실행하면 '지금 폴더'를 먼저 찾는다. node.exe를 git.exe라는 이름으로 둔다 (git 명령을 받으면 1로 끝난다)
+    fs.copyFileSync(process.execPath, path.join(dir, "git.exe"));
+    // '지금 폴더는 찾지 않는다'는 윈도우 설정(NoDefaultCurrentDirectoryInExePath)이 켜진 환경이면, 이 시험에서는 끄고(기본값으로) 돌린다
+    for (const key of Object.keys(process.env)) if (key.toLowerCase() === "nodefaultcurrentdirectoryinexepath") env[key] = undefined;
+  } else {
+    // 리눅스·macOS는 PATH에 '지금 폴더(.)'가 들어 있을 때 그렇다
+    fs.writeFileSync(path.join(dir, "git"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    env = { PATH: `.${path.delimiter}${process.env.PATH}` };
+  }
+  const r = cli(dir, ["--base", "HEAD"], env);
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.out.includes("찾지 못했습니다"), false, r.out);
+});
+
+test("도구 실행: 기준선 파일의 경로를 대소문자만 다르게 줘도, 처음 넣는 변경으로 잘못 알고 통과시키지 않는다", { ...needsGit, skip: !gitExe ? "git이 없음" : process.platform === "win32" ? false : "윈도우에서만" }, () => {
+  const dir = project({ "test/a.test.js": FIXTURE, "test/baseline.json": fixtureBaseline() });
+  commitAll(gitRepo(dir), "기준");
+  fs.writeFileSync(path.join(dir, "test", "a.test.js"), FIXTURE.replace('test("둘", () => {});\n', ""));
+  const b = fixtureBaseline();
+  b.tests = b.tests.filter((id) => id !== "test/a.test.js › 둘");
+  fs.writeFileSync(path.join(dir, "test", "baseline.json"), JSON.stringify(b, null, 2) + "\n");
+  const r = cli(dir, ["--baseline", path.join(dir, "TEST", "Baseline.json"), "--base", "HEAD"]);
+  assert.equal(r.code, 1, r.out);
+  assert.ok(r.out.includes("기준선 파일: 기준선 시험 목록(tests)이 바뀌었습니다"), r.out);
 });
